@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -16,7 +17,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agvs_core.config import (
     find_active_lightroom_catalog,
@@ -26,7 +27,14 @@ from agvs_core.config import (
     get_hot_media_dir,
     get_studio_root,
 )
+from agvs_core.lrcat_taxonomy import connect_lrcat_readonly
 from agvs_core.telemetry_gpx import haversine_m, select_primary_ride_gpx
+
+RAW_EXTENSIONS: frozenset[str] = frozenset(
+    {".pef", ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".raf", ".rw2"}
+)
+HEIC_EXTENSIONS: frozenset[str] = frozenset({".heic", ".heif"})
+PUBLISHED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".tiff", ".tif"})
 
 
 def parse_gpx_track(gpx_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -87,13 +95,13 @@ def parse_gpx_track(gpx_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 def check_published_status(base_name: str, archival_pulls_dir: Path) -> Optional[Path]:
-    """Checks if base_name is already published as a 4K JPEG in LR_Published_4K/."""
-    pub_dir = archival_pulls_dir / "LR_Published_4K"
-    if not pub_dir.exists():
-        return None
-    for p in pub_dir.rglob(f"{base_name}.*"):
-        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".tiff"):
-            return p
+    """Checks if base_name is already exported as a high-res JPEG/PNG/TIFF in Published HD folders."""
+    for candidate_root in (archival_pulls_dir / "LR_Published_4K", archival_pulls_dir / "LR_Published_HD"):
+        if not candidate_root.exists():
+            continue
+        for p in candidate_root.rglob(f"{base_name}.*"):
+            if p.is_file() and p.suffix.lower() in PUBLISHED_IMAGE_EXTENSIONS:
+                return p
     return None
 
 
@@ -102,7 +110,7 @@ def get_cached_preview(image_id: int, previews_db_path: Path, previews_root: Pat
     if not previews_db_path.exists() or not previews_root.exists():
         return None
     try:
-        conn = sqlite3.connect(f"file:{previews_db_path}?mode=ro&nolock=1", uri=True)
+        conn = connect_lrcat_readonly(previews_db_path)
         cur = conn.cursor()
         row = cur.execute("SELECT uuid, digest FROM ImageCacheEntry WHERE imageId = ?", (image_id,)).fetchone()
         conn.close()
@@ -146,7 +154,17 @@ def query_catalog_flashbacks(
         bbox["max_lon"] + margin,
         min_rating,
     ]
-    query = """
+    conn = connect_lrcat_readonly(lrcat_path)
+    tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+    has_dev_table = "Adobe_imageDevelopSettings" in tables
+    dev_select = (
+        "CASE WHEN COALESCE(dev.hasDevelopAdjustments, dev.hasDevelopAdjustmentsEx, 0) > 0 THEN 1 ELSE 0 END AS has_dev"
+        if has_dev_table
+        else "0 AS has_dev"
+    )
+    dev_join = "LEFT JOIN Adobe_imageDevelopSettings dev ON dev.image = img.id_local" if has_dev_table else ""
+
+    query = f"""
     SELECT
         img.id_local AS image_id,
         rf.name AS volume_name,
@@ -157,12 +175,14 @@ def query_catalog_flashbacks(
         COALESCE(img.rating, 0) AS rating,
         img.colorLabels,
         exif.gpsLatitude,
-        exif.gpsLongitude
+        exif.gpsLongitude,
+        {dev_select}
     FROM Adobe_images img
     JOIN AgLibraryFile fi ON img.rootFile = fi.id_local
     JOIN AgLibraryFolder fo ON fi.folder = fo.id_local
     JOIN AgLibraryRootFolder rf ON fo.rootFolder = rf.id_local
     JOIN AgHarvestedExifMetadata exif ON exif.image = img.id_local
+    {dev_join}
     WHERE exif.hasGPS = 1
       AND exif.gpsLatitude BETWEEN ? AND ?
       AND exif.gpsLongitude BETWEEN ? AND ?
@@ -172,8 +192,6 @@ def query_catalog_flashbacks(
         query += " AND img.captureTime < ?"
         params.append(before_date)
 
-    conn = sqlite3.connect(f"file:{lrcat_path.resolve()}?mode=ro&nolock=1", uri=True)
-    conn.row_factory = sqlite3.Row
     rows = conn.execute(query, params).fetchall()
     conn.close()
 
@@ -193,17 +211,22 @@ def query_catalog_flashbacks(
 
         if min_d <= max_distance_m and closest_pt:
             base_name = r["baseName"]
+            ext = str(r["extension"] or "")
+            ext_dot = f".{ext.lower().lstrip('.')}" if ext else ""
+            has_dev = bool(r["has_dev"])
+            is_raw = ext_dot in RAW_EXTENSIONS
             capture_time = r["captureTime"]
             year = capture_time[:4] if capture_time else "Unknown"
             published_path = check_published_status(base_name, archival_pulls_dir)
             preview_info = get_cached_preview(r["image_id"], previews_db, previews_dir)
             preview_path, preview_res = preview_info if preview_info else (None, None)
+            needs_mcp = (published_path is None) and (is_raw or (ext_dot in HEIC_EXTENSIONS and has_dev))
 
             results.append(
                 {
                     "image_id": r["image_id"],
                     "base_name": base_name,
-                    "extension": r["extension"],
+                    "extension": ext,
                     "capture_time": capture_time,
                     "year": year,
                     "rating": r["rating"],
@@ -212,6 +235,9 @@ def query_catalog_flashbacks(
                     "route_mi": round(closest_pt["dist_m"] / 1609.344, 2),
                     "is_published": published_path is not None,
                     "published_path": str(published_path) if published_path else None,
+                    "is_raw": is_raw,
+                    "has_develop_adjustments": has_dev,
+                    "needs_mcp_export": needs_mcp,
                     "has_preview": preview_path is not None,
                     "preview_path": str(preview_path) if preview_path else None,
                     "preview_res": preview_res,
@@ -316,6 +342,8 @@ def render_markdown_report(clusters: list[dict[str, Any]], meta: dict[str, Any],
         file_str = f"`{h['base_name']}.{h['extension']}`{count_note}"
         if h["is_published"]:
             status_str = "**4K Published** (Ready to Cut)"
+        elif h.get("needs_mcp_export"):
+            status_str = "RAW/Developed in Catalog (`stage_developed_photo_via_mcp` 4K)"
         elif h["preview_res"]:
             status_str = f"{h['preview_res']}px Preview Cached (Rate & Publish in LR)"
         else:
@@ -353,6 +381,316 @@ def render_markdown_report(clusters: list[dict[str, Any]], meta: dict[str, Any],
     return "\n".join(lines)
 
 
+def inspect_catalog_photo(lrcat_path: Path, photo_id: int) -> dict[str, Any]:
+    """
+    Reads photo format, path components, and Develop adjustment flags from `.lrcat`
+    strictly in read-only URI mode (`?mode=ro`).
+    """
+    conn = connect_lrcat_readonly(lrcat_path)
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+        has_dev_table = "Adobe_imageDevelopSettings" in tables
+        rf_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(AgLibraryRootFolder)").fetchall()}
+        abs_col = "rf.absolutePath" if "absolutePath" in rf_cols else "NULL"
+
+        dev_select = (
+            """
+            CASE WHEN COALESCE(dev.hasDevelopAdjustments, dev.hasDevelopAdjustmentsEx, 0) > 0 THEN 1 ELSE 0 END AS has_dev
+            """
+            if has_dev_table
+            else "0 AS has_dev"
+        )
+        dev_join = "LEFT JOIN Adobe_imageDevelopSettings dev ON dev.image = img.id_local" if has_dev_table else ""
+
+        sql = f"""
+            SELECT
+                img.id_local AS image_id,
+                {abs_col} AS root_abs_path,
+                rf.name AS volume_name,
+                fo.pathFromRoot AS folder_rel_path,
+                fi.baseName AS base_name,
+                fi.extension AS extension,
+                {dev_select}
+            FROM Adobe_images img
+            JOIN AgLibraryFile fi ON img.rootFile = fi.id_local
+            JOIN AgLibraryFolder fo ON fi.folder = fo.id_local
+            JOIN AgLibraryRootFolder rf ON fo.rootFolder = rf.id_local
+            {dev_join}
+            WHERE img.id_local = ?
+        """
+        row = conn.execute(sql, (int(photo_id),)).fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        raise KeyError(f"Photo id_local={photo_id} not found in {lrcat_path.name}")
+
+    base_name = str(row["base_name"])
+    ext = str(row["extension"] or "")
+    ext_dot = f".{ext.lower().lstrip('.')}" if ext else ""
+    has_dev = bool(row["has_dev"])
+    is_raw = ext_dot in RAW_EXTENSIONS
+    is_heic = ext_dot in HEIC_EXTENSIONS
+
+    source_path: Optional[Path] = None
+    if row["root_abs_path"]:
+        root_p = Path(str(row["root_abs_path"]))
+        rel_p = str(row["folder_rel_path"] or "").lstrip("/")
+        filename = f"{base_name}.{ext}" if ext else base_name
+        source_path = (root_p / rel_p / filename) if rel_p else (root_p / filename)
+
+    return {
+        "photo_id": int(row["image_id"]),
+        "base_name": base_name,
+        "extension": ext,
+        "ext_dot": ext_dot,
+        "is_raw": is_raw,
+        "is_heic": is_heic,
+        "has_develop_adjustments": has_dev,
+        "requires_developed_render": is_raw or (is_heic and has_dev),
+        "source_path": source_path,
+    }
+
+
+def _invoke_lightroom_mcp_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    """
+    Calls a single `@mskalski/lightroom-mcp` tool over stdio JSON-RPC 2.0 against
+    the running Lightroom Classic `LightroomMCP.lrplugin` server.
+    """
+    npx_bin = find_binary("npx", required=True)
+    env = dict(os.environ, LIGHTROOM_MCP_TOOLSETS="all")
+    proc = subprocess.Popen(
+        [npx_bin, "-y", "@mskalski/lightroom-mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agvs-hybrid-bridge", "version": "3.0.0"},
+            },
+        }
+        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.flush()
+        init_line = proc.stdout.readline()
+        if not init_line:
+            stderr_out = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"lightroom-mcp exited before initialize: {stderr_out.strip()}")
+
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        call_req = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        }
+        proc.stdin.write(json.dumps(call_req) + "\n")
+        proc.stdin.flush()
+
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                stderr_out = proc.stderr.read() if proc.stderr else ""
+                raise RuntimeError(f"lightroom-mcp closed stdout waiting for {tool_name}: {stderr_out.strip()}")
+            msg = json.loads(line)
+            if msg.get("id") != 2:
+                continue
+            if "error" in msg:
+                raise RuntimeError(f"MCP error calling {tool_name}: {msg['error']}")
+            result = msg.get("result", {})
+            if result.get("isError"):
+                err_txt = " ".join(c.get("text", "") for c in result.get("content", []) if isinstance(c, dict))
+                raise RuntimeError(f"Lightroom tool {tool_name} failed: {err_txt}")
+            for item in result.get("content", []):
+                if isinstance(item, dict) and item.get("type") == "text":
+                    txt = item.get("text", "").strip()
+                    try:
+                        return json.loads(txt)
+                    except json.JSONDecodeError:
+                        return {"raw_text": txt}
+            return result
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _link_into_dest(src_file: Path, dest_dir: Path) -> Path:
+    """Creates a clean relative symlink inside `dest_dir` per the Zero-Copy Archival Standard."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / src_file.name
+    if target.exists() or target.is_symlink():
+        target.unlink()
+    rel_src = os.path.relpath(src_file.resolve(), dest_dir.resolve())
+    target.symlink_to(rel_src)
+    return target
+
+
+def stage_developed_photo_via_mcp(
+    photo_id: int,
+    dest_dir: Path | str,
+    *,
+    lrcat_path: Optional[Path | str] = None,
+    archival_pulls_dir: Optional[Path | str] = None,
+    max_edge_px: int = 3840,
+    jpeg_quality: int = 92,
+    collection_name: str = "AGVS_Export_Queue",
+    stage_collection_on_fallback: bool = True,
+    mcp_caller: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    Hybrid SQLite-Read + MCP-Write Archival Staging Bridge:
+    1. Checks if a published high-res JPEG already exists in Lightroom Published HD/4K folders on disk;
+       if so, links it via relative symlink without invoking Lightroom.
+    2. Inspects `.lrcat` in read-only mode (`?mode=ro`) to check if `photo_id` points to an un-exported
+       RAW (`.PEF`, `.DNG`, `.CR2`, `.NEF`, etc.) or an adjusted `.HEIC` (`hasDevelopAdjustments == 1`).
+    3. Instructs the running Lightroom Classic instance via `lightroom-mcp` (`export_photos`) to render
+       a 4K sRGB JPEG with all Develop sliders, masks, and crops applied directly into `dest_dir`
+       (e.g. `<project>/archival/`), falling back to staging `AGVS_Export_Queue` collection if needed.
+    """
+    resolved_lrcat: Optional[Path] = None
+    if lrcat_path:
+        resolved_lrcat = Path(lrcat_path).expanduser().resolve()
+    else:
+        active = find_active_lightroom_catalog()
+        if active:
+            resolved_lrcat = active[0]
+
+    if not resolved_lrcat or not resolved_lrcat.exists():
+        raise FileNotFoundError("No active Lightroom Classic .lrcat found for hybrid archival staging.")
+
+    dest_path_dir = Path(dest_dir).expanduser().resolve()
+    pulls_dir = (
+        Path(archival_pulls_dir).expanduser().resolve()
+        if archival_pulls_dir
+        else get_archival_pulls_dir()
+    )
+
+    info = inspect_catalog_photo(resolved_lrcat, int(photo_id))
+
+    # Step 1: Reuse already-published 4K/HD JPEG on disk if present (Zero-Copy Standard)
+    published = check_published_status(info["base_name"], pulls_dir)
+    if published is not None:
+        linked = _link_into_dest(published, dest_path_dir)
+        return {
+            "status": "reused_published",
+            "photo_id": info["photo_id"],
+            "base_name": info["base_name"],
+            "extension": info["extension"],
+            "needs_mcp_export": False,
+            "has_develop_adjustments": info["has_develop_adjustments"],
+            "output_path": str(linked),
+        }
+
+    # Step 2: If unadjusted standard JPEG/PNG/TIFF already exists on disk, link directly without MCP
+    src_path: Optional[Path] = info["source_path"]
+    if (
+        not info["requires_developed_render"]
+        and not info["has_develop_adjustments"]
+        and src_path is not None
+        and src_path.exists()
+        and info["ext_dot"] in PUBLISHED_IMAGE_EXTENSIONS
+    ):
+        linked = _link_into_dest(src_path, dest_path_dir)
+        return {
+            "status": "linked_unadjusted_source",
+            "photo_id": info["photo_id"],
+            "base_name": info["base_name"],
+            "extension": info["extension"],
+            "needs_mcp_export": False,
+            "has_develop_adjustments": False,
+            "output_path": str(linked),
+        }
+
+    # Step 3: Trigger live 4K sRGB JPEG Develop export via Lightroom Classic MCP
+    dest_path_dir.mkdir(parents=True, exist_ok=True)
+    export_args: dict[str, Any] = {
+        "photo_ids": [info["photo_id"]],
+        "destination": str(dest_path_dir),
+        "format": "jpeg",
+        "quality": int(jpeg_quality),
+        "width": int(max_edge_px),
+        "height": int(max_edge_px),
+        "on_existing": "overwrite",
+    }
+    caller = mcp_caller or _invoke_lightroom_mcp_tool
+
+    try:
+        mcp_res = caller("export_photos", export_args)
+        rendered_path: Optional[Path] = None
+        for cand in sorted(dest_path_dir.iterdir()):
+            if cand.is_file() and cand.stem.casefold() == info["base_name"].casefold() and cand.suffix.lower() in (".jpg", ".jpeg"):
+                rendered_path = cand
+                break
+        if rendered_path is not None or int(mcp_res.get("exported", 0)) >= 1:
+            return {
+                "status": "exported_via_mcp",
+                "photo_id": info["photo_id"],
+                "base_name": info["base_name"],
+                "extension": info["extension"],
+                "needs_mcp_export": True,
+                "has_develop_adjustments": info["has_develop_adjustments"],
+                "output_path": str(rendered_path or (dest_path_dir / f"{info['base_name']}.jpg")),
+                "mcp_result": mcp_res,
+            }
+    except Exception as export_exc:
+        if stage_collection_on_fallback:
+            try:
+                try:
+                    caller("create_collection", {"name": collection_name})
+                except Exception:
+                    pass
+                q_res = caller("add_to_collection", {"collection": collection_name, "photo_ids": [info["photo_id"]]})
+                return {
+                    "status": "staged_in_collection",
+                    "collection": collection_name,
+                    "photo_id": info["photo_id"],
+                    "base_name": info["base_name"],
+                    "extension": info["extension"],
+                    "needs_mcp_export": True,
+                    "has_develop_adjustments": info["has_develop_adjustments"],
+                    "mcp_queue_result": q_res,
+                    "mcp_export_request": {"tool": "export_photos", "arguments": export_args},
+                }
+            except Exception:
+                pass
+        return {
+            "status": "mcp_bridge_unavailable",
+            "photo_id": info["photo_id"],
+            "base_name": info["base_name"],
+            "extension": info["extension"],
+            "needs_mcp_export": True,
+            "has_develop_adjustments": info["has_develop_adjustments"],
+            "error": str(export_exc),
+            "mcp_export_request": {"tool": "export_photos", "arguments": export_args},
+        }
+
+    return {
+        "status": "mcp_export_incomplete",
+        "photo_id": info["photo_id"],
+        "base_name": info["base_name"],
+        "extension": info["extension"],
+        "needs_mcp_export": True,
+        "has_develop_adjustments": info["has_develop_adjustments"],
+        "mcp_export_request": {"tool": "export_photos", "arguments": export_args},
+    }
+
+
 def ensure_lightroom_closed(lrcat_path: Path) -> None:
     """Prevents SQLite lock contention when running full catalog indexing."""
     res = subprocess.run(["pgrep", "-f", "Adobe Lightroom Classic"], capture_output=True, text=True, check=False)
@@ -367,9 +705,7 @@ def ensure_lightroom_closed(lrcat_path: Path) -> None:
 def index_lrcat(lrcat_path: Path, out_json: Path) -> dict[str, Any]:
     """Reads Adobe Lightroom Classic (.lrcat) in read-only mode and indexes archival stock."""
     ensure_lightroom_closed(lrcat_path)
-    uri = f"file:{lrcat_path.resolve()}?mode=ro&nolock=1"
-    conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = connect_lrcat_readonly(lrcat_path)
 
     query = """
     SELECT
@@ -519,8 +855,24 @@ def flashbacks_cli_main(argv: Optional[list[str]] = None) -> None:
     p.add_argument("--before-date", help="Only photos captured before this date (YYYY-MM-DD)")
     p.add_argument("--limit", type=int, default=12, help="Max flashback clusters to return (default: 12)")
     p.add_argument("--extract-previews", action="store_true", help="Stage preview JPEGs into .flashback_candidates/")
+    p.add_argument("--stage-mcp-id", type=int, help="On-demand export a catalog photo_id to 4K JPEG via lightroom-mcp")
+    p.add_argument("--dest-dir", help="Destination folder for --stage-mcp-id (defaults to <project-dir>/archival)")
     p.add_argument("--out-json", help="Path to write JSON results")
     args = p.parse_args(argv)
+
+    if args.stage_mcp_id is not None:
+        dest = (
+            Path(args.dest_dir).expanduser().resolve()
+            if args.dest_dir
+            else (
+                Path(args.project_dir).expanduser().resolve() / "archival"
+                if args.project_dir
+                else get_archival_pulls_dir()
+            )
+        )
+        res = stage_developed_photo_via_mcp(args.stage_mcp_id, dest)
+        print(json.dumps(res, indent=2))
+        return
 
     gpx_file: Optional[Path] = None
     if args.gpx:

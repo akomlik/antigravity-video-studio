@@ -91,3 +91,20 @@ def test_auto_speech_pagination_primary_translation_and_emoji_ban(tmp_path: Path
 
     assert "ARGON QUOTAS" not in OUTRO_CREDITS_SUBLINE_EN.upper()
     assert "4K" in OUTRO_CREDITS_SUBLINE_EN and "4K" in OUTRO_CREDITS_SUBLINE_RU
+
+
+def test_half_transparent_hud_and_bottom_right_placement(tmp_path: Path):
+    from agvs_core.vintage_cards import render_telemetry_hud_widget
+
+    pt = {"spd_mph": 19.4, "pwr": 673, "hr": 146, "grad_pct": 8.4, "ele_ft": 410}
+    hud_br = tmp_path / "hud_br.png"
+    render_telemetry_hud_widget(pt, hud_br, units="imperial", lang="en", position="bottom_right", opacity=0.50)
+
+    with Image.open(hud_br) as im:
+        assert im.size == (3840, 2160)
+        # Top-left corner must be 100% transparent when HUD is in bottom_right
+        assert im.getpixel((160, 160))[3] == 0
+        # Card background sample inside bottom_right card (above label row) must be ~50% translucent
+        sample_px = im.getpixel((3840 - 88 - 80, 2160 - 88 - 224 + 18))
+        assert 105 <= sample_px[3] <= 155, f"Expected half-transparent HUD alpha (~128), got {sample_px}"
+

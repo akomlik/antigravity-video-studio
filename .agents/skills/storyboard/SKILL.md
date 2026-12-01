@@ -28,20 +28,23 @@ With **Google AI Ultra (`Gemini 4 Carbon / Argon`)**, run the entire Stage 0 co-
   Reads `my_digital_brain.md`, examines key thumbnails and `.lrcat` route flashbacks, weaves emotional callbacks, tightens the narrative arc around a single Controlling Idea (`Сверхзадача`), scripts punchy trilingual voice-overs, and designs the composite thumbnail.
 
 ## Execution Sequence
-1. **Pass 1 — Automated Prep & Proxy Extraction (Flash):** Run `ingest_and_sync_media.py` on the target folder (passing `--skip-bleequp-sync` if BleeqUP files were already fixed):
+1. **Pass 1 — Automated Prep, Proxy Extraction & Mandatory Visual Landmark GPX Anchoring:** Run `ingest_and_sync_media.py` on the target folder (passing `--skip-bleequp-sync` if BleeqUP files were already fixed, and `--gpx-anchor "CLIP@SEC=LAT,LON:LABEL"` for unmistakable visual landmarks in `*_head.jpg` / `*_strip.jpg` so camera clock alignment and `src_in=0.0` landmark openings are verified right at ingest before `Storyboard.md` is authored):
    ```bash
-   python3 ./.agents/skills/ingest-media/scripts/ingest_and_sync_media.py --project-dir "<path_to_folder>" --genre auto
+   python3 ./.agents/skills/ingest-media/scripts/ingest_and_sync_media.py --project-dir "<path_to_folder>" --genre auto \
+     --gpx-anchor "VIDEO_xxx.MP4@0.0=39.750113,3.163671:Landmark description"
    ```
-   *(Converts `.HEIC` to `.jpg`, extracts 640px proxy thumbnails into `.proxies/`, extracts QuickTime `ISO6709` GPS coordinates and GPX telemetry in Imperial (`mi`, `ft`, `mph`) & Metric, and creates the baseline `Storyboard.md`).*
+   *(Converts `.HEIC` to `.jpg`, extracts 640px `t=0.1s` `*_head.jpg` + `25%` `*_thumb.jpg` + `3x2` `*_strip.jpg` proxies into `.proxies/`, verifies `visual_gpx_anchors` against GPX telemetry in Imperial (`mi`, `ft`, `mph`) & Metric, and creates the baseline `Storyboard.md`).*
 
-1b. **Pass 1b — GPX Geospatial Flashback Discovery & Scavenging:**
+1b. **Pass 1b — GPX Geospatial Flashback Discovery & Strava + Garmin `.FIT` Segment Intelligence:**
    If a `.gpx` file is present in the project folder and `lightroom_catalog_dir` is configured in `studio.conf`:
    ```bash
    python3 ./.agents/skills/storyboard/scripts/find_gpx_flashbacks.py --project-dir "<path_to_folder>" --extract-previews
+   ~/.local/share/bio-observability/.venv/bin/python ./agvs_core/strava_intel.py --match-project "<path_to_folder>"
    ```
-   *(Scans the active Adobe Lightroom Classic catalog along the ride/hike route in < 3s, checks `LR_Published_4K/` status, stages top candidate preview JPEGs into `<path_to_folder>/.flashback_candidates/`, and surfaces both **4K Published Flashbacks** and **Unrated Hidden Gems** for co-creation selection).*
+   *(Scans the active Adobe Lightroom Classic catalog along the ride/hike route in < 3s, AND queries `strava-personal` / `agvs_core.strava_intel` to pair every notable Strava segment effort—All-Time PRs, 2nd/3rd medals, Post-2022 Era PRs, lifetime attempt counts, and fused Garmin Edge 1040 `.FIT` Firstbeat Stamina `start% -> end%`—directly to `VIDEO_*.MP4` `[src_in, src_out]` timecodes! If a chosen Lightroom flashback only exists in `.lrcat` as an un-exported RAW `.PEF`/`.DNG` or Develop-adjusted `.HEIC`, run `find_gpx_flashbacks.py --project-dir "<path_to_folder>" --stage-mcp-id <image_id>` or `stage_developed_photo_via_mcp` to render a developed 4K sRGB JPEG into `<path_to_folder>/archival/` via `lightroom-mcp`).*
 
 2. **Phase 2 — Creative Storyboard Polish & Memory Weaving (`Gemini 4 Carbon / Argon`):**
+   - **Article XIII POV Head-Turn & Intentional Gaze Investigation Law (Mandatory):** Every deliberate head-turn in BleeqUP/POV video and every non-calibration mid-ride BleeqUP snapshot (`IMG_*.JPG`) is an intentional director's cue! Audit dense (`<= 5s`) contact strips for all POV clips and read every `IMG_*.JPG` still. Whenever Alexander turns his head toward something (a creek bed, packed youth sports fields, construction cranes, scenic vista, roadside activity) or snaps a mid-ride photo, compute the exact GPX coordinate at `clip_start_utc + offset_s`, reverse-geocode via OpenStreetMap/web search to name the **exact trail, park, event, or landmark**, and include + narrate it in the story unless visually unusable ("garbage").
    - **Article XIII Long-Clip Semantic Subclip Rule:** For all video clips $\ge 12\text{s}$, never guess `src_in: 0.0` or `5.0`. Consult the programmatic `subclips` and `landmarks` indexed by `extract_video_subclips.py` (`agvs_core.ai_creative`) in `project_manifest.json` and Section 3 of `Storyboard.md`. When a scene mentions a landmark (e.g. Hotel Pollentia, Restaurante Miramar, Muralles d'Alcúdia, S'Àmfora), select `[src_in, src_in + dur]` to cleanly frame that landmark with at least 3.0–4.0s dwell time so the audience can absorb its history. Inspect key `.proxies/*_thumb.jpg` thumbnails and `.proxies/*_strip.jpg` contact sheets, converted `.jpg` stills, `.gpx` track points (including peak power sprints $\ge 600\text{ W}$), and any referenced YouTube URLs.
    - Cross-reference `./my_digital_brain.md` to identify emotional flashbacks, past trips, recurring people (Nina, cycling companions), or gear lore.
    - **Upfront "Controlling Idea" (`Сверхзадача`) Alignment Gate:** Before writing the full scene map, present 2–3 candidate **Controlling Ideas** via `ask_question` (*"What single emotional takeaway should this film build toward?"*). Once chosen, keep **1 Primary Narrative Spine + at most 1–2 supporting flashbacks**; bank any tangential memories into `my_digital_brain.md` for future rides so the film never feels over-stuffed.

@@ -297,7 +297,15 @@ def convert_heic_to_jpg(project_dir: Path) -> None:
 
         if needs_exif_sync and jpg_out.exists() and exiftool_bin:
             subprocess.run(
-                [exiftool_bin, "-overwrite_original", "-tagsFromFile", str(heic), "-all:all", str(jpg_out)],
+                [
+                    exiftool_bin,
+                    "-overwrite_original",
+                    "-tagsFromFile",
+                    str(heic),
+                    "-all:all",
+                    "--Orientation",
+                    str(jpg_out),
+                ],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -349,6 +357,24 @@ def convert_heic_to_jpg(project_dir: Path) -> None:
                 )
 
 
+def _infer_gpx_timezone_name(project_dir: Path) -> Optional[str]:
+    try:
+        gpx_p = select_primary_ride_gpx(project_dir)
+        if not gpx_p:
+            return None
+        pts, *_ = parse_gpx_with_summary(gpx_p)
+        if not pts:
+            return None
+        lat0, lon0 = pts[0]["lat"], pts[0]["lon"]
+        if 35.0 <= lat0 <= 45.0 and -10.0 <= lon0 <= 15.0:
+            return "Europe/Madrid"
+        if 32.0 <= lat0 <= 42.0 and -125.0 <= lon0 <= -114.0:
+            return "America/Los_Angeles"
+    except Exception:
+        pass
+    return None
+
+
 def run_bleequp_ranger_sync_if_needed(project_dir: Path, skip_sync: bool, force_resync: bool = False) -> None:
     """Runs `ranger-sync apply --auto-shift --rename-shifted --write-filesystem` when BleeqUP media is present."""
     if skip_sync:
@@ -362,21 +388,20 @@ def run_bleequp_ranger_sync_if_needed(project_dir: Path, skip_sync: bool, force_
         return
     sync_bin = find_binary("ranger-sync", required=False) or find_binary("bleequp-ranger-sync", required=False)
     if sync_bin:
-        print(f"Step 0b: Running {sync_bin} apply --auto-shift --rename-shifted --write-filesystem on {project_dir}...")
-        res = subprocess.run(
-            [
-                sync_bin,
-                "apply",
-                str(project_dir),
-                "--auto-shift",
-                "--rename-shifted",
-                "--write-filesystem",
-                "--overwrite-original",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        tz_name = _infer_gpx_timezone_name(project_dir)
+        cmd = [
+            sync_bin,
+            "apply",
+            str(project_dir),
+            "--auto-shift",
+            "--rename-shifted",
+            "--write-filesystem",
+            "--overwrite-original",
+        ]
+        if tz_name:
+            cmd.extend(["--timezone", tz_name])
+        print(f"Step 0b: Running {' '.join(cmd)}...")
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.stdout:
             print(res.stdout, end="")
         if res.returncode == 0:
@@ -392,11 +417,34 @@ def run_bleequp_ranger_sync_if_needed(project_dir: Path, skip_sync: bool, force_
 
 
 def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: float) -> Optional[str]:
-    """Extracts a lightweight 640px JPEG thumbnail at 25% into the clip AND a 3x2 contact strip for clips >= 10s."""
+    """Extracts a 640px t=0.1s head frame (`*_head.jpg`), a 25% thumbnail (`*_thumb.jpg`), and a 3x2 strip (`*_strip.jpg`)."""
     proxy_dir.mkdir(parents=True, exist_ok=True)
+    head_path = proxy_dir / f"{video_path.stem}_head.jpg"
     thumb_path = proxy_dir / f"{video_path.stem}_thumb.jpg"
     strip_path = proxy_dir / f"{video_path.stem}_strip.jpg"
     ffmpeg_bin = find_binary("ffmpeg", required=False)
+
+    if not head_path.exists() and ffmpeg_bin:
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                "0.1",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:-1",
+                "-q:v",
+                "4",
+                str(head_path),
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
     if not thumb_path.exists():
         if ffmpeg_bin:
@@ -512,6 +560,9 @@ def probe_media_file(filepath: Path, proxy_dir: Path) -> dict[str, Any]:
                 if loc_iso:
                     info["qt_lat"], info["qt_lon"] = parse_iso6709(str(loc_iso))
         info["proxy_thumb"] = generate_video_proxy_thumb(filepath, proxy_dir, info["duration_s"])
+        head_candidate = proxy_dir / f"{filepath.stem}_head.jpg"
+        if head_candidate.exists():
+            info["proxy_head_thumb"] = f".proxies/{head_candidate.name}"
     else:
         still_meta = probe_still_exif(filepath)
         info["width"] = still_meta["width"]
@@ -767,12 +818,126 @@ def verify_and_refine_bleequp_stop_sync(
     return False
 
 
+def parse_gpx_anchor_spec(spec: str) -> dict[str, Any]:
+    """Parses `CLIP[@SEC]=LAT,LON[:LABEL]` into a structured visual GPX ground-truth anchor."""
+    raw = (spec or "").strip()
+    if "=" not in raw:
+        raise ValueError(f"Invalid --gpx-anchor '{spec}'; expected CLIP[@SEC]=LAT,LON[:LABEL]")
+    lhs, rhs = raw.split("=", 1)
+    if "@" in lhs:
+        clip_ref, sec_str = lhs.rsplit("@", 1)
+        clip_offset_s = float(sec_str)
+    else:
+        clip_ref = lhs
+        clip_offset_s = 0.0
+
+    label = ""
+    coord_part = rhs
+    if ":" in rhs:
+        coord_part, label = rhs.split(":", 1)
+    parts = [p.strip() for p in coord_part.split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid coordinates in --gpx-anchor '{spec}'; expected LAT,LON")
+    return {
+        "clip": Path(clip_ref.strip()).name,
+        "clip_offset_s": round(clip_offset_s, 2),
+        "lat": float(parts[0]),
+        "lon": float(parts[1]),
+        "label": label.strip(),
+    }
+
+
+def verify_visual_gpx_anchors(
+    media_items: list[dict[str, Any]],
+    gpx_points: list[dict[str, Any]],
+    anchors: list[dict[str, Any]],
+    forward_los_max_s: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Cross-checks visual landmark frames (`clip@sec`) against GPX coordinates right at ingest time.
+
+    Records ground-truth `anchor_in_s` on the media item so downstream `/storyboard` and `/build-timeline`
+    never cut past `t=0.0s` when a landmark sign/bridge/building appears at clip start, and measures any
+    residual camera clock drift before it can propagate past Stage 0.
+    """
+    if not anchors or not gpx_points:
+        return []
+
+    by_key: dict[str, dict[str, Any]] = {}
+    for m in media_items:
+        fn = str(m.get("filename", ""))
+        by_key[fn.lower()] = m
+        by_key[Path(fn).stem.lower()] = m
+
+    verified: list[dict[str, Any]] = []
+    for anc in anchors:
+        clip_ref = str(anc.get("clip", "")).strip()
+        item = by_key.get(clip_ref.lower()) or by_key.get(Path(clip_ref).stem.lower())
+        if not item:
+            print(f"Warning: Visual GPX anchor clip '{clip_ref}' not found in media folder.")
+            continue
+        clip_dt = parse_media_utc(item, gpx_points)
+        if not clip_dt:
+            continue
+        offset_s = float(anc.get("clip_offset_s", 0.0))
+        frame_dt = clip_dt + dt.timedelta(seconds=offset_s)
+        pin_lat = float(anc["lat"])
+        pin_lon = float(anc["lon"])
+
+        dists = [(haversine_m(pin_lat, pin_lon, p["lat"], p["lon"]), p) for p in gpx_points]
+        min_d = min(d for d, _ in dists)
+        corridor = [p for d, p in dists if d <= min_d + 25.0]
+        best_pt = min(corridor, key=lambda p: abs((p["time"] - frame_dt).total_seconds()))
+        best_dist_m = round(haversine_m(pin_lat, pin_lon, best_pt["lat"], best_pt["lon"]), 1)
+
+        raw_delta_s = round((best_pt["time"] - frame_dt).total_seconds(), 2)
+        if 0.0 <= raw_delta_s <= forward_los_max_s:
+            residual_drift_s = 0.0
+        elif raw_delta_s > forward_los_max_s:
+            residual_drift_s = round(raw_delta_s - forward_los_max_s, 2)
+        else:
+            residual_drift_s = raw_delta_s
+
+        record = {
+            "clip": item["filename"],
+            "clip_offset_s": round(offset_s, 2),
+            "lat": pin_lat,
+            "lon": pin_lon,
+            "label": anc.get("label", ""),
+            "frame_utc": frame_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "matched_gpx_utc": best_pt["time"].isoformat(),
+            "distance_from_pin_m": best_dist_m,
+            "gpx_distance_mi": round(best_pt["dist_km"] * 0.621371, 2),
+            "gpx_distance_km": best_pt["dist_km"],
+            "raw_pass_delta_s": raw_delta_s,
+            "residual_clock_drift_s": residual_drift_s,
+            "status": "verified_locked" if abs(residual_drift_s) <= 5.0 else "clock_drift_detected",
+        }
+        item["visual_gpx_anchor"] = record
+        if isinstance(item.get("editorial"), dict):
+            item["editorial"]["recommended_in_s"] = round(offset_s, 2)
+            item["editorial"]["visual_anchor_locked"] = True
+        if abs(residual_drift_s) > 5.0:
+            print(
+                f"WARNING [GPX Landmark Anchor]: {item['filename']}@{offset_s:.1f}s ({anc.get('label', 'pin')}) "
+                f"shows {residual_drift_s:+.1f}s clock drift vs GPX ({best_dist_m}m from pin)!"
+            )
+        else:
+            print(
+                f"Locked GPX Landmark Anchor: {item['filename']}@{offset_s:.1f}s -> "
+                f"mi {record['gpx_distance_mi']} ({best_dist_m}m from pin, pass +{raw_delta_s:.1f}s, drift 0.0s)"
+            )
+        verified.append(record)
+    return verified
+
+
 def ingest_project_media(
     project_dir: Path,
     genre: str = "auto",
     skip_bleequp_sync: bool = False,
     force_resync: bool = False,
     mark_calibration: Optional[list[str]] = None,
+    gpx_anchors: Optional[list[str]] = None,
+    apply_anchor_shift: bool = False,
     studio_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Full Stage 0 media pre-processor: HEIC->JPG, ranger-sync, GPX telemetry, Storyboard sync, and manifest creation."""
@@ -823,9 +988,11 @@ def ingest_project_media(
     catalog_dir.mkdir(parents=True, exist_ok=True)
 
     cat_manifest_path = catalog_dir / "project_manifest.json"
+    saved_anchors: list[dict[str, Any]] = []
     if cat_manifest_path.exists():
         try:
             old_manifest = json.loads(cat_manifest_path.read_text(encoding="utf-8"))
+            saved_anchors = list(old_manifest.get("visual_gpx_anchors") or [])
             old_by_name = {m.get("filename", "").lower(): m for m in (old_manifest.get("media_inventory") or [])}
             for item in media_items:
                 prev = old_by_name.get(item.get("filename", "").lower())
@@ -839,11 +1006,49 @@ def ingest_project_media(
                         "subclip_indexed_at",
                         "exclude_from_timeline",
                         "calibration_clock_only",
+                        "visual_gpx_anchor",
                     ):
                         if preserve_key in prev and preserve_key not in item:
                             item[preserve_key] = prev[preserve_key]
         except Exception:
             pass
+
+    parsed_cli_anchors = [parse_gpx_anchor_spec(s) for s in (gpx_anchors or [])]
+    merged_anchor_map: dict[tuple[str, float], dict[str, Any]] = {}
+    for a in saved_anchors + parsed_cli_anchors:
+        key = (Path(str(a.get("clip", ""))).name.lower(), round(float(a.get("clip_offset_s", 0.0)), 2))
+        merged_anchor_map[key] = a
+    verified_anchors = verify_visual_gpx_anchors(media_items, gpx_points, list(merged_anchor_map.values()))
+
+    if apply_anchor_shift and verified_anchors:
+        drifted = [a for a in verified_anchors if abs(float(a.get("residual_clock_drift_s", 0.0))) > 5.0]
+        sync_bin = find_binary("ranger-sync", required=False) or find_binary("bleequp-ranger-sync", required=False)
+        if drifted and sync_bin:
+            median_shift = int(round(sorted(float(a["residual_clock_drift_s"]) for a in drifted)[len(drifted) // 2]))
+            bleequp_names = [m["filename"] for m in media_items if is_bleequp_filename(m["filename"])]
+            if bleequp_names and median_shift != 0:
+                spec = f"{','.join(bleequp_names)}:{median_shift:+d}s"
+                subprocess.run(
+                    [
+                        sync_bin,
+                        "apply",
+                        str(p_dir),
+                        "--shift-files",
+                        spec,
+                        "--rename-shifted",
+                        "--write-filesystem",
+                        "--overwrite-original",
+                    ],
+                    check=False,
+                )
+                media_items = [probe_media_file(f, proxy_dir) for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+                for item in media_items:
+                    if item["filename"].lower() in calib_set:
+                        item["calibration_clock_only"] = True
+                        item["exclude_from_timeline"] = True
+                    item["editorial"] = compute_editorial_guidance(item, detected_genre, gpx_points)
+                media_items.sort(key=lambda m: ((parse_media_utc(m, gpx_points) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)).timestamp(), m.get("filename", "")))
+                verified_anchors = verify_visual_gpx_anchors(media_items, gpx_points, list(merged_anchor_map.values()))
 
     storyboard_file, storyboard_status = sync_storyboard_non_destructive(
         p_dir, catalog_dir, genre=detected_genre, media_items=media_items
@@ -862,6 +1067,7 @@ def ingest_project_media(
         "detected_genre": detected_genre,
         "gpx_file": gpx_files[0].name if gpx_files else None,
         "archival_gpx_files": [g.name for g in archival_gpx],
+        "visual_gpx_anchors": verified_anchors,
         "music_library_root": "03_Audio_Library/01_Curated_BGM",
         "recommended_music_candidates": recommend_music_tracks(detected_genre, studio_root=root, allow_online_probe=False),
         "project_summary": {
@@ -898,6 +1104,17 @@ def ingest_cli_main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--skip-bleequp-sync", action="store_true")
     parser.add_argument("--force-resync", action="store_true")
     parser.add_argument("--mark-calibration", nargs="*", default=[])
+    parser.add_argument(
+        "--gpx-anchor",
+        action="append",
+        default=[],
+        help="Visual landmark GPX anchor `CLIP[@SEC]=LAT,LON[:LABEL]` verified right at ingest time",
+    )
+    parser.add_argument(
+        "--apply-anchor-shift",
+        action="store_true",
+        help="Automatically apply ranger-sync shift if visual GPX anchors detect >5s residual clock drift",
+    )
     parser.add_argument("--studio-root", default=str(STUDIO_ROOT))
     args = parser.parse_args(argv)
 
@@ -907,5 +1124,7 @@ def ingest_cli_main(argv: Optional[list[str]] = None) -> None:
         skip_bleequp_sync=args.skip_bleequp_sync,
         force_resync=args.force_resync,
         mark_calibration=args.mark_calibration,
+        gpx_anchors=args.gpx_anchor,
+        apply_anchor_shift=args.apply_anchor_shift,
         studio_root=Path(args.studio_root),
     )

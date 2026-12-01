@@ -1,0 +1,80 @@
+# Antigravity Video Studio (AGVS) — Evolution & 4K Upgrade Roadmap
+
+**Created:** November 29, 2026  
+**Target Horizon:** Winter 2026/27 California Block $\rightarrow$ **Spring 2027 Mallorca Season (`Apr 1 – Jun 18, 2027`)**  
+**Related Pillars:** [`editing_constitution.md`](./editing_constitution.md) · [`my_digital_brain.md`](./my_digital_brain.md) · [`00_Archive_Indexes/channel_branding/channel_layout.json`](./00_Archive_Indexes/channel_branding/channel_layout.json)
+
+---
+
+## 1. Baseline Already Live (Completed Nov 28–29, 2026)
+
+- **`@akomlik` Storefront Redesigned:**
+  - Custom `2560×1440` Bay of Pollença / Formentor widescreen banner (`TWO WHEELS · TWO COASTS · STORIES IN 4K`).
+  - Full `936`-character channel bio & discovery keywords connecting Silicon Valley engineering, `2000–2009` SCCA/GGLC Autocross leadership, California SJBC & Mallorca road cycling, X3 Force longevity, and `[CC]` EN/UA/RU subtitles.
+  - Channel auto-trailer set to *Another Day in Paradise* (`ngs-_Xc92_k`).
+  - Public playlist cleanup completed (8 third-party saved lists $\rightarrow$ `private`; 3 early family/craft lists $\rightarrow$ `unlisted`) and **7 curated Home-tab shelves** installed, anchored by `LOTUS #84 · GGLC AUTO-X` (`ge6UHY-Bw0M`) on the Motorsport shelf.
+- **Constitution Laws Codified (`editing_constitution.md` Articles III & XI):**
+  - **Dual Search + Browse Titles** (curiosity hook + explicit `Mallorca` + climb/town landmark) and **18–24 Targeted SEO Tags Minimum** (applied to `PGvbuUYT7uo`, `nHZG3wULid4`, `hD8sxVWxpQc`, and `ge6UHY-Bw0M`).
+  - **`A1` Live On-Ride Conversation Priority** ("Show, Don't Summarize" — play clear `5s–20s` live banter uncut with `A4` VO silent).
+  - **Mandatory 4K Scenic + Music "Breathing Room" Swells** (`<= 55–60%` VO coverage; `2–3` un-ducked `15s–45s` `A2` musical swells over `5s–10s` 4K vistas, plus opt-in `"scenic_tv_feature"` `8–18 min` profile for 42"+ 4K TV viewing).
+
+---
+
+## 2. Phase 1: True-4K Camera + 2-Person Wireless Mic Kit (Cyber Monday Spec)
+
+### Why This Exact Combo Hits Every Use Case
+1. **Camera Bundle — `DJI Osmo Action 5 Pro Standard Combo` (`$319`):**
+   - Includes the **Magnetic Quick-Release Adapter Mount** (standard GoPro 2-prong tabs that bolt straight onto the bottom of your existing dual Garmin mount), protective frame, `1950 mAh` Extreme Battery Plus (up to 4h; plenty for intermittent `QuickCapture` clips on a 60–70 mile ride), and **`47 GB` of built-in storage**.
+   - **Bonus for Crocodile Beach («скалки»):** Waterproof to **`20m` (`65 ft`) bare without any dive housing**, so it doubles as an underwater/coastal swim camera!
+   - Skip the `$419` *Adventure Combo* (you don't need a 1.5m selfie pole on PCH rides) and skip third-party `"58-in-1"` plastic junk bundles. *(Note: `Essential Combo` at `$309` is identical minus 1 curved adhesive helmet pad.)*
+2. **2-Person Wireless Mics for Dialogues with Nina — `DJI Mic Mini (2 TX + 1 RX + Charging Case)` (`~$79–$99`):**
+   - **Two `10g` clip/magnetic transmitters (`TX1` + `TX2`)** + wind muffs—one for you, one for Nina—all stored and charged together inside a single pocket case so tiny transmitters never get lost in travel bags.
+   - **Works seamlessly with BOTH cameras:**
+     - **With `Osmo Action 5 Pro`:** Both `TX1` and `TX2` pair **directly to the camera via `OsmoAudio`** (leave the receiver in the case!).
+     - **With `iPhone 15 Pro` (Palma / markets / villa chats):** Snap the tiny USB-C receiver (`RX`) straight into the iPhone's bottom USB-C port for instant 2-person wireless audio in 4K iPhone clips too!
+   - On solo rides where you plan to use studio `A4` voice-over, just leave the mics at home and ride camera-only.
+
+> **Hardware Guardrail — Never Rigidly Mount the iPhone on Road Handlebars:**  
+> High-frequency road buzz (`70–90 psi` tires over chip-seal, descents, and cattle grids) permanently degrades iPhone Optical Image Stabilization (OIS) actuators and bakes the phone in direct Mallorca sun. Keep the iPhone safely in your jersey pocket.
+
+### Streamlined Kit & Cockpit Integration
+
+| Component | Target Gear | Role on the Bike & Trips |
+| :--- | :--- | :--- |
+| **Primary 4K Road & Swim Cam** | **DJI Osmo Action 5 Pro (`Standard Combo`)** | True `4K60`, `1/1.3"` HDR sensor, `47 GB` built-in storage, `20m` bare waterproofing (Skalki swims!), 1-press QuickCapture right under Garmin, and 1-sec magnetic pop-off at cafés/viewpoints. |
+| **2-Person Dialogue Mic Kit** | **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** | Dual `10g` mics for conversations with Nina—pairs receiver-free to Action 5 Pro (`OsmoAudio`) *and* plugs into iPhone 15 Pro via the included USB-C `RX`. |
+| **Cockpit Mount (Already Owned!)** | **Existing Dual Garmin / GoPro Out-Front Mount** | Swap the modified bottom Bontrager light adapter back to standard GoPro 2-prong tabs and leave the Action 5 Pro mounted cleanly underneath the Garmin Edge 1040 all season. |
+| **Optional Memory Expansion** | **`256GB` microSDXC (`V30 A2`, e.g. SanDisk Extreme / Samsung PRO Plus, `~$22`)** | Expands built-in `47 GB` storage to `6+ hours` of 4K60 footage (must be rated `V30 A2`). |
+| **Secondary Instant-Glance Cam** | **BleeqUP Ranger Glasses** *(Existing)* | Keep for instant 1-tap head-turn moments (`"¡Hola!"` peloton passes, sideways glances at friends, goats, or landmarks) that a forward bar camera can't see. |
+| **Pocket Cinema & Stills Cam** | **iPhone 15 Pro** *(Existing)* | Pocketed safely; used at cafés, market strolls, summit panoramas, 2-mic chats with Nina, and staged mini-tripod pass-bys. |
+
+### Pre-Trip Setup Checklist (`Before Apr 1, 2027`)
+- [x] Order **DJI Osmo Action 5 Pro Standard Combo** *(Ordered Nov 30, 2026 via Sweetwater w/ 2-yr warranty + Capital One rewards; ETA Dec 1 in Palm Springs)*.
+- [x] Order **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** *(Ordered Nov 30, 2026 via Amazon to Palm Springs)*.
+- [ ] Optional `256GB V30 A2` microSDXC card *(built-in `47 GB` storage works out of the box immediately)*.
+- [ ] Swap bottom mount adapter back to GoPro prongs under the Garmin Edge 1040.
+- [ ] Configure Action 5 Pro to **`4K 60fps` (or `4K 30fps`)**, `RockSteady`, built-in wind-noise reduction `On`, and `QuickCapture` enabled (1 press wakes & records; 1 press stops & sleeps to save battery).
+- [ ] Sync camera clock via DJI Mimo app before first ride so `ingest_and_sync_media.py` merges DJI `.MP4` + BleeqUP `VIDEO_*.MP4` + iPhone `IMG_*.MOV` seamlessly against GPX.
+
+---
+
+## 3. Phase 2: Paid Music Upgrade for 42"+ 4K TV Swells
+
+### Why Upgrade Beyond Free Loops
+Free `CreatorMix` and YouTube Audio Library tracks work well ducked under dense narration, but when `A4` voice-over steps back for `20s–45s+` **4K TV scenic swells**, full-arc tracks (`3–4 min` real acoustic/indie-folk guitar, dynamic builds, and optional vocals) elevate the emotional feel dramatically.
+
+### Action Plan (`Artlist` vs. `Epidemic Sound`)
+- [ ] **Test a 30-day trial of Epidemic Sound** (`~$10–$15/mo` monthly flexibility) or **Artlist Social** (`~$10–$16/mo` billed annually; what *The Kim & Mike Show* uses—*Ziv Moran*, *Ian Post*, *Tony Peterson*).
+- [ ] **Mandatory First Step Before Uploading:** Connect `@akomlik` (`UCPnZPAb5gGB8kgkUR_Nb_gw`) to the service's **Safelist / Clearlist** dashboard so every video published during an active subscription remains copyright-cleared forever (Flickr `_RU.mp4` uploads have no Content ID claims).
+- [ ] Drop downloaded `.mp3`/`.wav` tracks into `03_Audio_Library/01_Curated_BGM/<Category>/` via `save_music_track.py` (`[BPM]_[Mood]_[TrackName]_[Artist].mp3`)—100% compatible with `agvs_core.audio_dsp` (`-15.5 LUFS` open swell / `-26.5 LUFS` ducked speech).
+
+---
+
+## 4. Phase 3: AGVS Engine & Storytelling Enhancements
+
+- [ ] **Optional Slanted Polaroid In-Video Snapshot Pop-Ins (`agvs_core.vintage_cards`):** Render angled white-bordered photo callouts on `V2` paired with a subtle camera-shutter SFX (`03_Audio_Library/02_SFX/`) so quick companion/flashback photos appear over moving 4K road video without breaking forward momentum.
+- [ ] **Optional Thumbnail Series Pill (`thumbnail.series_badge` in `Storyboard.md`):** Support a clean, consistent series badge (e.g., `MALLORCA • SPRING 2027`) alongside 2–4 word magazine headlines (`RODE WITH A PRO`, `LOTUS #84`) to encourage playlist binge-watching.
+- [ ] **Banked High-Potential Signature Films Ready in Archive:**
+  1. ***"From Lotus #84 to Road Bikes"*** — Origin story bridging `2000–2009` SCCA & GGLC Autocross leadership (`491` Lightroom photos + Salinas/Marina action shots + `2010–2011` Fort Ord / Mt. Hamilton crossover folders) to SJBC Masters & Mallorca cycling.
+  2. ***Petra & Father Junípero Serra (`Mallorca ↔ California`)*** — Next Petra ride weaving in the newly cataloged April 13, 2019 Serra Museum SJBC 4K stills (`05_Stock_Mallorca/P1120024.jpg`–`APC_1609_*.jpg`) and May 2024 Franz & Anne monument shots (`IMG_7914.jpg`).
+  3. ***Spring 2027 Mallorca Block (`Apr 1 – Jun 18, 2027`)*** — Inaugural true-4K60 under-Garmin camera season, including `"scenic_tv_feature"` (`8–18 min`) 4K TV cuts for iconic Tramuntana/Formentor days (and potential ride meetup with Kim & Mike!).

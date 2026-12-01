@@ -503,22 +503,33 @@ def cross_link_flickr_on_youtube(entry: dict[str, Any], flickr_url: str) -> None
         return
     try:
         yt_meta = json.loads(yt_meta_path.read_text(encoding="utf-8"))
+        yt_meta["published_flickr_url"] = flickr_url
         vid_id = yt_meta.get("published_video_id")
         if not vid_id:
+            yt_meta_path.write_text(json.dumps(yt_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             return
-        yt_meta["published_flickr_url"] = flickr_url
+        desc = yt_meta.get("description", "")
+        if flickr_url not in desc:
+            ru_link_line = f"🔊 Версия с авторской озвучкой на русском (Flickr): {flickr_url}\n\n"
+            if "🌐 ПО-РУССКИ\n" in desc:
+                desc = desc.replace("🌐 ПО-РУССКИ\n", f"🌐 ПО-РУССКИ\n{ru_link_line}")
+            else:
+                desc = f"{desc.rstrip()}\n\n{ru_link_line.strip()}"
+            yt_meta["description"] = desc
         yt_meta_path.write_text(json.dumps(yt_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-        from agvs_core.youtube_pub import get_youtube_service
+        from agvs_core.youtube_pub import build_facebook_promo, get_youtube_service, update_existing_video_via_api
 
+        build_facebook_promo(Path(cat_dir), yt_meta)
         yt = get_youtube_service()
+        update_existing_video_via_api(yt_meta_path, vid_id, skip_playlists=True, skip_captions=True, youtube=yt)
         existing = yt.commentThreads().list(part="snippet", videoId=vid_id).execute().get("items", [])
         for item in existing:
             txt = item["snippet"]["topLevelComment"]["snippet"].get("textOriginal", "")
             if flickr_url in txt or "flickr.com" in txt:
                 return
         comment_text = (
-            f"🔊 Русская версия (с русской озвучкой) на Flickr:\n"
+            f"🔊 Версия с авторской озвучкой на русском (Flickr):\n"
             f"👉 {flickr_url}\n\n"
             f"💬 Subtitles [CC] available on this video in English, Українська & Русский."
         )
@@ -592,4 +603,10 @@ def main(argv: list[str] | None = None) -> int:
     register_in_flickr_index(meta, flickr_url)
     cross_link_flickr_on_youtube(meta, flickr_url)
     print(f"Live Flickr URL: {flickr_url}")
+    if meta.get("cat_dir"):
+        try:
+            from agvs_core.export_cleanup import cleanup_verified_project_exports
+            cleanup_verified_project_exports(Path(meta["cat_dir"]))
+        except Exception:
+            pass
     return 0

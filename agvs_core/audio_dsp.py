@@ -11,16 +11,14 @@ from typing import Any
 from agvs_core.config import find_binary, get_studio_root
 
 TRIM_ONLY_VO_FILTER = (
-    "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB,"
-    "areverse,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB,areverse"
+    "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.04:detection=peak,"
+    "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.04:detection=peak,areverse"
 )
 
 STUDIO_DRY_CORE_FILTER = (
-    "highpass=f=95,"
-    "equalizer=f=380:width_type=q:w=1.4:g=-4.5,"
-    "equalizer=f=600:width_type=q:w=1.6:g=-2.5,"
-    "afftdn=nr=12:nf=-38:tn=1,"
-    "agate=range=0.06:threshold=0.040:ratio=3.5:attack=10:release=90,"
+    "highpass=f=90,"
+    "equalizer=f=380:width_type=q:w=1.4:g=-1.8,"
+    "equalizer=f=2800:width_type=q:w=1.2:g=1.5,"
     "loudnorm=I=-16:TP=-1.5:LRA=9"
 )
 
@@ -194,10 +192,10 @@ def calculate_bgm_gains(
     target_ducked_db: float | None = None,
     max_peak_headroom_db: float = -1.5,
     base_riding_db: float = -19.5,
-    duck_amount_db: float = 14.0,
+    duck_amount_db: float = 14.5,
     mellow_boost_db: float = 1.5,
-    max_riding_lufs: float = -19.5,
-    max_ducked_lufs: float = -33.5,
+    max_riding_lufs: float = -21.5,
+    max_ducked_lufs: float = -36.5,
 ) -> dict[str, Any]:
     """
     Calculate broadcast-balanced BGM fader gains, 180Hz midrange RMS, EBU R128 LUFS ceiling,
@@ -407,7 +405,7 @@ def resolve_sfx_start_s(
 def prepare_paced_voiceovers(
     proj_dir: Path,
     vo_cues: list[dict[str, Any]],
-    languages: tuple[str, ...] = ("en", "ua", "ru"),
+    languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
 ) -> dict[str, list[tuple[str, float, float, Path]]]:
     """
     Normalize and trim synthesized voiceover stems for each available language without double-dereverb or atempo stretching,
@@ -447,16 +445,23 @@ def prepare_paced_voiceovers(
 
 
 def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs: list[dict[str, Any]]) -> None:
-    """Extract sample-accurate boosted live dialogue stems (using filter-level atrim after -i)."""
+    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS without wind pumping."""
     if not boosted_dialogs:
         return
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
-    default_af = "highpass=f=120,lowpass=f=7000,volume=18.0dB,dynaudnorm=f=100:g=7:p=0.92,volume=4.0dB,alimiter=limit=0.96"
+    default_af = (
+        "highpass=f=170,highpass=f=170,lowpass=f=5800,"
+        "afftdn=nr=15:nf=-38:tn=1,"
+        "acompressor=threshold=-24dB:ratio=2.5:attack=12:release=220:makeup=6dB,"
+        "loudnorm=I=-16:TP=-1.5:LRA=9"
+    )
     for bd in boosted_dialogs:
+        if bd.get("stem_only", False) or not bd.get("source"):
+            continue
         src = raw_dir / bd["source"]
         dst = proj_dir / bd["stem_file"]
         src_in = float(bd.get("src_in", 0.0))
-        dur = float(bd["dur"])
+        dur = float(bd.get("stem_dur", bd["dur"]))
         af = bd.get("filter", default_af)
         chain = f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,{af}"
         subprocess.run(
@@ -483,7 +488,8 @@ def build_broadcast_audio_mixes(
     sfx_cues: list[dict[str, Any]],
     vo_cues: list[dict[str, Any]],
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
-    languages: tuple[str, ...] = ("en", "ua", "ru"),
+    live_subtitles: list[dict[str, Any]] | None = None,
+    languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
 ) -> float:
     """
     Build sample-accurate 4-track broadcast audio masters (`full_audio_{lang}.m4a`) with:
@@ -505,21 +511,24 @@ def build_broadcast_audio_mixes(
     for cut in cuts_spec:
         cut_num = int(cut["cut_num"])
         dur = float(cut["dur"])
-        if cut.get("is_still", False):
-            curr_t += dur
-            continue
-
         if cut_num in bd_by_cut:
             bd = bd_by_cut[cut_num]
             stem_p = proj_dir / bd["stem_file"]
             gain_db = float(bd.get("mix_gain_db", 0.0))
+            stem_in = float(bd.get("stem_in", 0.0))
             cam_inputs.extend(["-i", str(stem_p)])
             cam_filter_parts.append(
-                f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=0:{dur:.2f},asetpts=PTS-STARTPTS,"
-                f"adelay={int(curr_t * 1000)}|{int(curr_t * 1000)},apad=whole_dur={total_dur}s[c{cut_num}]"
+                f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=start={stem_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
-            dialog_windows.append((curr_t, curr_t + dur))
+            if bd.get("duck_bgm", True):
+                duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
+                if curr_t + duck_off < curr_t + dur:
+                    dialog_windows.append((curr_t + duck_off, curr_t + dur))
             input_idx += 1
+        elif cut.get("is_still", False):
+            curr_t += dur
+            continue
         else:
             src = cut["source"]
             src_in = float(cut.get("src_in", 0.0))
@@ -528,14 +537,18 @@ def build_broadcast_audio_mixes(
             gain_val = float(cut.get("a1_gain") if cut.get("a1_gain") is not None else -14.0)
             cam_filter_parts.append(
                 f"[{input_idx}:a]highpass=f=90,volume={gain_val:.1f}dB,asetpts=PTS-STARTPTS,"
-                f"adelay={int(curr_t * 1000)}|{int(curr_t * 1000)},apad=whole_dur={total_dur}s[c{cut_num}]"
+                f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
             input_idx += 1
         curr_t += dur
 
     cam_stem = proj_dir / "camera_audio_master.wav"
     if input_idx > 0:
-        cam_mix_inputs = "".join(f"[c{c['cut_num']}]" for c in cuts_spec if not c.get("is_still", False))
+        cam_mix_inputs = "".join(
+            f"[c{c['cut_num']}]"
+            for c in cuts_spec
+            if (int(c["cut_num"]) in bd_by_cut or not c.get("is_still", False))
+        )
         cam_fc = ";".join(cam_filter_parts) + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=first:dropout_transition=0:normalize=0[cam_master]"
         subprocess.run(
             [
@@ -649,7 +662,12 @@ def build_broadcast_audio_mixes(
         if vo_cues and not avail_vo and lang != "en":
             continue
 
-        speech_wins = list(dialog_windows) + [(st, st + dur) for st, dur, _ in avail_vo]
+        sub_wins = [
+            (float(ls["start_s"]), float(ls["end_s"]))
+            for ls in (live_subtitles or [])
+            if "start_s" in ls and "end_s" in ls
+        ]
+        speech_wins = list(dialog_windows) + sub_wins + [(st, st + dur) for st, dur, _ in avail_vo]
         vol_expr = build_bgm_ducking_volume_expr(speech_wins, duck_db=duck_amount_db, ramp_s=0.35)
 
         vo_inputs: list[str] = []

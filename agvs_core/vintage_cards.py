@@ -30,6 +30,7 @@ COLOR_BORDER_UMBER = (92, 80, 67, 255)        # #5C5043 (Outer 3px border)
 COLOR_NEATLINE = (216, 207, 192, 255)         # #D8CFC0 (Inner 1px neatline)
 COLOR_CRIMSON = (184, 58, 42, 255)            # #B83A2A (Accent stripe, highlights)
 COLOR_FOREST_GREEN = (45, 106, 79, 255)       # #2D6A4F (Start pin, normal metrics)
+DEFAULT_HUD_OPACITY = 0.50                    # ~50% translucent glassmorphic HUD default
 
 # Comprehensive Unicode emoji / pictograph / variation-selector / ZWJ stripper
 # Preserves heavy right-wards arrow \u2794 ('➔') used in route subtitle specs.
@@ -227,22 +228,43 @@ def draw_vintage_card(
     radius: int = 18,
     accent_color: tuple[int, int, int, int] = COLOR_CRIMSON,
     accent_width: int | None = None,
+    bg_alpha: int | None = None,
 ) -> None:
     """Render the unified Warm Vintage Parchment card with soft drop shadow, neatline, and accent bar."""
     x0, y0, x1, y1 = box
     cw = max(10, x1 - x0)
     ch = max(10, y1 - y0)
 
+    eff_bg_alpha = COLOR_PARCHMENT_FILL[3] if bg_alpha is None else max(40, min(255, int(bg_alpha)))
+    is_translucent = eff_bg_alpha < 210
+    shadow_alpha = 97 if not is_translucent else max(18, int(round(97 * (eff_bg_alpha / 242.0) * 0.65)))
+    fill_col = (COLOR_PARCHMENT_FILL[0], COLOR_PARCHMENT_FILL[1], COLOR_PARCHMENT_FILL[2], eff_bg_alpha)
+    border_col = (
+        COLOR_BORDER_UMBER
+        if not is_translucent
+        else (COLOR_BORDER_UMBER[0], COLOR_BORDER_UMBER[1], COLOR_BORDER_UMBER[2], min(255, max(80, int(round(eff_bg_alpha * 1.15)))))
+    )
+    neatline_col = (
+        COLOR_NEATLINE
+        if not is_translucent
+        else (COLOR_NEATLINE[0], COLOR_NEATLINE[1], COLOR_NEATLINE[2], min(255, max(64, int(round(eff_bg_alpha * 0.90)))))
+    )
+    eff_accent = (
+        accent_color
+        if not is_translucent
+        else (accent_color[0], accent_color[1], accent_color[2], min(255, max(155, int(round(eff_bg_alpha * 1.55)))))
+    )
+
     pad = 48
     s_img = Image.new("RGBA", (cw + pad * 2, ch + pad * 2), (0, 0, 0, 0))
     s_draw = ImageDraw.Draw(s_img)
-    s_draw.rounded_rectangle([pad, pad, pad + cw, pad + ch], radius=radius, fill=(25, 20, 16, 97))
+    s_draw.rounded_rectangle([pad, pad, pad + cw, pad + ch], radius=radius, fill=(25, 20, 16, shadow_alpha))
     s_blur = s_img.filter(ImageFilter.GaussianBlur(14))
     canvas.alpha_composite(s_blur, (x0 - pad + 6, y0 - pad + 10))
 
     draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=COLOR_PARCHMENT_FILL, outline=COLOR_BORDER_UMBER, width=3)
-    draw.rounded_rectangle([x0 + 8, y0 + 8, x1 - 8, y1 - 8], radius=max(4, radius - 6), outline=COLOR_NEATLINE, width=1)
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=fill_col, outline=border_col, width=3)
+    draw.rounded_rectangle([x0 + 8, y0 + 8, x1 - 8, y1 - 8], radius=max(4, radius - 6), outline=neatline_col, width=1)
 
     if accent_side == "left":
         aw = accent_width if accent_width is not None else 20
@@ -345,6 +367,34 @@ def render_corner_map_widget(
 # ---------------------------------------------------------------------------
 # Telemetry HUD Widget
 # ---------------------------------------------------------------------------
+_HUD_POS_SUFFIXES: dict[str, str] = {
+    "top_left": "",
+    "bottom_right": "_br",
+    "bottom_left": "_bl",
+    "top_right": "_tr",
+}
+
+
+def _hud_box_for_position(
+    position: str,
+    hud_w: int,
+    hud_h: int,
+    canvas_size: tuple[int, int] = (3840, 2160),
+    margin: int = 88,
+) -> tuple[int, int, int, int]:
+    w, h = canvas_size
+    pos_norm = (position or "top_left").strip().lower()
+    if pos_norm == "bottom_right":
+        x0, y0 = w - hud_w - margin, h - hud_h - margin
+    elif pos_norm == "bottom_left":
+        x0, y0 = margin, h - hud_h - margin
+    elif pos_norm == "top_right":
+        x0, y0 = w - hud_w - margin, margin
+    else:
+        x0, y0 = margin, margin
+    return (x0, y0, x0 + hud_w, y0 + hud_h)
+
+
 def render_telemetry_hud_widget(
     pt: dict,
     out_png: Path,
@@ -352,25 +402,34 @@ def render_telemetry_hud_widget(
     canvas_size: tuple[int, int] = (3840, 2160),
     units: str = "imperial",
     lang: str = "en",
+    position: str = "top_left",
+    opacity: float = DEFAULT_HUD_OPACITY,
 ) -> Path:
-    """Render a 4K transparent overlay PNG with a Warm Vintage Parchment Telemetry HUD."""
+    """Render a 4K transparent overlay PNG with a half-transparent Warm Vintage Parchment Telemetry HUD."""
     w, h = canvas_size
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
-    hud_w, hud_h = 1380, 240
-    x0, y0 = 96, 96
-    x1, y1 = x0 + hud_w, y0 + hud_h
+    hud_w, hud_h = 1320, 224
+    x0, y0, x1, y1 = _hud_box_for_position(position, hud_w, hud_h, canvas_size=canvas_size, margin=88)
+    bg_alpha = max(60, min(255, int(round(float(opacity) * 255.0))))
 
-    draw_vintage_card(img, (x0, y0, x1, y1), accent_side="left", radius=22, accent_color=COLOR_CRIMSON)
+    draw_vintage_card(
+        img,
+        (x0, y0, x1, y1),
+        accent_side="left",
+        radius=22,
+        accent_color=COLOR_CRIMSON,
+        bg_alpha=bg_alpha,
+    )
     draw = ImageDraw.Draw(img)
 
-    font_val = load_apple_font("hero_title", 72)
+    font_val = load_apple_font("hero_title", 68)
 
     if units == "metric":
         spd_kmh = pt.get("spd_kmh", pt.get("spd_mph", 0.0) * 1.609344)
         ele_m = pt.get("ele_m", int(round(pt.get("ele_ft", 0) * 0.3048)))
-        font_unit = load_apple_font("section_header", 32, text="КМ/Ч ВАТТ УД/МИН М КМ/ГОД УД/ХВ")
-        font_lbl = load_apple_font("card_subtitle", 26, text="СКОРОСТЬ МОЩНОСТЬ ПУЛЬС УКЛОН ШВИДКІСТЬ ПОТУЖНІСТЬ УХИЛ")
+        font_unit = load_apple_font("section_header", 30, text="КМ/Ч ВАТТ УД/МИН М КМ/ГОД УД/ХВ")
+        font_lbl = load_apple_font("card_subtitle", 25, text="СКОРОСТЬ МОЩНОСТЬ ПУЛЬС УКЛОН ШВИДКІСТЬ ПОТУЖНІСТЬ УХИЛ")
         if lang in ("ua", "uk"):
             metrics = [
                 ("ШВИДКІСТЬ", f"{spd_kmh:.1f}", "КМ/ГОД", COLOR_CRIMSON),
@@ -393,8 +452,8 @@ def render_telemetry_hud_widget(
                 ("GRADE", f"{pt.get('grad_pct', 0.0):+.1f}%", f"{ele_m} M", COLOR_FOREST_GREEN),
             ]
     else:
-        font_unit = load_apple_font("section_header", 32)
-        font_lbl = load_apple_font("card_subtitle", 26)
+        font_unit = load_apple_font("section_header", 30)
+        font_lbl = load_apple_font("card_subtitle", 25)
         metrics = [
             ("SPEED", f"{pt.get('spd_mph', 0.0):.1f}", "MPH", COLOR_CRIMSON),
             ("POWER", str(pt.get("pwr", 0)), "WATTS", COLOR_CRIMSON),
@@ -402,18 +461,24 @@ def render_telemetry_hud_widget(
             ("GRADE", f"{pt.get('grad_pct', 0.0):+.1f}%", f"{pt.get('ele_ft', 0)} FT", COLOR_FOREST_GREEN),
         ]
 
+    div_col = (COLOR_NEATLINE[0], COLOR_NEATLINE[1], COLOR_NEATLINE[2], min(255, bg_alpha))
+    use_halo = bg_alpha < 210
+    halo_w = 2 if use_halo else 0
+    halo_fill = (250, 246, 238, 175) if use_halo else None
+
     col_w = (hud_w - 44) // 4
     for idx, (label, val, unit, accent_col) in enumerate(metrics):
-        cx = x0 + 44 + idx * col_w + 24
+        cx = x0 + 44 + idx * col_w + 22
         if idx > 0:
-            draw.line([(x0 + 44 + idx * col_w, y0 + 26), (x0 + 44 + idx * col_w, y1 - 26)], fill=COLOR_NEATLINE, width=2)
-        draw.text((cx, y0 + 24), label, font=font_lbl, fill=COLOR_UMBER_INK)
-        draw.text((cx, y0 + 64), val, font=font_val, fill=COLOR_ESPRESSO_INK)
-        draw.text((cx, y0 + 160), unit, font=font_unit, fill=accent_col)
+            draw.line([(x0 + 44 + idx * col_w, y0 + 24), (x0 + 44 + idx * col_w, y1 - 24)], fill=div_col, width=2)
+        draw.text((cx, y0 + 22), label, font=font_lbl, fill=COLOR_UMBER_INK, stroke_width=halo_w, stroke_fill=halo_fill)
+        draw.text((cx, y0 + 60), val, font=font_val, fill=COLOR_ESPRESSO_INK, stroke_width=halo_w, stroke_fill=halo_fill)
+        draw.text((cx, y0 + 152), unit, font=font_unit, fill=accent_col, stroke_width=halo_w, stroke_fill=halo_fill)
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG", compress_level=1)
     return out_png
+
 
 
 def render_live_telemetry_hud_series(
@@ -537,6 +602,7 @@ def render_character_callout_badge(
     return out_png
 
 
+
 def render_flashback_memory_badge(
     date_event_line: str,
     title_line: str,
@@ -596,6 +662,7 @@ def render_flashback_memory_badge(
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG", compress_level=1)
     return out_png
+
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +907,489 @@ def render_strava_comparison_vintage_card(
     return out_png
 
 
+
+def render_upper_third_coaching_card(
+    pill_text: str,
+    title_line: str,
+    detail_line: str,
+    out_png: Path,
+    position: str = "upper_third",
+    accent_color: tuple[int, int, int, int] = COLOR_CRIMSON,
+    canvas_size: tuple[int, int] = (1080, 1920),
+    bg_alpha: int = 232,
+) -> Path:
+    """
+    Render a compact, zero-collision Coaching / Band-Correlation Card for vertical (1080x1920)
+    or horizontal sequences. Sits cleanly in the upper-third canopy (y=112..330 on 1080x1920)
+    or lower band (y=1545..1800 below centered still cards) with zero emoji tofu boxes.
+    """
+    w, h = canvas_size
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    clean_pill = strip_unicode_emojis(pill_text).replace("➔", "->").replace("→", "->")
+    clean_title = strip_unicode_emojis(title_line).replace("➔", "->").replace("→", "->")
+    clean_detail = strip_unicode_emojis(detail_line).replace("➔", "->").replace("→", "->")
+
+    scale = min(1.0, w / 1080.0) if w <= 1440 else (w / 2160.0)
+    pill_sz = max(19, int(round(22 * scale)))
+    title_sz = max(24, int(round(31 * scale)))
+    detail_sz = max(21, int(round(25 * scale)))
+
+    f_pill = load_apple_font("section_header", pill_sz, text=clean_pill)
+    f_title = load_apple_font("card_title", title_sz, text=clean_title)
+    f_detail = load_apple_font("card_subtitle", detail_sz, text=clean_detail)
+
+    dummy = Image.new("RGBA", (100, 100))
+    d_m = ImageDraw.Draw(dummy)
+
+    side_margin = max(28, int(round(w * 0.032)))
+    card_w = w - 2 * side_margin
+    inner_pad_x = max(34, int(round(40 * scale)))
+    max_text_w = card_w - inner_pad_x - 42
+
+    def _wrap_text(txt: str, font_obj: Any, max_w: int) -> list[str]:
+        if not txt:
+            return []
+        words = txt.split()
+        lines: list[str] = []
+        cur = ""
+        for wd in words:
+            cand = f"{cur} {wd}".strip() if cur else wd
+            bb = d_m.textbbox((0, 0), cand, font=font_obj)
+            if (bb[2] - bb[0]) <= max_w:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = wd
+        if cur:
+            lines.append(cur)
+        return lines[:3]
+
+    tb = d_m.textbbox((0, 0), clean_title, font=f_title)
+    while (tb[2] - tb[0]) > max_text_w and title_sz > 19:
+        title_sz -= 1
+        f_title = load_apple_font("card_title", title_sz, text=clean_title)
+        tb = d_m.textbbox((0, 0), clean_title, font=f_title)
+
+    title_lines = _wrap_text(clean_title, f_title, max_text_w)
+    detail_lines = _wrap_text(clean_detail, f_detail, max_text_w)
+
+    pb = d_m.textbbox((0, 0), clean_pill, font=f_pill) if clean_pill else (0, 0, 0, 0)
+    pill_h = (pb[3] - pb[1] + 16) if clean_pill else 0
+    title_lh = title_sz + 8
+    detail_lh = detail_sz + 7
+
+    content_h = (
+        20
+        + (pill_h + 10 if clean_pill else 0)
+        + len(title_lines) * title_lh
+        + (6 + len(detail_lines) * detail_lh if detail_lines else 0)
+        + 20
+    )
+    card_h = max(148, content_h)
+
+    pos_norm = (position or "upper_third").strip().lower()
+    x0 = side_margin
+    if pos_norm == "lower_band":
+        y0 = max(int(h * 0.78), h - card_h - 90)
+    elif pos_norm == "top_banner":
+        y0 = 64
+    else:
+        y0 = 112 if h >= w else 84
+    x1, y1 = x0 + card_w, y0 + card_h
+
+    draw_vintage_card(
+        img,
+        (x0, y0, x1, y1),
+        accent_side="left",
+        radius=18,
+        accent_color=accent_color,
+        accent_width=12,
+        bg_alpha=bg_alpha,
+    )
+    draw = ImageDraw.Draw(img)
+
+    tx = x0 + inner_pad_x
+    cy = y0 + 18
+    if clean_pill:
+        pill_w = min(max_text_w, (pb[2] - pb[0]) + 28)
+        draw.rounded_rectangle([tx, cy, tx + pill_w, cy + pill_h], radius=8, fill=accent_color)
+        draw.text((tx + 14, cy + 5), clean_pill, font=f_pill, fill=(252, 249, 242, 255))
+        cy += pill_h + 10
+
+    for tl in title_lines:
+        draw.text((tx, cy), tl, font=f_title, fill=COLOR_ESPRESSO_INK)
+        cy += title_lh
+
+    if detail_lines:
+        cy += 4
+        for dl in detail_lines:
+            draw.text((tx, cy), dl, font=f_detail, fill=COLOR_UMBER_INK)
+            cy += detail_lh
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, "PNG", compress_level=1)
+    return out_png
+
+
+
+def render_x3_split_dashboard_overlay(
+    ov: dict[str, Any],
+    out_png: Path,
+    lang: str = "en",
+    canvas_size: tuple[int, int] = (3840, 2160),
+) -> Path:
+    """
+    Render a 16:9 4K (3840x2160) X3 Split-Screen Telemetry Lab overlay:
+    - Opaque dark obsidian-slate architectural mat covering 3840x2160
+    - Punched alpha=0 rounded viewport at [110, 56, 1262, 2104] (1152x2048 exact 9:16) with X3-amber bezel
+    - Right-hand 4K dashboard [1336..3730] with Header Card, Live 4-Row Workout Progress Table,
+      and Bottom Warm-Parchment AI Biomechanics Coach Scorecard (localized EN Imperial / RU Metric).
+    """
+    w, h = canvas_size
+    is_ru = lang.lower().startswith("ru")
+
+    def _clean(val: Any) -> str:
+        return strip_unicode_emojis(str(val or "")).replace("➔", "->").replace("→", "->").replace("✓", "+")
+
+    def _pick(key: str, default: str = "") -> str:
+        if is_ru and f"{key}_ru" in ov:
+            return _clean(ov.get(f"{key}_ru"))
+        return _clean(ov.get(key, default))
+
+    img = Image.new("RGBA", (w, h), (14, 19, 27, 255))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle vertical architectural slate gradient
+    for band_y in range(0, h, 8):
+        t = band_y / max(1.0, float(h))
+        r_c = int(round(13 + 7 * (1.0 - abs(2.0 * t - 1.0))))
+        g_c = int(round(18 + 10 * (1.0 - abs(2.0 * t - 1.0))))
+        b_c = int(round(26 + 14 * (1.0 - abs(2.0 * t - 1.0))))
+        draw.rectangle([0, band_y, w, min(h, band_y + 8)], fill=(r_c, g_c, b_c, 255))
+
+    # Punch transparent 9:16 left viewport [110, 56, 1262, 2104] (1152 x 2048)
+    vp_box = ov.get("viewport_box") or [110, 56, 1262, 2104]
+    vx0, vy0, vx1, vy1 = [int(v) for v in vp_box]
+    draw.rounded_rectangle([vx0 - 4, vy0 - 4, vx1 + 4, vy1 + 4], radius=38, fill=(240, 114, 34, 235))
+    draw.rounded_rectangle([vx0, vy0, vx1, vy1], radius=34, fill=(0, 0, 0, 0))
+
+    rx0, rx1 = 1336, w - 96
+
+    # --- CARD A: TOP STUDIO HEADER (y=56..312) ---
+    hy0, hy1 = 56, 312
+    draw.rounded_rectangle([rx0, hy0, rx1, hy1], radius=24, fill=(25, 34, 48, 255), outline=(52, 68, 92, 255), width=2)
+    draw.rounded_rectangle([rx0, hy0, rx0 + 14, hy1], radius=7, fill=(240, 114, 34, 255))
+
+    eyebrow = _pick("eyebrow", "X3 FORCE 4K TELEMETRY LAB · BONAIRE, MALLORCA")
+    step_badge = _pick("step_badge", "EXERCISE 1 / 4")
+    headline = _pick("headline", "96-Hour Closed-Loop AI Form Check")
+    summary_strip = _pick("summary_strip", "TOTAL FORCE: 46,597 LBS  ·  98 REPS  ·  7m 02s TUT  ·  NOV 20, 2026")
+
+    f_eye = load_apple_font("section_header", 26, text=eyebrow + step_badge)
+    f_hdr = load_apple_font("hero_title", 50, text=headline)
+    f_sum = load_apple_font("card_subtitle", 31, text=summary_strip)
+
+    eb = draw.textbbox((0, 0), eyebrow, font=f_eye)
+    ew = (eb[2] - eb[0]) + 32
+    draw.rounded_rectangle([rx0 + 44, hy0 + 24, rx0 + 44 + ew, hy0 + 68], radius=10, fill=(240, 114, 34, 255))
+    draw.text((rx0 + 60, hy0 + 31), eyebrow, font=f_eye, fill=(255, 252, 246, 255))
+
+    if step_badge:
+        sb = draw.textbbox((0, 0), step_badge, font=f_eye)
+        sw = (sb[2] - sb[0]) + 36
+        sx0 = rx1 - 36 - sw
+        draw.rounded_rectangle([sx0, hy0 + 24, sx0 + sw, hy0 + 68], radius=10, fill=(39, 136, 92, 255))
+        draw.text((sx0 + 18, hy0 + 31), step_badge, font=f_eye, fill=(250, 252, 250, 255))
+
+    draw.text((rx0 + 44, hy0 + 88), headline, font=f_hdr, fill=(248, 250, 252, 255))
+    draw.text((rx0 + 46, hy0 + 166), summary_strip, font=f_sum, fill=(212, 178, 128, 255))
+
+    # --- CARD B: LIVE 4-EXERCISE PROGRESS TABLE (y=342..1384) ---
+    ty0, ty1 = 342, 1384
+    draw.rounded_rectangle([rx0, ty0, rx1, ty1], radius=24, fill=(21, 29, 41, 255), outline=(46, 61, 82, 255), width=2)
+
+    col_hdrs = (
+        ["УПРАЖНЕНИЕ И ЛЕНТА", "ПОВТ. · ТЕМП", "СРЕД / МАКС ПИК", "СУММА", "К ПОНЕДЕЛЬНИКУ 16.11"]
+        if is_ru
+        else ["EXERCISE & ACTUAL BAND", "REPS · TEMPO", "AVG / MAX PEAK", "TOTAL FORCE", "VS. MONDAY NOV 16"]
+    )
+    col_x = [rx0 + 40, rx0 + 610, rx0 + 915, rx0 + 1310, rx0 + 1655]
+    f_col = load_apple_font("section_header", 24, text=" ".join(col_hdrs))
+    for cx_i, ch_txt in zip(col_x, col_hdrs):
+        draw.text((cx_i, ty0 + 24), ch_txt, font=f_col, fill=(148, 163, 184, 255))
+    draw.line([(rx0 + 32, ty0 + 68), (rx1 - 32, ty0 + 68)], fill=(48, 63, 84, 255), width=2)
+
+    active_row = int(ov.get("active_row", 0))
+    rows = ov.get("rows_ru" if (is_ru and "rows_ru" in ov) else "rows", [])
+    row_h = 216
+    row_gap = 14
+    ry_start = ty0 + 86
+
+    for idx, rdata in enumerate(rows[:4]):
+        ry0 = ry_start + idx * (row_h + row_gap)
+        ry1 = ry0 + row_h
+        ex_name = _clean(rdata.get("name", ""))
+        band_txt = _clean(rdata.get("band", ""))
+        reps_txt = _clean(rdata.get("reps", ""))
+        tempo_txt = _clean(rdata.get("tempo", ""))
+        peak_txt = _clean(rdata.get("peak", ""))
+        peak_sub = _clean(rdata.get("peak_sub", ""))
+        tot_txt = _clean(rdata.get("total", ""))
+        delta_txt = _clean(rdata.get("delta", ""))
+        delta_tone = str(rdata.get("delta_tone", "green")).lower()
+
+        is_active = active_row == idx
+        is_done = (active_row == -1) or (active_row > idx)
+
+        if is_active:
+            r_bg = (52, 38, 25, 255)
+            r_bd = (240, 114, 34, 255)
+            r_bw = 3
+        elif is_done:
+            r_bg = (23, 39, 34, 255)
+            r_bd = (48, 98, 76, 255)
+            r_bw = 2
+        else:
+            r_bg = (18, 25, 36, 255)
+            r_bd = (38, 50, 68, 255)
+            r_bw = 1
+
+        draw.rounded_rectangle([rx0 + 24, ry0, rx1 - 24, ry1], radius=18, fill=r_bg, outline=r_bd, width=r_bw)
+        if is_active:
+            draw.rounded_rectangle([rx0 + 24, ry0, rx0 + 38, ry1], radius=7, fill=(240, 114, 34, 255))
+        elif is_done:
+            draw.rounded_rectangle([rx0 + 24, ry0, rx0 + 34, ry1], radius=5, fill=(46, 158, 102, 255))
+
+        txt_alpha = 255 if (is_active or is_done) else 185
+        f_rname = load_apple_font("card_title", 40, text=ex_name)
+        f_rsub = load_apple_font("card_subtitle", 26, text=band_txt + tempo_txt + peak_sub)
+        f_rval = load_apple_font("hero_title", 39, text=reps_txt + peak_txt + tot_txt)
+        f_rdelta = load_apple_font("section_header", 26, text=delta_txt)
+
+        draw.text((col_x[0] + 12, ry0 + 34), ex_name, font=f_rname, fill=(250, 252, 255, txt_alpha))
+        draw.text((col_x[0] + 12, ry0 + 96), band_txt, font=f_rsub, fill=(186, 200, 218, txt_alpha))
+
+        draw.text((col_x[1], ry0 + 36), reps_txt, font=f_rval, fill=(245, 247, 250, txt_alpha))
+        if tempo_txt:
+            draw.text((col_x[1], ry0 + 96), tempo_txt, font=f_rsub, fill=(168, 184, 204, txt_alpha))
+
+        peak_col = (255, 174, 76, txt_alpha) if is_active else (238, 202, 146, txt_alpha)
+        draw.text((col_x[2], ry0 + 36), peak_txt, font=f_rval, fill=peak_col)
+        if peak_sub:
+            draw.text((col_x[2], ry0 + 96), peak_sub, font=f_rsub, fill=(168, 184, 204, txt_alpha))
+
+        draw.text((col_x[3], ry0 + 36), tot_txt, font=f_rval, fill=(248, 250, 252, txt_alpha))
+
+        if delta_txt:
+            pill_fill = (35, 128, 84, 255) if delta_tone == "green" else ((196, 98, 28, 255) if delta_tone == "amber" else (52, 82, 126, 255))
+            # Wrap delta_txt into at most 2 lines inside max width 650px
+            max_dw = (rx1 - 44) - col_x[4]
+            d_words = delta_txt.split()
+            d_lines: list[str] = []
+            cur_d = ""
+            for dw in d_words:
+                cand = f"{cur_d} {dw}".strip() if cur_d else dw
+                bb = draw.textbbox((0, 0), cand, font=f_rdelta)
+                if (bb[2] - bb[0]) <= max_dw - 32:
+                    cur_d = cand
+                else:
+                    if cur_d:
+                        d_lines.append(cur_d)
+                    cur_d = dw
+            if cur_d:
+                d_lines.append(cur_d)
+            d_lines = d_lines[:2]
+            ph = 24 + len(d_lines) * 34
+            py0 = ry0 + (row_h - ph) // 2
+            draw.rounded_rectangle([col_x[4], py0, rx1 - 44, py0 + ph], radius=12, fill=pill_fill)
+            for l_i, dl_str in enumerate(d_lines):
+                draw.text((col_x[4] + 16, py0 + 11 + l_i * 34), dl_str, font=f_rdelta, fill=(252, 252, 250, 255))
+
+    # --- CARD C: BOTTOM WARM-PARCHMENT AI BIOMECHANICS COACH SCORECARD (y=1414..2104) ---
+    cy0, cy1 = 1414, 2104
+    coach_accent = COLOR_FOREST_GREEN if active_row == -1 else COLOR_CRIMSON
+    draw_vintage_card(
+        img,
+        (rx0, cy0, rx1, cy1),
+        accent_side="left",
+        radius=24,
+        accent_color=coach_accent,
+        accent_width=18,
+        bg_alpha=255,
+    )
+    draw = ImageDraw.Draw(img)
+
+    coach_pill = _pick("coach_pill", "GEMINI AI BIOMECHANICS COACH · LIVE KINEMATIC AUDIT")
+    fix_label = _pick("fix_label", "FIXED SINCE MONDAY NOV 16")
+    fix_title = _pick("fix_title", "0° Neutral Gaze & Stacked Lockout")
+    fix_detail = _pick("fix_detail", "AirPods audio cues eliminated 45° neck peeks and +7.6° lumbar lean-back.")
+    cue_label = _pick("cue_label", "NEXT MICRO-CUE TO BANK")
+    cue_title = _pick("cue_title", "Retract Lats ('Proud Chest') at Lockout")
+    cue_detail = _pick("cue_detail", "Trims ~12° upper-thoracic rounding on heavy 309-333 lb pulls.")
+
+    f_cpill = load_apple_font("section_header", 25, text=coach_pill + fix_label + cue_label)
+    f_ctitle = load_apple_font("card_title", 38, text=fix_title + cue_title)
+    f_cdet = load_apple_font("card_subtitle", 31, text=fix_detail + cue_detail)
+
+    def _wrap_coach(txt: str, fnt: Any, max_w: int) -> list[str]:
+        out_l: list[str] = []
+        cur = ""
+        for wd in txt.split():
+            cand = f"{cur} {wd}".strip() if cur else wd
+            bb = draw.textbbox((0, 0), cand, font=fnt)
+            if (bb[2] - bb[0]) <= max_w:
+                cur = cand
+            else:
+                if cur:
+                    out_l.append(cur)
+                cur = wd
+        if cur:
+            out_l.append(cur)
+        return out_l[:2]
+
+    tx = rx0 + 52
+    max_cw = (rx1 - 48) - tx
+
+    cpb = draw.textbbox((0, 0), coach_pill, font=f_cpill)
+    cpw = (cpb[2] - cpb[0]) + 32
+    draw.rounded_rectangle([tx, cy0 + 26, tx + cpw, cy0 + 68], radius=9, fill=COLOR_ESPRESSO_INK)
+    draw.text((tx + 16, cy0 + 32), coach_pill, font=f_cpill, fill=(252, 249, 242, 255))
+
+    # Section 1: Fixed Since Monday
+    b1_y = cy0 + 92
+    flb = draw.textbbox((0, 0), fix_label, font=f_cpill)
+    flw = (flb[2] - flb[0]) + 28
+    draw.rounded_rectangle([tx, b1_y, tx + flw, b1_y + 40], radius=8, fill=COLOR_FOREST_GREEN)
+    draw.text((tx + 14, b1_y + 6), fix_label, font=f_cpill, fill=(252, 252, 250, 255))
+    draw.text((tx, b1_y + 50), fix_title, font=f_ctitle, fill=COLOR_ESPRESSO_INK)
+    for li, dline in enumerate(_wrap_coach(fix_detail, f_cdet, max_cw)):
+        draw.text((tx, b1_y + 102 + li * 40), dline, font=f_cdet, fill=COLOR_UMBER_INK)
+
+    # Divider
+    div_y = cy0 + 378
+    draw.line([(tx, div_y), (rx1 - 48, div_y)], fill=(205, 194, 176, 255), width=2)
+
+    # Section 2: Next Micro-Cue
+    b2_y = div_y + 22
+    clb = draw.textbbox((0, 0), cue_label, font=f_cpill)
+    clw = (clb[2] - clb[0]) + 28
+    draw.rounded_rectangle([tx, b2_y, tx + clw, b2_y + 40], radius=8, fill=COLOR_CRIMSON)
+    draw.text((tx + 14, b2_y + 6), cue_label, font=f_cpill, fill=(252, 252, 250, 255))
+    draw.text((tx, b2_y + 50), cue_title, font=f_ctitle, fill=COLOR_ESPRESSO_INK)
+    for li, dline in enumerate(_wrap_coach(cue_detail, f_cdet, max_cw)):
+        draw.text((tx, b2_y + 102 + li * 40), dline, font=f_cdet, fill=COLOR_UMBER_INK)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, "PNG", compress_level=1)
+    return out_png
+
+def render_biomechanical_vector_overlay(
+    ov: dict[str, Any],
+    out_png: Path,
+    lang: str = "en",
+    canvas_size: tuple[int, int] = (1080, 1920),
+) -> Path:
+    """
+    Render an anti-aliased 2x-supersampled biomechanical posture vector overlay with:
+    - Dashed green ideal/target alignment polyline (`target_pts`)
+    - Solid amber/crimson actual posture polyline (`actual_pts`)
+    - Optional degree arc (`arc`: {"center": [x, y], "radius": r, "start_deg": a0, "end_deg": a1})
+    - Compact floating Warm Vintage Parchment callout pill (`label_pos`: [x, y])
+    """
+    w, h = canvas_size
+    ss = 2
+    hi = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    hd = ImageDraw.Draw(hi)
+
+    green_col = (42, 168, 96, 235)
+    amber_col = (224, 78, 46, 240)
+    halo_col = (18, 16, 14, 150)
+
+    def _draw_dashed_polyline(pts: list[list[float]], color: tuple[int, int, int, int], width_px: int = 8, dash_px: int = 24, gap_px: int = 16) -> None:
+        for i in range(len(pts) - 1):
+            x0, y0 = float(pts[i][0]) * ss, float(pts[i][1]) * ss
+            x1, y1 = float(pts[i + 1][0]) * ss, float(pts[i + 1][1]) * ss
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len < 1.0:
+                continue
+            ux, uy = (x1 - x0) / seg_len, (y1 - y0) / seg_len
+            d = 0.0
+            while d < seg_len:
+                d_end = min(seg_len, d + dash_px)
+                p0 = (x0 + ux * d, y0 + uy * d)
+                p1 = (x0 + ux * d_end, y0 + uy * d_end)
+                hd.line([p0, p1], fill=halo_col, width=width_px + 6)
+                hd.line([p0, p1], fill=color, width=width_px)
+                d += dash_px + gap_px
+
+    def _draw_solid_polyline(pts: list[list[float]], color: tuple[int, int, int, int], width_px: int = 9) -> None:
+        for i in range(len(pts) - 1):
+            p0 = (float(pts[i][0]) * ss, float(pts[i][1]) * ss)
+            p1 = (float(pts[i + 1][0]) * ss, float(pts[i + 1][1]) * ss)
+            hd.line([p0, p1], fill=halo_col, width=width_px + 6)
+            hd.line([p0, p1], fill=color, width=width_px)
+
+    target_pts = ov.get("target_pts") or []
+    actual_pts = ov.get("actual_pts") or []
+    arc_cfg = ov.get("arc")
+
+    if arc_cfg and isinstance(arc_cfg, dict):
+        cx, cy = float(arc_cfg["center"][0]) * ss, float(arc_cfg["center"][1]) * ss
+        r = float(arc_cfg.get("radius", 140)) * ss
+        a0, a1 = float(arc_cfg["start_deg"]), float(arc_cfg["end_deg"])
+        hd.arc([cx - r, cy - r, cx + r, cy + r], start=a0, end=a1, fill=halo_col, width=12)
+        hd.arc([cx - r, cy - r, cx + r, cy + r], start=a0, end=a1, fill=(255, 204, 64, 240), width=7)
+
+    if len(target_pts) >= 2:
+        _draw_dashed_polyline(target_pts, green_col, width_px=8)
+    if len(actual_pts) >= 2:
+        _draw_solid_polyline(actual_pts, amber_col, width_px=9)
+
+    joint_pts = ov.get("joint_pts") or (actual_pts[:1] if actual_pts else target_pts[:1])
+    for jp in joint_pts:
+        jx, jy = float(jp[0]) * ss, float(jp[1]) * ss
+        jr = 13
+        hd.ellipse([jx - jr - 4, jy - jr - 4, jx + jr + 4, jy + jr + 4], fill=halo_col)
+        hd.ellipse([jx - jr, jy - jr, jx + jr, jy + jr], fill=(252, 249, 242, 255), outline=amber_col, width=5)
+
+    img = hi.resize((w, h), Image.Resampling.LANCZOS)
+
+    is_ru = (lang or "en").lower() in ("ru", "ua", "uk")
+    lbl_top = strip_unicode_emojis((ov.get("label_ru") if is_ru else None) or ov.get("label", "")).replace("➔", "->").replace("→", "->")
+    lbl_sub = strip_unicode_emojis((ov.get("sublabel_ru") if is_ru else None) or ov.get("sublabel", "")).replace("➔", "->").replace("→", "->")
+    if lbl_top:
+        f_top = load_apple_font("section_header", 24, text=lbl_top)
+        f_sub = load_apple_font("card_subtitle", 21, text=lbl_sub)
+        dm = ImageDraw.Draw(img)
+        b1 = dm.textbbox((0, 0), lbl_top, font=f_top)
+        b2 = dm.textbbox((0, 0), lbl_sub, font=f_sub) if lbl_sub else (0, 0, 0, 0)
+        bw = max(b1[2] - b1[0], b2[2] - b2[0]) + 48
+        bh = (86 if lbl_sub else 52)
+        lx, ly = ov.get("label_pos", [48, 520])
+        bx0 = max(24, min(w - bw - 24, int(lx)))
+        by0 = max(340, min(h - bh - 420, int(ly)))
+        draw_vintage_card(
+            img,
+            (bx0, by0, bx0 + bw, by0 + bh),
+            accent_side="left",
+            radius=14,
+            accent_color=COLOR_FOREST_GREEN if not actual_pts else COLOR_CRIMSON,
+            accent_width=9,
+            bg_alpha=224,
+        )
+        dm = ImageDraw.Draw(img)
+        dm.text((bx0 + 30, by0 + 11), lbl_top, font=f_top, fill=COLOR_ESPRESSO_INK)
+        if lbl_sub:
+            dm.text((bx0 + 30, by0 + 45), lbl_sub, font=f_sub, fill=COLOR_UMBER_INK)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, "PNG", compress_level=1)
+    return out_png
+
+
+
 def _expand_auto_paginated_sub_items(ov: dict) -> list[dict]:
     """Expand single-item translation_subtitle overlays exceeding max_chars_per_page into sequential pages."""
     if "pages" in ov:
@@ -902,8 +1452,11 @@ def render_declarative_overlays(
     edition: str | None = None,
     cuts_spec: list[dict] | None = None,
     hud_mode: str = "auto",
+    hud_position: str = "top_left",
+    hud_opacity: float = DEFAULT_HUD_OPACITY,
+    canvas_size: tuple[int, int] = (3840, 2160),
 ) -> dict[str, list[dict]] | list[dict]:
-    """Render declarative 4K RGBA overlay PNGs and expand edition-specific timeline item lists."""
+    """Render declarative RGBA overlay PNGs at `canvas_size` and expand edition-specific timeline item lists."""
     overlays_dir.mkdir(parents=True, exist_ok=True)
     live_hud_dir = overlays_dir / "live_hud"
     live_hud_dir.mkdir(parents=True, exist_ok=True)
@@ -930,18 +1483,44 @@ def render_declarative_overlays(
 
     expanded_items_en: list[dict] = []
     expanded_items_ru: list[dict] = []
+    expanded_items_es: list[dict] = []
 
-    top_left_windows = [
+    occupied_by_corner: dict[str, list[tuple[float, float]]] = {
+        "top_left": [],
+        "bottom_right": [],
+        "bottom_left": [],
+        "top_right": [],
+    }
+    subtitle_windows = [
         (float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"]))
         for ov in (overlays_spec or [])
-        if ov.get("position") == "top_left" and ov.get("kind") not in ("live_telemetry_hud", "telemetry_hud")
+        if ov.get("kind") == "translation_subtitle"
     ]
+    for ov in (overlays_spec or []):
+        ov_kind = ov.get("kind", "character_badge")
+        if ov_kind in ("live_telemetry_hud", "telemetry_hud", "translation_subtitle"):
+            continue
+        t0, t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
+        ov_pos = (ov.get("position") or ("top_right" if ov_kind == "corner_map" else "bottom_left")).strip().lower()
+        if ov_pos in ("bottom_left", "bottom_right") and any(t0 < s_end and t1 > s_start for s_start, s_end in subtitle_windows):
+            ov_pos = "top_left"
+        if ov_pos in occupied_by_corner:
+            occupied_by_corner[ov_pos].append((t0, t1))
+
     explicit_hud_windows = [
         (float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"]))
         for ov in (overlays_spec or [])
         if ov.get("kind") in ("live_telemetry_hud", "telemetry_hud")
     ]
-    suppressed_auto_hud_windows = top_left_windows + explicit_hud_windows
+
+    def _resolve_free_hud_corner(pref_pos: str, t0: float, t1: float) -> str | None:
+        norm_pref = (pref_pos or "top_left").strip().lower()
+        candidates = [norm_pref] + [c for c in ("bottom_right", "top_left", "bottom_left", "top_right") if c != norm_pref]
+        for cand in candidates:
+            if not any(t0 < w_end and t1 > w_start for w_start, w_end in occupied_by_corner.get(cand, ())):
+                return cand
+        return None
+
     if auto_gpx_pts and cuts_spec:
         tl_cursor = 0.0
         for cut in cuts_spec:
@@ -979,6 +1558,8 @@ def render_declarative_overlays(
             if ct is None:
                 continue
 
+            cut_hud_pos = str(cut.get("hud_position") or hud_position or "top_left")
+            cut_hud_op = float(cut.get("hud_opacity", hud_opacity))
             src_in = float(cut.get("src_in", 0.0))
             t = 0.0
             step_s = 1.0
@@ -990,8 +1571,12 @@ def render_declarative_overlays(
 
                 if any(
                     step_tl_s < w_end and (step_tl_s + cur_dur) > w_start
-                    for w_start, w_end in suppressed_auto_hud_windows
+                    for w_start, w_end in explicit_hud_windows
                 ):
+                    continue
+
+                eff_pos = _resolve_free_hud_corner(cut_hud_pos, step_tl_s, step_tl_s + cur_dur)
+                if eff_pos is None:
                     continue
 
                 best_pt = None
@@ -1008,32 +1593,39 @@ def render_declarative_overlays(
                     continue
 
                 pt = dict(best_pt)
-                rel_fname_en = f"live_hud/hud_{int(round(step_tl_s * 10)):04d}.png"
+                pos_sfx = _HUD_POS_SUFFIXES.get(eff_pos, "")
+                rel_fname_en = f"live_hud/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}.png"
                 out_png_en = overlays_dir / rel_fname_en
                 if not skip_render:
-                    render_telemetry_hud_widget(pt, out_png_en, units="imperial", lang="en")
+                    render_telemetry_hud_widget(
+                        pt, out_png_en, canvas_size=canvas_size, units="imperial", lang="en", position=eff_pos, opacity=cut_hud_op
+                    )
                 expanded_items_en.append({
                     "file": rel_fname_en,
                     "start_s": step_tl_s,
                     "dur_s": cur_dur,
                     "track": "V4",
+                    "hud_position": eff_pos,
                     "fade_in_s": 0.0,
                     "fade_out_s": 0.0,
-                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s ({src})",
+                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s ({src}, {eff_pos})",
                 })
 
-                rel_fname_ru = f"live_hud_ru/hud_{int(round(step_tl_s * 10)):04d}.png"
+                rel_fname_ru = f"live_hud_ru/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}.png"
                 out_png_ru = overlays_dir / rel_fname_ru
                 if not skip_render:
-                    render_telemetry_hud_widget(pt, out_png_ru, units="metric", lang="ru")
+                    render_telemetry_hud_widget(
+                        pt, out_png_ru, canvas_size=canvas_size, units="metric", lang="ru", position=eff_pos, opacity=cut_hud_op
+                    )
                 expanded_items_ru.append({
                     "file": rel_fname_ru,
                     "start_s": step_tl_s,
                     "dur_s": cur_dur,
                     "track": "V4",
+                    "hud_position": eff_pos,
                     "fade_in_s": 0.0,
                     "fade_out_s": 0.0,
-                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s (Metric, {src})",
+                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s (Metric, {src}, {eff_pos})",
                 })
 
     for ov in overlays_spec:
@@ -1041,6 +1633,10 @@ def render_declarative_overlays(
         accent_name = (ov.get("accent") or "crimson").lower()
         accent_col = COLOR_FOREST_GREEN if "green" in accent_name else COLOR_CRIMSON
         pos = ov.get("position", "bottom_left")
+        if kind in ("character_badge", "context_card", "stat_callout") and pos in ("bottom_left", "bottom_right"):
+            ov_t0, ov_t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
+            if any(ov_t0 < s_end and ov_t1 > s_start for s_start, s_end in subtitle_windows):
+                pos = "top_left"
 
         if kind == "static_png" and Path(ov.get("file", "")).name.lower().startswith("hud_"):
             continue
@@ -1118,34 +1714,43 @@ def render_declarative_overlays(
                         val = prof[key][min(s_idx, len(prof[key]) - 1)]
                         pt[key] = int(val) if key in ("pwr", "hr", "ele_ft") else float(val)
 
-                rel_fname_en = f"live_hud/hud_{int(round(tl_s * 10)):04d}.png"
+                ov_hud_pos = str(ov.get("position") or hud_position or "top_left").strip().lower()
+                ov_hud_op = float(ov.get("opacity", hud_opacity))
+                pos_sfx = _HUD_POS_SUFFIXES.get(ov_hud_pos, "")
+                rel_fname_en = f"live_hud/hud_{int(round(tl_s * 10)):04d}{pos_sfx}.png"
                 out_png_en = overlays_dir / rel_fname_en
                 if not skip_render:
-                    render_telemetry_hud_widget(pt, out_png_en, units="imperial", lang="en")
+                    render_telemetry_hud_widget(
+                        pt, out_png_en, canvas_size=canvas_size, units="imperial", lang="en", position=ov_hud_pos, opacity=ov_hud_op
+                    )
 
                 expanded_items_en.append({
                     "file": rel_fname_en,
                     "start_s": tl_s,
                     "dur_s": cur_dur,
                     "track": ov.get("track", "V4"),
+                    "hud_position": ov_hud_pos,
                     "fade_in_s": 0.25 if s_idx == 0 else 0.0,
                     "fade_out_s": 0.30 if s_idx == n_steps - 1 else 0.0,
-                    "desc": ov.get("desc", f"Live Telemetry HUD @ {tl_s:.1f}s"),
+                    "desc": ov.get("desc", f"Live Telemetry HUD @ {tl_s:.1f}s ({ov_hud_pos})"),
                 })
 
-                rel_fname_ru = f"live_hud_ru/hud_{int(round(tl_s * 10)):04d}.png"
+                rel_fname_ru = f"live_hud_ru/hud_{int(round(tl_s * 10)):04d}{pos_sfx}.png"
                 out_png_ru = overlays_dir / rel_fname_ru
                 if not skip_render:
-                    render_telemetry_hud_widget(pt, out_png_ru, units="metric", lang="ru")
+                    render_telemetry_hud_widget(
+                        pt, out_png_ru, canvas_size=canvas_size, units="metric", lang="ru", position=ov_hud_pos, opacity=ov_hud_op
+                    )
 
                 expanded_items_ru.append({
                     "file": rel_fname_ru,
                     "start_s": tl_s,
                     "dur_s": cur_dur,
                     "track": ov.get("track", "V4"),
+                    "hud_position": ov_hud_pos,
                     "fade_in_s": 0.25 if s_idx == 0 else 0.0,
                     "fade_out_s": 0.30 if s_idx == n_steps - 1 else 0.0,
-                    "desc": ov.get("desc", f"Live Telemetry HUD @ {tl_s:.1f}s (Metric)"),
+                    "desc": ov.get("desc", f"Live Telemetry HUD @ {tl_s:.1f}s (Metric, {ov_hud_pos})"),
                 })
             continue
 
@@ -1239,25 +1844,84 @@ def render_declarative_overlays(
                             "fade_out_s": fade_out,
                             "desc": s_item.get("desc", f"RU Translation Subtitle: {trans_ru[:30]}"),
                         })
+
+                if spoken_lang != "es":
+                    trans_es = s_item.get("spanish") or ov.get("spanish") or ""
+                    if trans_es and p_idx == 0:
+                        es_pages = paginate_speech_segments(trans_es, start_s=float(ov["start_s"]), total_dur_s=float(ov["dur_s"]))
+                        ov_base = Path(ov.get("file", base_name)).stem
+                        for es_idx, es_pg in enumerate(es_pages):
+                            fname_es = f"{ov_base}_es_p{es_idx + 1:02d}.png" if len(es_pages) > 1 else f"{ov_base}_es.png"
+                            if not skip_render:
+                                render_translation_subtitle_card(
+                                    translation_text=es_pg["text"],
+                                    out_png=overlays_dir / fname_es,
+                                    single_language=True,
+                                    target_lang="es",
+                                )
+                            expanded_items_es.append({
+                                "file": fname_es,
+                                "start_s": float(es_pg["start_s"]),
+                                "dur_s": float(es_pg["dur_s"]),
+                                "track": ov.get("track", "V3"),
+                                "fade_in_s": 0.25 if es_idx == 0 else 0.0,
+                                "fade_out_s": 0.30 if es_idx == len(es_pages) - 1 else 0.0,
+                                "desc": f"ES Translation Subtitle: {es_pg['text'][:30]}",
+                            })
             continue
 
         file_en = ov["file"]
         stem = Path(file_en).stem
         ext = Path(file_en).suffix
         file_ru = f"{stem}_ru{ext}"
+        file_es = f"{stem}_es{ext}"
         out_png_en = overlays_dir / file_en
         out_png_ru = overlays_dir / file_ru
+        out_png_es = overlays_dir / file_es
 
         has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map"
+        has_es_text = any(k.endswith("_es") for k in ov.keys())
 
         if not skip_render:
-            if kind in ("character_badge", "context_card", "stat_callout"):
+            if kind == "coaching_card":
+                bg_alpha = int(ov.get("bg_alpha", 232))
+                render_upper_third_coaching_card(
+                    ov.get("pill", ""),
+                    ov["title"],
+                    ov.get("subtitle", ""),
+                    out_png_en,
+                    position=pos,
+                    accent_color=accent_col,
+                    canvas_size=canvas_size,
+                    bg_alpha=bg_alpha,
+                )
+                pill_ru = ov.get("pill_ru") if "pill_ru" in ov else ov.get("pill", "")
+                title_ru = ov.get("title_ru") or ov["title"]
+                sub_ru = ov.get("subtitle_ru") if "subtitle_ru" in ov else ov.get("subtitle", "")
+                render_upper_third_coaching_card(
+                    pill_ru,
+                    title_ru,
+                    sub_ru,
+                    out_png_ru,
+                    position=pos,
+                    accent_color=accent_col,
+                    canvas_size=canvas_size,
+                    bg_alpha=bg_alpha,
+                )
+            elif kind == "biomechanical_vector":
+                render_biomechanical_vector_overlay(ov, out_png_en, lang="en", canvas_size=canvas_size)
+                render_biomechanical_vector_overlay(ov, out_png_ru, lang="ru", canvas_size=canvas_size)
+            elif kind == "x3_split_dashboard":
+                render_x3_split_dashboard_overlay(ov, out_png_en, lang="en", canvas_size=canvas_size)
+                render_x3_split_dashboard_overlay(ov, out_png_ru, lang="ru", canvas_size=canvas_size)
+            elif kind in ("character_badge", "context_card", "stat_callout"):
                 render_character_callout_badge(
                     ov["title"],
                     ov["subtitle"],
                     out_png_en,
                     position=pos,
                     accent_color=accent_col,
+                    canvas_size=canvas_size,
                 )
                 title_ru = ov.get("title_ru") or ov["title"]
                 sub_ru = ov.get("subtitle_ru") or ov["subtitle"]
@@ -1267,7 +1931,17 @@ def render_declarative_overlays(
                     out_png_ru,
                     position=pos,
                     accent_color=accent_col,
+                    canvas_size=canvas_size,
                 )
+                if has_es_text:
+                    render_character_callout_badge(
+                        ov.get("title_es") or ov["title"],
+                        ov.get("subtitle_es") or ov["subtitle"],
+                        out_png_es,
+                        position=pos,
+                        accent_color=accent_col,
+                        canvas_size=canvas_size,
+                    )
             elif kind == "flashback_badge":
                 render_flashback_memory_badge(
                     ov["date_event"],
@@ -1276,6 +1950,7 @@ def render_declarative_overlays(
                     out_png_en,
                     position=pos,
                     accent_color=accent_col,
+                    canvas_size=canvas_size,
                 )
                 date_ru = ov.get("date_event_ru") or ov["date_event"]
                 title_ru = ov.get("title_ru") or ov["title"]
@@ -1287,7 +1962,18 @@ def render_declarative_overlays(
                     out_png_ru,
                     position=pos,
                     accent_color=accent_col,
+                    canvas_size=canvas_size,
                 )
+                if has_es_text:
+                    render_flashback_memory_badge(
+                        ov.get("date_event_es") or ov["date_event"],
+                        ov.get("title_es") or ov["title"],
+                        ov.get("detail_es") or ov["detail"],
+                        out_png_es,
+                        position=pos,
+                        accent_color=accent_col,
+                        canvas_size=canvas_size,
+                    )
             elif kind == "strava_comparison":
                 hdr_en = ov.get("header", "STRAVA LONGITUDINAL COMPARISON · COLL DE FEMENIA")
                 sub_en = ov.get("subheader", "Same 195W Climbing Effort · Accelerated Aging Tax on Zero Testosterone (ADT)")
@@ -1336,10 +2022,20 @@ def render_declarative_overlays(
             "fade_out_s": float(ov.get("fade_out_s", 0.30)),
             "desc": ov.get("desc_ru") or ov.get("desc", file_ru),
         }
+        item_es = {
+            "file": file_es if (has_es_text or (overlays_dir / file_es).exists()) else file_en,
+            "start_s": float(ov["start_s"]),
+            "dur_s": float(ov["dur_s"]),
+            "track": ov.get("track", "V2"),
+            "fade_in_s": float(ov.get("fade_in_s", 0.25)),
+            "fade_out_s": float(ov.get("fade_out_s", 0.30)),
+            "desc": ov.get("desc_es") or ov.get("desc", file_es),
+        }
         expanded_items_en.append(item_en)
         expanded_items_ru.append(item_ru)
+        expanded_items_es.append(item_es)
 
-    for item_list in (expanded_items_en, expanded_items_ru):
+    for item_list in (expanded_items_en, expanded_items_ru, expanded_items_es):
         v3_subs = [it for it in item_list if it.get("track") == "V3"]
         v3_subs.sort(key=lambda x: x["start_s"])
         for idx in range(len(v3_subs) - 1):
@@ -1366,14 +2062,22 @@ def render_declarative_overlays(
                 c1["dur_s"] = round(c2["start_s"] - c1["start_s"], 2)
                 c1_end = c1["start_s"] + c1["dur_s"]
             if abs(c1_end - c2["start_s"]) <= 0.15:
-                c1["fade_out_s"] = 0.0
-                c2["fade_in_s"] = 0.0
+                if c1.get("hud_position", "top_left") == c2.get("hud_position", "top_left"):
+                    c1["fade_out_s"] = 0.0
+                    c2["fade_in_s"] = 0.0
+                else:
+                    c1["fade_out_s"] = 0.18
+                    c2["fade_in_s"] = 0.18
             else:
                 c1["fade_out_s"] = 0.30
                 c2["fade_in_s"] = 0.25
+
+        item_list.sort(key=lambda x: float(x.get("start_s", 0.0)))
 
     if edition == "en":
         return expanded_items_en
     elif edition == "ru":
         return expanded_items_ru
-    return {"en": expanded_items_en, "ru": expanded_items_ru}
+    elif edition == "es":
+        return expanded_items_es
+    return {"en": expanded_items_en, "ru": expanded_items_ru, "es": expanded_items_es}

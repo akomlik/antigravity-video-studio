@@ -51,8 +51,13 @@ def ensure_24k_mono_wav(src_path: Path, out_path: Path) -> Path:
     return out_path
 
 
-def store_voice_id_securely(new_voice_id: str, project_dir: Optional[Path] = None) -> None:
-    """Stores replicated voice ID in 1Password (`Private`) and 0o600 local cache, keeping `$GEMINI_VOICE_ID` in Storyboard.md."""
+def store_voice_id_securely(
+    new_voice_id: str,
+    project_dir: Optional[Path] = None,
+    mode: str = "prompted",
+    display_name: str = "Alexander clean CA vocie 3",
+) -> None:
+    """Stores voice ID in 1Password (`Private`) and 0o600 local cache, syncing any git-ignored local overrides."""
     op_bin = find_binary("op", required=False)
     if op_bin:
         try:
@@ -88,22 +93,38 @@ def store_voice_id_securely(new_voice_id: str, project_dir: Optional[Path] = Non
         except Exception as exc:
             print(f"  Note: 1Password CLI update skipped or unavailable: {exc}")
 
+    payload = json.dumps(
+        {
+            "voice_id": new_voice_id,
+            "mode": mode,
+            "display_name": display_name,
+            "registered_via": "agvs_core.voice_profile",
+        },
+        indent=2,
+    )
     voice_json = get_local_secret_voice_cache_file()
     voice_json.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(voice_json.parent, 0o700)
-    voice_json.write_text(
-        json.dumps(
-            {
-                "voice_id": new_voice_id,
-                "mode": "replicated",
-                "display_name": "Alexander",
-                "registered_via": "agvs_core.voice_profile",
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    voice_json.write_text(payload, encoding="utf-8")
     os.chmod(voice_json, 0o600)
+
+    root = get_studio_root()
+    legacy_voice_json = root / "03_Audio_Library/03_Voice_Profile/voice_id.json"
+    if legacy_voice_json.exists():
+        legacy_voice_json.write_text(payload, encoding="utf-8")
+        os.chmod(legacy_voice_json, 0o600)
+
+    env_file = root / ".env"
+    if env_file.exists():
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+        if any(ln.strip().startswith("GEMINI_VOICE_ID=") for ln in lines):
+            updated = [
+                f"GEMINI_VOICE_ID={new_voice_id}" if ln.strip().startswith("GEMINI_VOICE_ID=") else ln
+                for ln in lines
+            ]
+            env_file.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+    os.environ["GEMINI_VOICE_ID"] = new_voice_id
 
     if project_dir and (project_dir / "Storyboard.md").exists():
         sb_file = project_dir / "Storyboard.md"
@@ -199,35 +220,153 @@ def ensure_custom_voice(client: Any, use_replicated: bool = False) -> str:
     return str(created_voice.id)
 
 
-def synthesize_narration(text: str, out_wav: Path, voice_id: str, client: Any, lang: str = "en") -> Path:
+# Spoken TTS Phonetic Lexicon for Mallorcan / Balearic Toponyms & Local Landmarks.
+# Applied ONLY to text sent into `gemini-3.8-flash-tts`, keeping standard orthography in `.srt` subtitles!
+MALLORCA_TTS_PHONETICS_EN: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bRestaurante\s+Bonaire\b", re.IGNORECASE), "Restaurahnteh Bonair"),
+    (re.compile(r"\bBonaire\b", re.IGNORECASE), "Bonair"),
+    (re.compile(r"\bPorta\s+del\s+Moll\b", re.IGNORECASE), "Porta del Moy"),
+    (re.compile(r"\bBodega\s+del\s+Sol\b", re.IGNORECASE), "Boh-deh-gah del Sohl"),
+    (re.compile(r"\bBadia\b", re.IGNORECASE), "Badeea"),
+    (re.compile(r"\bPollen[çc]a\b", re.IGNORECASE), "Poyensa"),
+    (re.compile(r"\bBarcar[èeé]s\b", re.IGNORECASE), "Barcaress"),
+    (re.compile(r"\bAriany\b", re.IGNORECASE), "Ah-ree-ah-nee"),
+    (re.compile(r"\bAlc[úu]dia\b", re.IGNORECASE), "Al KOO dya"),
+    (re.compile(r"\bCan\s+Picafort\b", re.IGNORECASE), "Kahn Peekah-fort"),
+    (re.compile(r"\bPlatja\s+de\s+Muro\b", re.IGNORECASE), "Plah-jah deh Moo-roh"),
+    (re.compile(r"\bEs\s+Foguer[óo]\b", re.IGNORECASE), "Ess Foh-geh-roh"),
+    (re.compile(r"\bBar\s+Can\s+Jordi\b", re.IGNORECASE), "Bar Kahn Zhor-dee"),
+    (re.compile(r"\bPetra\b", re.IGNORECASE), "Peh-trah"),
+    (re.compile(r"\brepecho\b", re.IGNORECASE), "reh-peh-choh"),
+    (re.compile(r"\bfrito\s+mallorqu[íi]n\b", re.IGNORECASE), "freeto mayor-keen"),
+    (re.compile(r"\brobiol\s+de\s+cabell\s+d['’][àa]ngel\b", re.IGNORECASE), "roh-bee-ohl deh kah-bey dahn-jel"),
+    (re.compile(r"\bpastisset\s+de\s+cabell\s+d['’][àa]ngel\b", re.IGNORECASE), "pahs-tee-set deh kah-bey dahn-jel"),
+    (re.compile(r"\bTorrent\s+de\s+Son\s+Baul[óo]\b", re.IGNORECASE), "Toh-rent deh Sohn Bow-loh"),
+    (re.compile(r"\bSon\s+Baul[óo]\b", re.IGNORECASE), "Sohn Bow-loh"),
+    (re.compile(r"\bAntonia\b", re.IGNORECASE), "Ahn-toh-nee-ah"),
+    (re.compile(r"\bVer[óo]nica\b", re.IGNORECASE), "Veh-roh-nee-kah"),
+    (re.compile(r"\bYanin\b", re.IGNORECASE), "Yah-neen"),
+    (re.compile(r"\bDesigual\b", re.IGNORECASE), "Deh-zee-gwahl"),
+    (re.compile(r"\bentrec[ôo]te\b", re.IGNORECASE), "ahn-treh-koht"),
+    (re.compile(r"\bcroquetas\b", re.IGNORECASE), "kroh-keh-tahs"),
+    (re.compile(r"\bS[óo]ller\b", re.IGNORECASE), "Soyer"),
+    (re.compile(r"\bLlucmajor\b", re.IGNORECASE), "Yookmayor"),
+    (re.compile(r"\bLluc\b", re.IGNORECASE), "Yook"),
+    (re.compile(r"\bCala\s+Millor\b", re.IGNORECASE), "Cala Miyor"),
+    (re.compile(r"\bValldemossa\b", re.IGNORECASE), "Valdemossa"),
+    (re.compile(r"\bB[úu]ger\b", re.IGNORECASE), "Boo-zhe"),
+    (re.compile(r"\bAndratx\b", re.IGNORECASE), "Andrach"),
+    (re.compile(r"\bFelanitx\b", re.IGNORECASE), "Felanich"),
+    (re.compile(r"\bMarratx[íi]\b", re.IGNORECASE), "Marrachee"),
+    (re.compile(r"\bDei[àa]\b", re.IGNORECASE), "Day-ah"),
+    (re.compile(r"\bSkalki\b", re.IGNORECASE), "Skall-key"),
+)
+
+# Russian LLM-TTS Anti-Atlas Guard:
+# Even when Cyrillic text says `Пойенса` or hyphenated `Пой-енса` / `Пай-энса` near landmarks like
+# `Pro Cycle Hire`, Gemini TTS's LLM encoder recognizes single-word *Port de Pollença* and reverts
+# to atlas pronunciation `Польенса` (`л`). Splitting with a space (`Пой енс-`, `Порт дэ Пой енс-`)
+# coalesces seamlessly in spoken Russian (`[pɐˈjensə]`) while deterministically blocking `л`-insertion.
+_RU_TTS_ANTI_ATLAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"Порт-де-Пойенс([а-яё]*)", re.IGNORECASE), r"Порт дэ Пой енс\1"),
+    (re.compile(r"Бадия-де-Пойенс([а-яё]*)", re.IGNORECASE), r"Бадия дэ Пой енс\1"),
+    (re.compile(r"Пойенс([а-яё]*)", re.IGNORECASE), r"Пой енс\1"),
+    (re.compile(r"\b(А|а)льку\u0301?ди([а-яё]*)\b"), "\\1льку\u0301дь\\2"),
+    (re.compile(r"\bRestaurante\s+Bonaire\b", re.IGNORECASE), "Рестаурантэ Бонайрэ"),
+    (re.compile(r"\bBonaire\b", re.IGNORECASE), "Бонайрэ"),
+    (re.compile(r"\bBodega\s+del\s+Sol\b", re.IGNORECASE), "Бодэга дэль Соль"),
+    (re.compile(r"\bBar\s+Can\s+Jordi\b", re.IGNORECASE), "Бар Кан Жорди"),
+    (re.compile(r"\bEs\s+Foguer[óo]\b", re.IGNORECASE), "Эс Фогеро"),
+    (re.compile(r"\brepecho\b", re.IGNORECASE), "рэпэчо"),
+    (re.compile(r"\bDesigual\b", re.IGNORECASE), "Дэзигуаль"),
+)
+
+_UA_TTS_LATIN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(А|а)льку\u0301?ді([а-яіїєґ]*)\b"), "\\1ль ку\u0301дь\\2"),
+    (re.compile(r"\bRestaurante\s+Bonaire\b", re.IGNORECASE), "Рестауранте Бонайре"),
+    (re.compile(r"\bBonaire\b", re.IGNORECASE), "Бонайре"),
+    (re.compile(r"\bBodega\s+del\s+Sol\b", re.IGNORECASE), "Бодеґа дель Соль"),
+    (re.compile(r"\bBar\s+Can\s+Jordi\b", re.IGNORECASE), "Бар Кан Жорді"),
+    (re.compile(r"\bEs\s+Foguer[óo]\b", re.IGNORECASE), "Ес Фоґеро"),
+    (re.compile(r"\brepecho\b", re.IGNORECASE), "репечо"),
+    (re.compile(r"\bDesigual\b", re.IGNORECASE), "Дезіґуаль"),
+)
+
+_SPOKEN_LANG_KEYS = frozenset({"en", "ua", "uk", "ru", "es"})
+
+
+def apply_tts_phonetics(
+    text: str,
+    lang: str = "en",
+    custom_phonetics: Optional[dict[str, str]] = None,
+) -> str:
     """
-    Synthesizes warm conversational narration via Gemini TTS and writes the clean raw PCM WAV
-    so `agvs_core.audio_dsp.pace_and_normalize_vo_cue` executes a true single-pass `-16 LUFS`
-    `STUDIO_DRY_VO_FILTER` (silence trim + anti-reverb + loudnorm) in one integrated stage.
+    Rewrites Mallorcan/Balearic place names into local phonetic spellings exclusively for TTS audio
+    synthesis, leaving `.srt` subtitle files and metadata in clean standard orthography.
+    """
+    out = str(text)
+    norm_lang = (lang or "en").strip().lower()
+    if norm_lang == "uk":
+        norm_lang = "ua"
+
+    if custom_phonetics:
+        for src_word, phonetic_word in custom_phonetics.items():
+            if src_word:
+                out = out.replace(src_word, phonetic_word)
+
+    if norm_lang == "en":
+        for pat, repl in MALLORCA_TTS_PHONETICS_EN:
+            out = pat.sub(repl, out)
+    elif norm_lang in ("ru", "ua"):
+        from agvs_core.telemetry_gpx import normalize_mallorca_toponyms
+
+        out = normalize_mallorca_toponyms(out, lang=norm_lang)
+        if norm_lang == "ru":
+            for pat, repl in _RU_TTS_ANTI_ATLAS_PATTERNS:
+                out = pat.sub(repl, out)
+        elif norm_lang == "ua":
+            for pat, repl in _UA_TTS_LATIN_PATTERNS:
+                out = pat.sub(repl, out)
+
+    return out
+
+
+def synthesize_narration(
+    text: str,
+    out_wav: Path,
+    voice_id: str,
+    client: Any,
+    lang: str = "en",
+    style: Optional[str] = None,
+    custom_phonetics: Optional[dict[str, str]] = None,
+) -> Path:
+    """
+    Synthesizes conversational narration via Gemini TTS (`speech_metadata.style` omitted by default
+    so prosody varies naturally across sentences; Mallorcan TTS phonetics applied automatically) and
+    writes clean raw PCM WAV for single-pass `-16 LUFS` `STUDIO_DRY_VO_FILTER` normalization.
     """
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     raw_wav = out_wav.with_suffix(".raw24k.wav")
+    spoken_text = apply_tts_phonetics(text, lang=lang, custom_phonetics=custom_phonetics)
+
+    text_part: dict[str, Any] = {"type": "text", "text": spoken_text}
+    if style and style.strip():
+        text_part["annotations"] = [
+            {
+                "type": "speech_metadata",
+                "style": style.strip(),
+            }
+        ]
 
     last_err: Optional[Exception] = None
     for attempt in range(3):
         try:
             interaction = client.interactions.create(
-                model="gemini-3.8-flash-lite-tts",
+                model="gemini-3.8-flash-tts",
                 input=[
                     {
                         "type": "user_input",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text,
-                                "annotations": [
-                                    {
-                                        "type": "speech_metadata",
-                                        "style": "warm, upbeat, natural conversational storytelling pace",
-                                    }
-                                ],
-                            }
-                        ],
+                        "content": [text_part],
                     }
                 ],
                 response_format={"type": "audio"},
@@ -260,6 +399,7 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     p = argparse.ArgumentParser(description="Generate multilingual voice-over narration in Alexander's voice")
     p.add_argument("--project-dir", required=True, help="Path to 04_Project_Catalog/YEAR/<project_name>")
     p.add_argument("--voice-id", help="Optional explicit Gemini `voice_...` ID")
+    p.add_argument("--style", default=None, help="Optional speech_metadata.style (default: omitted for natural intonation)")
     p.add_argument("--recreate-voice", action="store_true")
     p.add_argument("--only", help="Optional comma-separated lang:part filter, e.g. ua:part2,ru:part2")
     p.add_argument("--skip-existing", action="store_true")
@@ -276,6 +416,7 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
         raise FileNotFoundError(f"narration_scripts.json not found in {proj_dir}.")
 
     scripts = json.loads(scripts_path.read_text(encoding="utf-8"))
+    phonetics_cfg = scripts.get("tts_phonetics") if isinstance(scripts.get("tts_phonetics"), dict) else {}
     client = genai.Client(
         http_options={
             "api_version": "v1beta",
@@ -287,12 +428,14 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
 
     tasks: list[tuple[str, Path, str]] = []
     for lang, val in scripts.items():
+        if lang.lower() not in _SPOKEN_LANG_KEYS:
+            continue
         if isinstance(val, dict):
             for seg_key, seg_text in val.items():
                 if only_set and f"{lang}:{seg_key}" not in only_set and lang not in only_set:
                     continue
                 tasks.append((seg_text, proj_dir / f"voiceover_{lang}_{seg_key}.wav", lang))
-        else:
+        elif isinstance(val, str):
             if only_set and lang not in only_set:
                 continue
             tasks.append((val, proj_dir / f"voiceover_{lang}.wav", lang))
@@ -301,9 +444,10 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
         if args.skip_existing and t_wav.exists() and t_wav.stat().st_size > 10000:
             continue
         print(f"[{idx}/{len(tasks)}] Synthesizing {t_lang.upper()} -> {t_wav.name}...", flush=True)
-        synthesize_narration(t_txt, t_wav, voice_id, client, t_lang)
+        lang_phonetics = phonetics_cfg.get(t_lang) if isinstance(phonetics_cfg.get(t_lang), dict) else None
+        synthesize_narration(t_txt, t_wav, voice_id, client, t_lang, style=args.style, custom_phonetics=lang_phonetics)
         if idx < len(tasks):
-            time.sleep(6.0)
+            time.sleep(1.5)
 
 
 def register_voice_cli_main(argv: Optional[list[str]] = None) -> None:

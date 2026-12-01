@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "lightroom": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@mskalski/lightroom-mcp"
+      ],
+      "env": {
+        "LIGHTROOM_MCP_TOOLSETS": "all"
+      },
+      "timeoutSeconds": 300,
+      "disabled": false
+    }
+  }
+}

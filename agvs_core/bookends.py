@@ -124,6 +124,7 @@ def fetch_and_render_vintage_basemap(
     cache_dir: Path | None = None,
     target_latlon: tuple[float, float] | None = None,
     use_farthest: bool = False,
+    start_latlon: tuple[float, float] | None = None,
 ) -> tuple[Image.Image, list[tuple[float, float]], tuple[float, float], tuple[float, float]]:
     """Fetch and stitch basemap tiles cached in local working cache (never inside Google Drive)."""
     if cache_dir is None:
@@ -143,9 +144,16 @@ def fetch_and_render_vintage_basemap(
         else:
             summit_pt = max(pts, key=lambda p: p[2])
     else:
-        min_lat, max_lat = 39.75, 39.95
-        min_lon, max_lon = 2.80, 3.15
+        s_pt = (float(start_latlon[0]), float(start_latlon[1]), 0.0) if start_latlon else None
         summit_pt = (float(target_latlon[0]), float(target_latlon[1]), 0.0) if target_latlon else (39.852, 3.122, 20.0)
+        if s_pt and target_latlon:
+            min_lat = min(s_pt[0], summit_pt[0])
+            max_lat = max(s_pt[0], summit_pt[0])
+            min_lon = min(s_pt[1], summit_pt[1])
+            max_lon = max(s_pt[1], summit_pt[1])
+        else:
+            min_lat, max_lat = min(39.75, summit_pt[0]), max(39.95, summit_pt[0])
+            min_lon, max_lon = min(2.80, summit_pt[1]), max(3.15, summit_pt[1])
 
     lat_span = max(max_lat - min_lat, 0.04)
     lon_span = max(max_lon - min_lon, 0.04)
@@ -154,7 +162,20 @@ def fetch_and_render_vintage_basemap(
     b_min_lon = min_lon - margin * lon_span
     b_max_lon = max_lon + margin * lon_span
 
-    zoom = 12 if max(lat_span, lon_span) < 0.35 else 11
+    if max(lat_span, lon_span) < 0.35:
+        zoom = 12
+    elif max(lat_span, lon_span) < 0.45:
+        zoom = 11
+    elif max(lat_span, lon_span) < 0.80:
+        zoom = 10
+    else:
+        zoom = 2
+        for cand_z in range(9, 1, -1):
+            cx0, cy0 = latlon_to_tile(min(84.0, b_max_lat), max(-179.9, b_min_lon), cand_z)
+            cx1, cy1 = latlon_to_tile(max(-84.0, b_min_lat), min(179.9, b_max_lon), cand_z)
+            if (abs(cx1 - cx0) + 3) * (abs(cy1 - cy0) + 3) <= 42:
+                zoom = cand_z
+                break
 
     tx0, ty0 = latlon_to_tile(b_max_lat, b_min_lon, zoom)
     tx1, ty1 = latlon_to_tile(b_min_lat, b_max_lon, zoom)
@@ -243,30 +264,46 @@ def fetch_and_render_vintage_basemap(
         my = (py - crop_y0) / ch * map_h
         projected.append((mx, my))
 
-    start_px = projected[0] if projected else (map_w * 0.72, map_h * 0.78)
+    if projected:
+        start_px = projected[0]
+    elif start_latlon is not None:
+        s_raw = to_stitch_px(float(start_latlon[0]), float(start_latlon[1]))
+        start_px = ((s_raw[0] - crop_x0) / cw * map_w, (s_raw[1] - crop_y0) / ch * map_h)
+    else:
+        start_px = (map_w * 0.72, map_h * 0.78)
     summit_raw = to_stitch_px(summit_pt[0], summit_pt[1])
     summit_px = ((summit_raw[0] - crop_x0) / cw * map_w, (summit_raw[1] - crop_y0) / ch * map_h)
 
     d_map = ImageDraw.Draw(map_img)
     font_grat = load_apple_font("body_regular", 18)
-    lat_step = 0.05
+    def _pick_grid_step(span_deg: float) -> float:
+        for cand in (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0):
+            if span_deg / cand <= 6.5:
+                return cand
+        return 45.0
+
+    lat_step = _pick_grid_step(b_max_lat - b_min_lat)
     start_lat_grid = math.floor(b_min_lat / lat_step) * lat_step
     while start_lat_grid <= b_max_lat:
         _, gy = to_stitch_px(start_lat_grid, b_min_lon)
         g_my = (gy - crop_y0) / ch * map_h
         if 20 <= g_my <= map_h - 20:
             d_map.line([(18, g_my), (map_w - 18, g_my)], fill=(180, 168, 150, 75), width=1)
-            d_map.text((24, g_my - 20), f"{start_lat_grid:.2f}° N", font=font_grat, fill=(130, 118, 102, 170))
+            hemi_ns = "N" if start_lat_grid >= 0 else "S"
+            lat_fmt = f"{abs(start_lat_grid):.0f}° {hemi_ns}" if lat_step >= 1.0 else f"{abs(start_lat_grid):.2f}° {hemi_ns}"
+            d_map.text((24, g_my - 20), lat_fmt, font=font_grat, fill=(130, 118, 102, 170))
         start_lat_grid += lat_step
 
-    lon_step = 0.05
+    lon_step = _pick_grid_step(b_max_lon - b_min_lon)
     start_lon_grid = math.floor(b_min_lon / lon_step) * lon_step
     while start_lon_grid <= b_max_lon:
         gx, _ = to_stitch_px(b_max_lat, start_lon_grid)
         g_mx = (gx - crop_x0) / cw * map_w
         if 20 <= g_mx <= map_w - 20:
             d_map.line([(g_mx, 18), (g_mx, map_h - 18)], fill=(180, 168, 150, 75), width=1)
-            d_map.text((g_mx + 6, map_h - 38), f"{start_lon_grid:.2f}° E", font=font_grat, fill=(130, 118, 102, 170))
+            hemi_ew = "E" if start_lon_grid >= 0 else "W"
+            lon_fmt = f"{abs(start_lon_grid):.0f}° {hemi_ew}" if lon_step >= 1.0 else f"{abs(start_lon_grid):.2f}° {hemi_ew}"
+            d_map.text((g_mx + 6, map_h - 38), lon_fmt, font=font_grat, fill=(130, 118, 102, 170))
         start_lon_grid += lon_step
 
     return map_img, projected, start_px, summit_px
@@ -495,17 +532,21 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
                 "outro_duration_s",
                 "first_clip",
                 "last_clip",
-                "place_name", "place_name_ru",
-                "route_subtitle", "route_subtitle_ru",
-                "start_label", "start_label_ru",
-                "turnaround_label", "turnaround_label_ru",
+                "place_name", "place_name_ru", "place_name_es",
+                "route_subtitle", "route_subtitle_ru", "route_subtitle_es",
+                "start_label", "start_label_ru", "start_label_es",
+                "start_lat", "start_lon",
+                "waypoints",
+                "turnaround_label", "turnaround_label_ru", "turnaround_label_es",
                 "turnaround_lat", "turnaround_lon",
-                "short_title", "short_title_ru",
-                "studio_motto", "studio_motto_ru",
+                "short_title", "short_title_ru", "short_title_es",
+                "studio_motto", "studio_motto_ru", "studio_motto_es",
                 "distance_mi", "elevation_ft",
-                "cast_credits", "cast_credits_ru",
-                "steed_credit", "steed_credit_ru",
-                "fuel_sponsors", "fuel_sponsors_ru",
+                "cast_credits", "cast_credits_ru", "cast_credits_es",
+                "steed_credit", "steed_credit_ru", "steed_credit_es",
+                "tech_credits", "tech_credits_ru", "tech_credits_es",
+                "footer_subline", "footer_subline_ru", "footer_subline_es",
+                "fuel_sponsors", "fuel_sponsors_ru", "fuel_sponsors_es",
             ):
                 if k in bcfg and bcfg[k] is not None:
                     spec[k] = bcfg[k]
@@ -562,27 +603,32 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     stamp_rot = stamp_img.rotate(-1.5, resample=Image.Resampling.BICUBIC, expand=True)
     canvas.paste(stamp_rot, (130, 95), stamp_rot)
 
-    place_name = strip_unicode_emojis(spec.get("place_name", "MALLORCA")).upper()
+    place_name = strip_unicode_emojis(spec.get("place_name", "MALLORCA")).upper().replace("➔", "—").replace("→", "—")
     route_sub = strip_unicode_emojis(spec.get("route_subtitle", "BONAIRE -> BAY OF POLLENÇA & ALCÚDIA")).upper()
-    f_hero = load_apple_font("hero_title", 96, text=place_name)
-    f_sub = load_apple_font("section_header", 34, text=route_sub)
+    f_hero_size = 96
+    f_hero = load_apple_font("hero_title", f_hero_size, text=place_name)
+    while (draw.textbbox((0, 0), place_name, font=f_hero)[2] - draw.textbbox((0, 0), place_name, font=f_hero)[0]) > 1480 and f_hero_size > 62:
+        f_hero_size -= 4
+        f_hero = load_apple_font("hero_title", f_hero_size, text=place_name)
+    f_sub = load_apple_font("section_header", 34, text=route_sub.replace("➔", "-").replace("→", "-"))
 
-    draw.text((130, 240), place_name, font=f_hero, fill=COLOR_ESPRESSO_INK)
+    draw.text((130, 240 + (96 - f_hero_size) // 2), place_name, font=f_hero, fill=COLOR_ESPRESSO_INK)
 
-    arrow_seps = [" ➔ ", " -> ", " → ", " -- ", " - "]
-    sep_used = next((s for s in arrow_seps if s in route_sub), None)
-    if sep_used:
-        p1, p2 = route_sub.split(sep_used, 1)
-        p1, p2 = p1.strip(), p2.strip()
-        b1 = draw.textbbox((134, 362), p1, font=f_sub)
-        draw.text((134, 362), p1, font=f_sub, fill=COLOR_POSTMARK_CRIMSON)
-        ax = b1[2] + 16
-        ay = 362 + (b1[3] - b1[1]) // 2
-        draw.line([(ax, ay), (ax + 24, ay)], fill=COLOR_POSTMARK_CRIMSON, width=4)
-        draw.polygon([(ax + 20, ay - 6), (ax + 30, ay), (ax + 20, ay + 6)], fill=COLOR_POSTMARK_CRIMSON)
-        draw.text((ax + 44, 362), p2, font=f_sub, fill=COLOR_POSTMARK_CRIMSON)
+    norm_sub = route_sub.replace(" ➔ ", " -> ").replace(" → ", " -> ")
+    if " -> " in norm_sub:
+        legs = [seg.strip() for seg in norm_sub.split(" -> ") if seg.strip()]
+        cur_x = 134
+        for idx_leg, seg in enumerate(legs):
+            b_seg = draw.textbbox((cur_x, 362), seg, font=f_sub)
+            draw.text((cur_x, 362), seg, font=f_sub, fill=COLOR_POSTMARK_CRIMSON)
+            cur_x = b_seg[2] + 14
+            if idx_leg < len(legs) - 1:
+                ay = 362 + (b_seg[3] - b_seg[1]) // 2
+                draw.line([(cur_x, ay), (cur_x + 22, ay)], fill=COLOR_POSTMARK_CRIMSON, width=4)
+                draw.polygon([(cur_x + 18, ay - 6), (cur_x + 28, ay), (cur_x + 18, ay + 6)], fill=COLOR_POSTMARK_CRIMSON)
+                cur_x += 42
     else:
-        clean_sub = route_sub.replace("➔", "->").replace("→", "->")
+        clean_sub = route_sub.replace("➔", "—").replace("→", "—")
         draw.text((134, 362), clean_sub, font=f_sub, fill=COLOR_POSTMARK_CRIMSON)
 
     map_box_x = 130
@@ -592,12 +638,21 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
 
     gpx_path = spec.get("gpx_file")
     pts = parse_gpx_points(gpx_path) if gpx_path else []
+    if not pts and isinstance(spec.get("waypoints"), list):
+        pts = [
+            (float(wp[0]), float(wp[1]), float(wp[2]) if len(wp) > 2 else 0.0)
+            for wp in spec["waypoints"]
+            if isinstance(wp, (list, tuple)) and len(wp) >= 2
+        ]
+    s_lat = spec.get("start_lat")
+    s_lon = spec.get("start_lon")
+    s_latlon = (float(s_lat), float(s_lon)) if (s_lat is not None and s_lon is not None) else None
     t_lat = spec.get("turnaround_lat")
     t_lon = spec.get("turnaround_lon")
     t_latlon = (float(t_lat), float(t_lon)) if (t_lat is not None and t_lon is not None) else None
     use_farthest = bool(spec.get("elevation_ft", 1000) < 1000)
     basemap_img, projected_pts, start_px, summit_px = fetch_and_render_vintage_basemap(
-        pts, map_w, map_h, target_latlon=t_latlon, use_farthest=use_farthest
+        pts, map_w, map_h, target_latlon=t_latlon, use_farthest=use_farthest, start_latlon=s_latlon
     )
 
     b_draw = ImageDraw.Draw(basemap_img)
@@ -657,6 +712,14 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
             f"{strip_unicode_emojis(spec.get('short_title', 'МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ'))}     •     "
             f"{dist_km} КМ  |  {ele_m} М ПОДЪЕМ"
         )
+    elif spec.get("lang") == "es":
+        dist_km = round(float(spec.get("distance_mi", 32.6)) * 1.60934, 1)
+        ele_m = int(round(float(spec.get("elevation_ft", 640)) * 0.3048))
+        ticket_str = (
+            f"FECHA: {spec.get('date_str', '2026-11-10')}     •     "
+            f"{strip_unicode_emojis(spec.get('short_title', 'MALLORCA: RUTA Y RECUERDOS'))}     •     "
+            f"{dist_km} KM  |  {ele_m} M DESNIVEL"
+        )
     else:
         dist_val = f"{float(spec.get('distance_mi', 32.6)):.1f}"
         ele_val = f"{int(spec.get('elevation_ft', 640)):,}"
@@ -704,8 +767,17 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=14, fill=COLOR_POLAROID_PAPER, outline=COLOR_POLAROID_BORDER, width=2)
 
     is_ru = spec.get("lang") == "ru"
-    h1_text = "СОЗДАТЕЛЬ: АЛЕКСАНДР КОМЛИК" if is_ru else "CREATED BY ALEXANDER KOMLIK"
-    h2_text = "ПРОИЗВОДСТВО ANTIGRAVITY VIDEO STUDIO" if is_ru else "AN ANTIGRAVITY VIDEO STUDIO PRODUCTION"
+    is_es = spec.get("lang") == "es"
+    h1_text = (
+        "СОЗДАТЕЛЬ: АЛЕКСАНДР КОМЛИК"
+        if is_ru
+        else ("CREADO POR ALEXANDER KOMLIK" if is_es else "CREATED BY ALEXANDER KOMLIK")
+    )
+    h2_text = (
+        "ПРОИЗВОДСТВО ANTIGRAVITY VIDEO STUDIO"
+        if is_ru
+        else ("UNA PRODUCCIÓN DE ANTIGRAVITY VIDEO STUDIO" if is_es else "AN ANTIGRAVITY VIDEO STUDIO PRODUCTION")
+    )
     f_h1 = load_apple_font("hero_title", 62, text=h1_text)
     f_h2 = load_apple_font("section_header", 36, text=h2_text)
     draw.text((rx0 + 56, ry0 + 44), h1_text, font=f_h1, fill=COLOR_ESPRESSO_INK)
@@ -727,9 +799,9 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     dcx = (rx0 + rx1) // 2
     draw.polygon([(dcx, div_y - 8), (dcx + 8, div_y), (dcx, div_y + 8), (dcx - 8, div_y)], fill=COLOR_POSTMARK_CRIMSON)
 
-    cast_title = "АКТЕРЫ И ВДОХНОВЕНИЕ" if is_ru else "THE PELOTON & CAST"
-    steed_title = "ТЕХНИКА И ТЕЛЕМЕТРИЯ" if is_ru else "MACHINERY & TELEMETRY"
-    fuel_title = "ПИТАНИЕ И ЭНЕРГИЯ" if is_ru else "FUEL & CATERING"
+    cast_title = "АКТЕРЫ И ВДОХНОВЕНИЕ" if is_ru else ("PROTAGONISTAS Y FAMILIA" if is_es else "THE PELOTON & CAST")
+    steed_title = "ТЕХНИКА И ТЕЛЕМЕТРИЯ" if is_ru else ("EQUIPO Y MEMORIAS" if is_es else "MACHINERY & TELEMETRY")
+    fuel_title = "ПИТАНИЕ И ЭНЕРГИЯ" if is_ru else ("MESA Y GASTRONOMÍA" if is_es else "FUEL & CATERING")
 
     f_cat = load_apple_font("section_header", 52, text=cast_title + steed_title + fuel_title)
     f_item = load_apple_font("body_bold", 50, text=str(spec.get("steed_credit", "")) + (spec.get("cast_credits", [""])[0] if spec.get("cast_credits") else ""))
@@ -757,7 +829,10 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     cur_y = div_y + 36
     draw.text((rx0 + 56, cur_y), cast_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
     cur_y += 62
-    cast_list = spec.get("cast_credits_ru" if is_ru and spec.get("cast_credits_ru") else "cast_credits", [])
+    cast_list = spec.get(
+        "cast_credits_ru" if (is_ru and spec.get("cast_credits_ru")) else ("cast_credits_es" if (is_es and spec.get("cast_credits_es")) else "cast_credits"),
+        [],
+    )
     for c in cast_list[:4]:
         cur_y = draw_wrapped_line(rx0 + 76, cur_y, f"• {c}", f_item, COLOR_ESPRESSO_INK, line_h=58)
     cur_y += 32
@@ -766,15 +841,22 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     cur_y += 62
     steed_str = f"• {spec.get('steed_credit')}"
     cur_y = draw_wrapped_line(rx0 + 76, cur_y, steed_str, f_item, COLOR_ESPRESSO_INK, line_h=58)
-    tech_line1 = (
-        "• Очки BleeqUP Ranger AI (100% живые повороты головы) • iPhone 15 Pro"
-        if is_ru
-        else "• BleeqUP Ranger AI Glasses (100% Organic Head-Turns) • iPhone 15 Pro"
+    custom_tech = spec.get(
+        "tech_credits_ru" if (is_ru and spec.get("tech_credits_ru")) else ("tech_credits_es" if (is_es and spec.get("tech_credits_es")) else "tech_credits")
     )
-    garmin_unit = spec.get("garmin_model", "Garmin Edge 1040")
-    tech_line2 = f"• {garmin_unit} • my_digital_brain.md • AGVS Engine v3.0"
-    cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line1, f_item, COLOR_ESPRESSO_INK, line_h=58)
-    cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line2, f_item, COLOR_ESPRESSO_INK, line_h=58)
+    if isinstance(custom_tech, list) and custom_tech:
+        for tc in custom_tech[:3]:
+            cur_y = draw_wrapped_line(rx0 + 76, cur_y, f"• {tc}", f_item, COLOR_ESPRESSO_INK, line_h=58)
+    else:
+        tech_line1 = (
+            "• Очки BleeqUP Ranger AI (100% живые повороты головы) • iPhone 15 Pro"
+            if is_ru
+            else "• BleeqUP Ranger AI Glasses (100% Organic Head-Turns) • iPhone 15 Pro"
+        )
+        garmin_unit = spec.get("garmin_model", "Garmin Edge 1040")
+        tech_line2 = f"• {garmin_unit} • my_digital_brain.md • AGVS Engine v3.0"
+        cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line1, f_item, COLOR_ESPRESSO_INK, line_h=58)
+        cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line2, f_item, COLOR_ESPRESSO_INK, line_h=58)
     cur_y += 32
 
     draw.text((rx0 + 56, cur_y), fuel_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
@@ -787,9 +869,16 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     draw.line([(tx0, ty0), (tx1, ty0)], fill=COLOR_UMBER_INK, width=3)
     draw.line([(tx0, ty1), (tx1, ty1)], fill=COLOR_UMBER_INK, width=3)
 
-    foot_line1 = OUTRO_CREDITS_SUBLINE_RU if is_ru else OUTRO_CREDITS_SUBLINE_EN
+    custom_foot = spec.get(
+        "footer_subline_ru" if (is_ru and spec.get("footer_subline_ru")) else ("footer_subline_es" if (is_es and spec.get("footer_subline_es")) else "footer_subline")
+    )
+    foot_line1 = strip_unicode_emojis(custom_foot).upper() if custom_foot else (OUTRO_CREDITS_SUBLINE_RU if is_ru else OUTRO_CREDITS_SUBLINE_EN)
     repo_url = spec.get("github_repo", "github.com/akomlik/antigravity-video-studio")
-    foot_line2 = f"СТУДИЙНЫЙ ДВИЖОК AGVS   •   {repo_url.upper()}" if is_ru else f"AGVS STUDIO ENGINE   •   {repo_url.upper()}"
+    foot_line2 = (
+        f"СТУДИЙНЫЙ ДВИЖОК AGVS   •   {repo_url.upper()}"
+        if is_ru
+        else (f"MOTOR DE ESTUDIO AGVS   •   {repo_url.upper()}" if is_es else f"AGVS STUDIO ENGINE   •   {repo_url.upper()}")
+    )
 
     f_strip = load_apple_font("stamp_mono", 40, text=foot_line1 + foot_line2)
     fb1 = draw.textbbox((0, 0), foot_line1, font=f_strip)
@@ -1075,6 +1164,25 @@ def generate_project_bookends(
     outro_mp4_ru = out_dir / "bookend_outro_4K_RU.mp4"
     composite_intro_bookend_mp4(intro_canvas_ru, intro_clip, intro_mp4_ru, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0)
     composite_outro_bookend_mp4(outro_canvas_ru, outro_clip, outro_mp4_ru, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0)
+
+    if any(k.endswith("_es") for k in spec.keys()):
+        spec_es = dict(spec)
+        spec_es["lang"] = "es"
+        spec_es["place_name"] = spec.get("place_name_es", spec.get("place_name", "MALLORCA"))
+        spec_es["route_subtitle"] = spec.get("route_subtitle_es", spec.get("route_subtitle", ""))
+        spec_es["studio_motto"] = spec.get("studio_motto_es", spec.get("studio_motto", ""))
+        spec_es["short_title"] = spec.get("short_title_es", spec.get("short_title", ""))
+        spec_es["start_label"] = spec.get("start_label_es", spec.get("start_label", ""))
+        spec_es["turnaround_label"] = spec.get("turnaround_label_es", spec.get("turnaround_label", ""))
+        spec_es["cast_credits"] = spec.get("cast_credits_es", spec.get("cast_credits", []))
+        spec_es["steed_credit"] = spec.get("steed_credit_es", spec.get("steed_credit", ""))
+        spec_es["fuel_sponsors"] = spec.get("fuel_sponsors_es", spec.get("fuel_sponsors", ""))
+        intro_canvas_es = out_dir / "bookend_intro_canvas_4K_ES.png"
+        outro_canvas_es = out_dir / "bookend_outro_canvas_4K_ES.png"
+        render_intro_canvas_4k(spec_es, intro_canvas_es)
+        render_outro_canvas_4k(spec_es, outro_canvas_es)
+        composite_intro_bookend_mp4(intro_canvas_es, intro_clip, out_dir / "bookend_intro_4K_ES.mp4", duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0)
+        composite_outro_bookend_mp4(outro_canvas_es, outro_clip, out_dir / "bookend_outro_4K_ES.mp4", duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0)
 
     return intro_mp4, outro_mp4
 

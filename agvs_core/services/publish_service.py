@@ -83,6 +83,11 @@ def publish_youtube(
 
     on_progress(ProgressEvent("publish", "youtube_upload", 40.0, f"Uploading {cat_dir.name} to YouTube ({privacy_status})"))
     upload_cli_main(argv)
+    try:
+        from agvs_core.export_cleanup import cleanup_verified_project_exports
+        cleanup_verified_project_exports(cat_dir)
+    except Exception:
+        pass
     on_progress(ProgressEvent("publish", "youtube_complete", 100.0, f"YouTube release complete for {cat_dir.name}"))
     return meta_path
 

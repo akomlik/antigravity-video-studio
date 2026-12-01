@@ -94,3 +94,6 @@ When the upload finishes, the tool prints the live Flickr video URL and a copy-r
 https://www.flickr.com/photos/apkom/55635551068/
 ================================================================================
 ```
+
+## Automatic Post-Publish Export Cleanup (`agvs_core.export_cleanup`)
+Right after `upload_flickr_api.py` registers the Flickr URL and cross-links it on YouTube, it automatically invokes `cleanup_verified_project_exports()`. Whenever **both** YouTube and Flickr uploads are verified live, all temporary rendered `.mp4` / `_RU.mp4` / `_RU_1080p.mp4` files for that project in `~/Movies/Exports/YEAR/` are automatically deleted to reclaim SSD space (leaving `04_Project_Catalog/YEAR/<project>/` intact).

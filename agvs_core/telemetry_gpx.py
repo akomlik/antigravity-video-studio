@@ -28,7 +28,7 @@ ACTIVITY_SPEED_THRESHOLDS: dict[str, float] = {
 
 # Mallorca Yeísmo Phonetic Transliteration Rules (`ll` -> `й` between/before vowels; `l` before consonant)
 _FORBIDDEN_TOPONYM_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(r"Мальорк([а-яіїєґ']*)", re.IGNORECASE), r"Майорк\1", r"Майорк\1"),
+    (re.compile(r"Мальор([кц][а-яіїєґ']*)", re.IGNORECASE), r"Майор\1", r"Майор\1"),
     (re.compile(r"Поль[еє]нс([а-яіїєґ']*)", re.IGNORECASE), r"Пойенс\1", r"Поєнс\1"),
     (re.compile(r"Соль[еє]р([а-яіїєґ']*)", re.IGNORECASE), r"Сойер\1", r"Соєр\1"),
     (re.compile(r"\bЛьюк([а-яіїєґ']*)", re.IGNORECASE), r"Йук\1", r"Йук\1"),
@@ -46,12 +46,15 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def parse_gpx_with_summary(
     gpx_path: Path,
-    min_grade_window_m: float = 40.0,
+    min_grade_window_m: float = 36.0,
+    baro_lead_s: float = 4.5,
 ) -> tuple[list[dict[str, Any]], float, float]:
     """
     Parses a Garmin/Strava GPX 1.1 file into a unified Imperial + Metric 1Hz stream.
-    Enforces a `>= 40.0 m` horizontal lookback window so quantized 0.2m-1.0m barometric steps
-    never produce artificial 18-22% gradient spikes.
+    Applies non-causal barometric phase-lead compensation (`baro_lead_s = 4.5s`, canceling
+    Garmin Edge's internal barometric Kalman filter lag relative to instant pedal power)
+    and a symmetric centered spatial chord (`± min_grade_window_m / 2`, default `±18 m` = `36 m`)
+    so HUD gradients match power surges and road crests in real time without backward-window lag.
     """
     root = ET.parse(gpx_path).getroot()
     pts: list[dict[str, Any]] = []
@@ -86,7 +89,7 @@ def parse_gpx_with_summary(
             continue
 
         spd_kmh = 0.0
-        grad_pct = 0.0
+        dts = 1.0
         if pts:
             prev = pts[-1]
             d = haversine_m(prev["lat"], prev["lon"], lat, lon)
@@ -97,17 +100,6 @@ def parse_gpx_with_summary(
             if dele > 0.2:
                 tot_elev_gain_m += dele
 
-            # Search backward for the first point at least `min_grade_window_m` behind along the cumulative track
-            anchor = pts[0]
-            for p_back in reversed(pts):
-                if (tot_m - p_back["_tot_m"]) >= min_grade_window_m:
-                    anchor = p_back
-                    break
-            horiz_m = tot_m - anchor["_tot_m"]
-            if horiz_m >= max(15.0, min_grade_window_m * 0.4):
-                grad_pct = ((ele - anchor["_raw_ele"]) / horiz_m) * 100.0
-
-        clamped_grad = round(max(-25.0, min(25.0, grad_pct)), 1)
         clamped_spd_kmh = round(min(spd_kmh, 93.3), 1)
         clamped_spd_mph = round(min(spd_kmh * 0.621371, 58.0), 1)
 
@@ -117,6 +109,7 @@ def parse_gpx_with_summary(
             "lon": lon,
             "_raw_ele": ele,
             "_tot_m": tot_m,
+            "_gap_s": dts,
             "ele": round(ele, 1),
             "ele_m": int(round(ele)),
             "ele_ft": int(round(ele * 3.28084)),
@@ -125,19 +118,69 @@ def parse_gpx_with_summary(
             "speed_kmh": clamped_spd_kmh,
             "spd_kmh": clamped_spd_kmh,
             "spd_mph": clamped_spd_mph,
-            "grad_pct": clamped_grad,
-            "gradient_pct": clamped_grad,
+            "grad_pct": 0.0,
+            "gradient_pct": 0.0,
             "hr": hr if hr is not None else 0,
             "cad": cad if cad is not None else 0,
             "pwr": pwr if pwr is not None else 0,
             "power": pwr,
         })
 
-    # 3-second rolling average for speed, power, and gradient to prevent 1Hz integer-step flicker
+    n_pts = len(pts)
+    if n_pts >= 2:
+        # 1. Non-causal barometric phase-lead compensation (stops cleanly at pause gaps > 5s)
+        #    Track both synced elevation AND its true corresponding cumulative distance (`sync_tot_m`)
+        #    so clamping at track ends / pause boundaries never creates an artificial 0% plateau!
+        sync_ele: list[float] = []
+        sync_tot_m: list[float] = []
+        for i in range(n_pts):
+            if baro_lead_s <= 0.0:
+                sync_ele.append(pts[i]["_raw_ele"])
+                sync_tot_m.append(pts[i]["_tot_m"])
+                continue
+            t0 = pts[i]["time"]
+            k = i
+            interp_val = pts[i]["_raw_ele"]
+            interp_m = pts[i]["_tot_m"]
+            while k + 1 < n_pts and pts[k + 1]["_gap_s"] <= 5.0:
+                dt_next = (pts[k + 1]["time"] - t0).total_seconds()
+                if dt_next >= baro_lead_s:
+                    dt_prev = (pts[k]["time"] - t0).total_seconds()
+                    span = max(dt_next - dt_prev, 1e-6)
+                    frac = max(0.0, min(1.0, (baro_lead_s - dt_prev) / span))
+                    interp_val = pts[k]["_raw_ele"] + frac * (pts[k + 1]["_raw_ele"] - pts[k]["_raw_ele"])
+                    interp_m = pts[k]["_tot_m"] + frac * (pts[k + 1]["_tot_m"] - pts[k]["_tot_m"])
+                    break
+                k += 1
+                interp_val = pts[k]["_raw_ele"]
+                interp_m = pts[k]["_tot_m"]
+            sync_ele.append(interp_val)
+            sync_tot_m.append(interp_m)
+
+        # 2. Symmetric centered spatial window (± half_win_m around current bike position;
+        #    if clamped at track end / pause, extend lookback to preserve full chord `min_grade_window_m`)
+        half_win_m = max(10.0, min_grade_window_m * 0.5)
+        min_chord_m = max(14.0, min_grade_window_m * 0.4)
+        for i in range(n_pts):
+            i_back = i
+            while i_back > 0 and pts[i_back]["_gap_s"] <= 10.0 and (pts[i]["_tot_m"] - pts[i_back]["_tot_m"]) < half_win_m:
+                i_back -= 1
+            i_fwd = i
+            while i_fwd + 1 < n_pts and pts[i_fwd + 1]["_gap_s"] <= 10.0 and (pts[i_fwd]["_tot_m"] - pts[i]["_tot_m"]) < half_win_m:
+                i_fwd += 1
+            while i_back > 0 and pts[i_back]["_gap_s"] <= 10.0 and (sync_tot_m[i_fwd] - sync_tot_m[i_back]) < min_grade_window_m:
+                i_back -= 1
+            horiz_m = sync_tot_m[i_fwd] - sync_tot_m[i_back]
+            grad_pct = ((sync_ele[i_fwd] - sync_ele[i_back]) / horiz_m * 100.0) if horiz_m >= min_chord_m else 0.0
+            clamped_grad = round(max(-25.0, min(25.0, grad_pct)), 1)
+            pts[i]["grad_pct"] = clamped_grad
+            pts[i]["gradient_pct"] = clamped_grad
+
+    # 3-second rolling average for GPS speed and barometric gradient to prevent 1Hz integer-step flicker,
+    # while preserving true 1Hz crank/pedal power meter readings (so peak sprint watts like 840W are exact).
     if len(pts) > 3:
         raw_spd_mph = [p["spd_mph"] for p in pts]
         raw_spd_kmh = [p["speed_kmh"] for p in pts]
-        raw_pwr = [p["pwr"] for p in pts]
         raw_grad = [p["grad_pct"] for p in pts]
         for i in range(len(pts)):
             i0, i1 = max(0, i - 1), min(len(pts), i + 2)
@@ -149,20 +192,17 @@ def parse_gpx_with_summary(
             avg_grad = round(sum(raw_grad[i0:i1]) / n_w, 1)
             pts[i]["grad_pct"] = avg_grad
             pts[i]["gradient_pct"] = avg_grad
-            if any(raw_pwr[i0:i1]):
-                avg_p = int(round(sum(raw_pwr[i0:i1]) / n_w))
-                pts[i]["pwr"] = avg_p
-                pts[i]["power"] = avg_p
 
     for p in pts:
         p.pop("_raw_ele", None)
         p.pop("_tot_m", None)
+        p.pop("_gap_s", None)
 
     return pts, round(tot_m / 1000.0, 2), round(tot_elev_gain_m, 1)
 
 
-def load_gpx_track(gpx_path: Path, min_grade_window_m: float = 40.0) -> list[dict[str, Any]]:
-    """Returns the smoothed 1Hz GPX trackpoint stream (`>= 40m` grade lookback)."""
+def load_gpx_track(gpx_path: Path, min_grade_window_m: float = 36.0) -> list[dict[str, Any]]:
+    """Returns the smoothed 1Hz GPX trackpoint stream (`baro_lead_s = 4.5s` + `±18m` centered grade window)."""
     pts, _, _ = parse_gpx_with_summary(gpx_path, min_grade_window_m=min_grade_window_m)
     return pts
 

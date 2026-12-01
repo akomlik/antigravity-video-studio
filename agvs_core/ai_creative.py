@@ -325,8 +325,15 @@ def analyze_clip_strip(strip_path: Path, duration_s: float, client: Any) -> dict
         except Exception:
             pass
 
-    if client is None or not strip_path.exists():
+    if not strip_path.exists():
         return {}
+
+    if client is None or os.environ.get("AGVS_OFFLINE", "").strip() in {"1", "true", "yes"}:
+        from agvs_core.roadtrip_offline import analyze_strip_via_ollama
+        local_data = analyze_strip_via_ollama(strip_path, duration_s)
+        if local_data:
+            cache_path.write_text(json.dumps(local_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        return local_data
 
     img = Image.open(strip_path)
     prompt = f"""
@@ -348,17 +355,31 @@ Analyze these 6 frames carefully and return ONLY valid JSON matching this schema
   ]
 }}
 """
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
             resp = _generate_vision_content(client, [img, prompt], json_mode=True)
             data = json.loads((resp.text or "{}").strip())
             cache_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
             return data
         except Exception as exc:
-            if attempt < 3:
-                time.sleep(3.0 * attempt)
+            err_l = str(exc).lower()
+            is_net_err = any(k in err_l for k in ("connect", "timeout", "nodename", "temporary failure", "unreachable", "offline"))
+            if is_net_err:
+                break
+            if attempt < 2:
+                time.sleep(2.0)
             else:
                 print(f"Warning: Failed to analyze strip {strip_path.name}: {exc}", file=sys.stderr)
+
+    # Automatic offline fallback to local Ollama Vision (gemma3:12b) when hotspot drops
+    try:
+        from agvs_core.roadtrip_offline import analyze_strip_via_ollama
+        local_data = analyze_strip_via_ollama(strip_path, duration_s)
+        if local_data:
+            cache_path.write_text(json.dumps(local_data, indent=2, ensure_ascii=False), encoding="utf-8")
+            return local_data
+    except Exception:
+        pass
     return {}
 
 
@@ -411,12 +432,20 @@ def process_project_subclips(project_dir: Path, force: bool = False, studio_root
     if not manifest_path.exists() or not proxy_dir.exists():
         return False
 
-    if not genai or not os.environ.get("GEMINI_API_KEY"):
-        print("Note: GEMINI_API_KEY not set or google-genai not installed. Skipping vision subclip analysis.", file=sys.stderr)
-        return False
+    offline_mode = os.environ.get("AGVS_OFFLINE", "").strip() in {"1", "true", "yes"}
+    client: Any = None
+    if not offline_mode and genai and os.environ.get("GEMINI_API_KEY"):
+        try:
+            client = genai.Client(http_options={"timeout": 15000})
+        except Exception:
+            client = genai.Client()
+    else:
+        from agvs_core.roadtrip_offline import is_ollama_available
+        if not is_ollama_available():
+            print("Note: GEMINI_API_KEY not set and local Ollama offline. Skipping vision subclip analysis.", file=sys.stderr)
+            return False
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    client = genai.Client()
     media_items = manifest.get("media_inventory") or manifest.get("media_items", [])
     updated = False
 

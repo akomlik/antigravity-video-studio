@@ -7,6 +7,8 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
@@ -15,7 +17,9 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from agvs_core.audio_dsp import (
     build_broadcast_audio_mixes,
+    calculate_bgm_gains,
     get_audio_duration,
+    merge_speech_windows,
     prepare_boosted_dialog_stems,
     prepare_paced_voiceovers,
     resolve_sfx_start_s,
@@ -34,6 +38,8 @@ from agvs_core.vintage_cards import render_declarative_overlays, strip_unicode_e
 
 TICKS_PER_SEC = 254016000000
 PRESET_4K_MATCH_SOURCE = "Match Source – Adaptive High Bitrate"
+PRESET_FLICKR_1080P_LANDSCAPE = "YouTube 1080p Full HD"
+PRESET_FLICKR_1080P_PORTRAIT = "YouTube Shorts 1080×1920"
 
 
 def sanitize_caption_text(text: str) -> str:
@@ -100,9 +106,10 @@ def probe_media_dimensions(p: Path, is_still: bool) -> tuple[int, int]:
 
 
 def ensure_blur_pillarbox_still(src_path: Path, overlays_dir: Path, seq_w: int = 3840, seq_h: int = 2160) -> Path:
-    """Render non-destructive 4K composite in overlays/ with ambient blurred backdrop and uncropped photo."""
+    """Render non-destructive composite in overlays/ with ambient blurred backdrop and uncropped photo."""
     overlays_dir.mkdir(parents=True, exist_ok=True)
-    out_p = overlays_dir / f"pillarbox_{src_path.stem}.jpg"
+    dim_sfx = "" if (seq_w, seq_h) == (3840, 2160) else f"_{seq_w}x{seq_h}"
+    out_p = overlays_dir / f"pillarbox_{src_path.stem}{dim_sfx}.jpg"
     if out_p.exists() and out_p.stat().st_size > 50_000:
         return out_p
 
@@ -110,7 +117,7 @@ def ensure_blur_pillarbox_still(src_path: Path, overlays_dir: Path, seq_w: int =
         im = ImageOps.exif_transpose(raw_im).convert("RGB")
 
     iw, ih = im.size
-    low_w, low_h = 960, 540
+    low_w, low_h = (540, 960) if seq_h > seq_w else (960, 540)
     cover_scale = max(low_w / max(1, iw), low_h / max(1, ih))
     cw, ch = max(low_w, int(round(iw * cover_scale))), max(low_h, int(round(ih * cover_scale)))
     bg_low = im.resize((cw, ch), Image.Resampling.BILINEAR)
@@ -122,7 +129,7 @@ def ensure_blur_pillarbox_still(src_path: Path, overlays_dir: Path, seq_w: int =
     canvas = bg_low.resize((seq_w, seq_h), Image.Resampling.BICUBIC).convert("RGBA")
 
     margin_y = 32
-    margin_x = 64
+    margin_x = 40 if seq_h > seq_w else 64
     fit_scale = min((seq_w - 2 * margin_x) / max(1, iw), (seq_h - 2 * margin_y) / max(1, ih))
     fw = int(round(iw * fit_scale))
     fh = int(round(ih * fit_scale))
@@ -142,6 +149,72 @@ def ensure_blur_pillarbox_still(src_path: Path, overlays_dir: Path, seq_w: int =
     canvas.alpha_composite(framed, (fx - 4, fy - 4))
 
     canvas.convert("RGB").save(out_p, "JPEG", quality=95, subsampling=0)
+    return out_p
+
+
+def ensure_x3_left_viewport_still(src_path: Path, overlays_dir: Path) -> Path:
+    """Pad a still report card (e.g. X3 Force JPEG) onto a clean 1080x1920 studio card for the left 9:16 viewport."""
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    out_p = overlays_dir / f"{src_path.stem}_x3vp_1080x1920.jpg"
+    if out_p.exists() and out_p.stat().st_mtime >= src_path.stat().st_mtime:
+        return out_p
+    from PIL import Image, ImageOps
+
+    im = ImageOps.exif_transpose(Image.open(src_path)).convert("RGB")
+    iw, ih = im.size
+    canvas = Image.new("RGB", (1080, 1920), (246, 246, 248))
+    fit_s = min(1024.0 / max(1, iw), 1820.0 / max(1, ih))
+    fw, fh = int(round(iw * fit_s)), int(round(ih * fit_s))
+    fg = im.resize((fw, fh), Image.Resampling.LANCZOS)
+    canvas.paste(fg, ((1080 - fw) // 2, (1920 - fh) // 2))
+    canvas.save(out_p, "JPEG", quality=95, subsampling=0)
+    return out_p
+
+
+def ensure_blur_pillarbox_video(
+    src_path: Path,
+    src_in: float,
+    dur: float,
+    overlays_dir: Path,
+    seq_w: int = 3840,
+    seq_h: int = 2160,
+) -> Path:
+    """Render non-destructive 4K pillarboxed video slice in overlays/ preserving full 9:16/4:3 frame (e.g. X3 Force HUD)."""
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    dim_sfx = "" if (seq_w, seq_h) == (3840, 2160) else f"_{seq_w}x{seq_h}"
+    tag = f"{int(round(src_in * 10)):04d}_{int(round(dur * 10)):04d}"
+    out_p = overlays_dir / f"pillarbox_{src_path.stem}_{tag}{dim_sfx}.mp4"
+    if out_p.exists() and out_p.stat().st_size > 100_000:
+        return out_p
+
+    ffmpeg_bin = find_binary("ffmpeg", required=True)
+    fg_h = max(2, ((seq_h - 64) // 2) * 2)
+    fg_w_max = max(2, ((seq_w - 128) // 2) * 2)
+    vf = (
+        f"[0:v]trim=start={src_in:.3f}:duration={dur + 0.5:.3f},setpts=PTS-STARTPTS,fps=30,split=2[bg][fg];"
+        f"[bg]scale=960:540:force_original_aspect_ratio=increase,crop=960:540,"
+        f"gblur=sigma=22,eq=brightness=-0.16,scale={seq_w}:{seq_h}[bgout];"
+        f"[fg]scale={fg_w_max}:{fg_h}:force_original_aspect_ratio=decrease,"
+        f"scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+        f"pad=iw+8:ih+8:4:4:color=0xFAF6EE[fgout];"
+        f"[bgout][fgout]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuv420p[vout]"
+    )
+    af = f"atrim=start={src_in:.3f}:duration={dur + 0.5:.3f},asetpts=PTS-STARTPTS"
+    cmd = [
+        ffmpeg_bin, "-y",
+        "-i", str(src_path),
+        "-filter_complex", vf,
+        "-map", "[vout]",
+        "-map", "0:a?",
+        "-af", af,
+        "-c:v", "h264_videotoolbox",
+        "-b:v", "35M",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        str(out_p),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     return out_p
 
 
@@ -241,12 +314,114 @@ def make_volume_effect(fade_in_s: float | None = None, fade_out_s: float | None 
     ]
 
 
-def make_static_motion(src_w: int, src_h: int, seq_w: int = 3840, seq_h: int = 2160, scale: float = 100.0) -> dict[str, Any]:
+def make_bgm_ducking_effects(
+    clip_start_s: float,
+    clip_dur_s: float,
+    speech_windows: list[tuple[float, float]],
+    duck_db: float = 15.0,
+    ramp_s: float = 0.35,
+    intro_fade_s: float = 0.0,
+) -> list[dict[str, Any]]:
+    """
+    Build deterministic FilmCraft `volume` keyframes for an A2 music clip so live GUI preview
+    and CLI exports smoothly duck music by `-duck_db` across all speech windows (`vo_cues` + `boosted_dialogs`).
+    """
+    ticks_per_frame = TICKS_PER_SEC // 30
+    dur_ticks = max(ticks_per_frame, int(round(clip_dur_s * 30)) * ticks_per_frame)
+    clip_end_s = clip_start_s + clip_dur_s
+    duck_val = -abs(float(duck_db))
+    ramp = max(0.10, float(ramp_s))
+    merged = merge_speech_windows(speech_windows, min_gap_s=max(0.80, 2.0 * ramp + 0.10))
+
+    def eval_env_db(t_global: float) -> float:
+        val = 0.0
+        for st, ed in merged:
+            a0 = max(0.0, st - ramp)
+            a1 = st
+            b0 = ed
+            b1 = ed + ramp
+            if a1 <= t_global <= b0:
+                val = min(val, duck_val)
+            elif a0 < t_global < a1 and a1 > a0:
+                frac = (t_global - a0) / (a1 - a0)
+                val = min(val, duck_val * frac)
+            elif b0 < t_global < b1:
+                frac = 1.0 - (t_global - b0) / ramp
+                val = min(val, duck_val * frac)
+        if intro_fade_s > 0.0 and t_global < intro_fade_s:
+            target_after = eval_env_db_no_intro(intro_fade_s)
+            frac_in = max(0.0, min(1.0, t_global / intro_fade_s))
+            return round(-48.0 + (target_after - (-48.0)) * frac_in, 2)
+        return round(val, 2)
+
+    def eval_env_db_no_intro(t_global: float) -> float:
+        val = 0.0
+        for st, ed in merged:
+            a0 = max(0.0, st - ramp)
+            a1 = st
+            b0 = ed
+            b1 = ed + ramp
+            if a1 <= t_global <= b0:
+                val = min(val, duck_val)
+            elif a0 < t_global < a1 and a1 > a0:
+                val = min(val, duck_val * ((t_global - a0) / (a1 - a0)))
+            elif b0 < t_global < b1:
+                val = min(val, duck_val * (1.0 - (t_global - b0) / ramp))
+        return round(val, 2)
+
+    bp_globals: list[float] = [clip_start_s, clip_end_s]
+    if intro_fade_s > 0.0 and clip_start_s < intro_fade_s < clip_end_s:
+        bp_globals.append(intro_fade_s)
+    for st, ed in merged:
+        for gpt in (max(0.0, st - ramp), st, ed, ed + ramp):
+            if clip_start_s + 0.03 < gpt < clip_end_s - 0.03:
+                bp_globals.append(gpt)
+
+    by_tick: dict[int, float] = {}
+    for gpt in sorted(bp_globals):
+        if intro_fade_s > 0.0 and gpt < intro_fade_s:
+            lvl = -48.0 if gpt <= 0.01 else eval_env_db(gpt)
+        else:
+            lvl = eval_env_db_no_intro(gpt)
+        local_s = max(0.0, min(clip_dur_s, gpt - clip_start_s))
+        t_tick = min(dur_ticks, max(0, int(round(local_s * 30)) * ticks_per_frame))
+        by_tick[t_tick] = lvl
+
+    keyframes = [
+        {
+            "time": t_tick,
+            "value": {"Float": float(by_tick[t_tick])},
+            "interp": "EaseInOut" if hasattr(dict, "_never") else "Linear",
+            "in_influence": 1 / 3,
+            "out_influence": 1 / 3,
+        }
+        for t_tick in sorted(by_tick.keys())
+    ]
+    base_float = float(keyframes[0]["value"]["Float"]) if keyframes else 0.0
+    param_val: dict[str, Any] = {"value": {"Float": base_float}}
+    if len(keyframes) >= 2 and any(abs(kf["value"]["Float"] - base_float) > 0.05 for kf in keyframes):
+        param_val["keyframes"] = keyframes
+    return [
+        {"effect": "volume", "enabled": True, "params": {"bypass": {"value": {"Bool": False}}, "level": param_val}},
+        {"effect": "channel_volume", "enabled": True, "params": {"bypass": {"value": {"Bool": False}}, "left": {"value": {"Float": 0.0}}, "right": {"value": {"Float": 0.0}}}},
+        {"effect": "panner", "enabled": True, "params": {"balance": {"value": {"Float": 0.0}}}},
+    ]
+
+
+def make_static_motion(
+    src_w: int,
+    src_h: int,
+    seq_w: int = 3840,
+    seq_h: int = 2160,
+    scale: float = 100.0,
+    pos: tuple[float, float] | list[float] | None = None,
+) -> dict[str, Any]:
+    px, py = (float(pos[0]), float(pos[1])) if pos is not None else (seq_w / 2.0, seq_h / 2.0)
     return {
         "effect": "motion",
         "enabled": True,
         "params": {
-            "position": {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}},
+            "position": {"value": {"Vec2": {"x": px, "y": py}}},
             "scale": {"value": {"Float": float(scale)}},
             "scale_width": {"value": {"Float": 100.0}},
             "uniform_scale": {"value": {"Bool": True}},
@@ -467,7 +642,7 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
     scripts_path = proj_dir / "narration_scripts.json"
     scripts = json.loads(scripts_path.read_text(encoding="utf-8")) if scripts_path.exists() else {"en": {}, "ua": {}, "ru": {}}
 
-    for lang in ("en", "ua", "ru"):
+    for lang in ("en", "ua", "ru", "es"):
         entries: list[tuple[float, float, str]] = []
         for lsub in live_subtitles:
             txt = (lsub.get("text") or {}).get(lang)
@@ -479,15 +654,35 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
             start_s = float(cue["start_s"])
             text = (scripts.get(lang) or {}).get(cue_key, "") if isinstance(scripts.get(lang), dict) else ""
             paced_wav = proj_dir / f"voiceover_{lang}_{cue_key}_paced.wav"
-            dur = get_audio_duration(paced_wav) if paced_wav.exists() else float(cue.get("max_dur_s", 10.0))
+            if paced_wav.exists():
+                dur = get_audio_duration(paced_wav)
+            else:
+                fb_wav = next(
+                    (
+                        proj_dir / f"voiceover_{fb}_{cue_key}_paced.wav"
+                        for fb in ("en", "ru")
+                        if (proj_dir / f"voiceover_{fb}_{cue_key}_paced.wav").exists()
+                    ),
+                    None,
+                )
+                dur = get_audio_duration(fb_wav) if fb_wav else float(cue.get("max_dur_s", 10.0))
             if text:
                 entries.append((start_s, start_s + dur, sanitize_caption_text(text)))
+
+        if not entries:
+            stale_srt = proj_dir / f"captions.{lang}.srt"
+            if stale_srt.exists():
+                stale_srt.unlink()
+            continue
 
         entries.sort(key=lambda x: x[0])
         lines: list[str] = []
         for idx, (st, et, txt) in enumerate(entries, 1):
             lines.extend([str(idx), f"{fmt_srt_tc(st)} --> {fmt_srt_tc(et)}", txt, ""])
-        (proj_dir / f"captions.{lang}.srt").write_text("\n".join(lines), encoding="utf-8")
+        srt_text = "\n".join(lines)
+        (proj_dir / f"captions.{lang}.srt").write_text(srt_text, encoding="utf-8")
+        if lang == "en":
+            (proj_dir / "captions.en_US.srt").write_text(srt_text, encoding="utf-8")
 
 
 def build_fcproj_document(
@@ -622,25 +817,44 @@ def build_fcproj_document(
 
     bgm_media_id = register_media(bgm_track, "AudioOnly", dur_s=total_dur)
 
+    stem_media_ids: dict[str, int] = {}
     bd_aids: dict[int, int] = {}
     bd_by_cut: dict[int, dict[str, Any]] = {}
+    stem_max_end: dict[str, float] = {}
+    for bd in boosted_dialogs:
+        sfile = str(bd["stem_file"])
+        req_end = max(
+            float(bd.get("stem_dur", bd["dur"])),
+            float(bd.get("stem_in", 0.0)) + float(bd["dur"]),
+        )
+        stem_max_end[sfile] = max(stem_max_end.get(sfile, 0.0), req_end)
     for bd in boosted_dialogs:
         cnum = int(bd["cut_num"])
         bd_by_cut[cnum] = bd
-        bd_aids[cnum] = register_media(proj_dir / bd["stem_file"], "AudioOnly", dur_s=float(bd["dur"]))
+        sfile = str(bd["stem_file"])
+        if sfile not in stem_media_ids:
+            stem_p = proj_dir / sfile
+            sdur = dur_fn(stem_p) if stem_p.exists() else stem_max_end[sfile]
+            stem_media_ids[sfile] = register_media(
+                stem_p,
+                "AudioOnly",
+                dur_s=max(sdur, stem_max_end[sfile]),
+            )
+        bd_aids[cnum] = stem_media_ids[sfile]
 
+    alt_vo_lang = edition if edition not in ("en", "") else "ru"
     vo_en_ids: dict[str, tuple[int, float]] = {}
-    vo_ru_ids: dict[str, tuple[int, float]] = {}
+    vo_alt_ids: dict[str, tuple[int, float]] = {}
     for cue in vo_cues:
         ckey = cue["id"]
         p_en = proj_dir / f"voiceover_en_{ckey}_paced.wav"
-        p_ru = proj_dir / f"voiceover_ru_{ckey}_paced.wav"
+        p_alt = proj_dir / f"voiceover_{alt_vo_lang}_{ckey}_paced.wav"
         if p_en.exists():
             d_en = dur_fn(p_en)
             vo_en_ids[ckey] = (register_media(p_en, "AudioOnly", dur_s=d_en), d_en)
-        if p_ru.exists():
-            d_ru = dur_fn(p_ru)
-            vo_ru_ids[ckey] = (register_media(p_ru, "AudioOnly", dur_s=d_ru), d_ru)
+        if p_alt.exists():
+            d_alt = dur_fn(p_alt)
+            vo_alt_ids[ckey] = (register_media(p_alt, "AudioOnly", dur_s=d_alt), d_alt)
 
     sfx_ids: dict[str, tuple[int, float]] = {}
     for sc in sfx_cues:
@@ -655,18 +869,20 @@ def build_fcproj_document(
         oname = ov["file"]
         if oname not in overlay_ids:
             p = overlays_dir / oname
-            overlay_ids[oname] = register_media(p, "Still", width=3840, height=2160, dur_s=total_dur, rgba_png=True)
+            ov_w, ov_h = (dim_fn(p, True) if p.exists() else (seq_w, seq_h))
+            overlay_ids[oname] = register_media(p, "Still", width=ov_w, height=ov_h, dur_s=total_dur, rgba_png=True)
 
     cuts_media_ids: dict[int, int] = {}
     cuts_dims: dict[int, tuple[int, int]] = {}
     cuts_resolved_names: dict[int, str] = {}
+    cuts_src_in_override: dict[int, float] = {}
     for cut in cuts_spec:
         cnum = int(cut["cut_num"])
         src = str(cut["source"])
-        if edition == "ru" and src.endswith("_4K.mp4"):
-            ru_src = src[:-7] + "_4K_RU.mp4"
-            if (overlays_dir / ru_src).exists() or (raw_dir / ru_src).exists():
-                src = ru_src
+        if edition != "en" and src.endswith("_4K.mp4"):
+            loc_src = src[:-7] + f"_4K_{edition.upper()}.mp4"
+            if (overlays_dir / loc_src).exists() or (raw_dir / loc_src).exists():
+                src = loc_src
         is_still = bool(cut.get("is_still", False))
         dur = float(cut["dur"])
         src_in = float(cut.get("src_in", 0.0))
@@ -675,6 +891,17 @@ def build_fcproj_document(
             dim_fn(p, is_still)
             p = ensure_blur_pillarbox_still(p, overlays_dir, seq_w=seq_w, seq_h=seq_h)
             src = p.name
+        elif is_still and cut.get("framing") == "x3_left_viewport" and p.exists():
+            dim_fn(p, is_still)
+            p = ensure_x3_left_viewport_still(p, overlays_dir)
+            src = p.name
+        elif not is_still and cut.get("framing") == "blur_pillarbox" and p.exists():
+            raw_w, raw_h = dim_fn(p, False)
+            if raw_h > raw_w or abs((raw_w / max(1, raw_h)) - (seq_w / max(1, seq_h))) > 0.15:
+                p = ensure_blur_pillarbox_video(p, src_in, dur, overlays_dir, seq_w=seq_w, seq_h=seq_h)
+                src = p.name
+                src_in = 0.0
+                cuts_src_in_override[cnum] = 0.0
         w, h = dim_fn(p, is_still)
         cuts_dims[cnum] = (w, h)
         cuts_resolved_names[cnum] = src
@@ -695,20 +922,28 @@ def build_fcproj_document(
     a5_items: list[dict[str, Any]] = []
 
     curr_frame = 0
+    dialog_speech_windows: list[tuple[float, float]] = []
     for cut in cuts_spec:
         cnum = int(cut["cut_num"])
         src = cuts_resolved_names[cnum]
         is_still = bool(cut.get("is_still", False))
-        src_in = float(cut.get("src_in", 0.0))
+        src_in = cuts_src_in_override.get(cnum, float(cut.get("src_in", 0.0)))
         dur = float(cut["dur"])
         a1_gain = cut.get("a1_gain")
 
         dur_frames = int(round(dur * 30))
+        cut_start_s = curr_frame / 30.0
         start_ticks = curr_frame * ticks_per_frame
         dur_ticks = dur_frames * ticks_per_frame
         in_ticks = int(round(src_in * 30)) * ticks_per_frame
         mid = cuts_media_ids[cnum]
         w, h = cuts_dims[cnum]
+        if cnum in bd_by_cut:
+            bd_cfg = bd_by_cut[cnum]
+            if bd_cfg.get("duck_bgm", True):
+                duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
+                if cut_start_s + duck_off < cut_start_s + dur:
+                    dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + dur))
 
         if is_still and (cut.get("ken_burns") or cut.get("framing") == "blur_pillarbox"):
             kb = cut.get("ken_burns") or {
@@ -730,6 +965,10 @@ def build_fcproj_document(
                     end_scale=kb.get("end_scale"),
                 )
             ]
+            clip_scale_to_frame = False
+        elif cut.get("framing") == "x3_left_viewport":
+            vp_scale = round(max(1154.0 / max(1, w), 2050.0 / max(1, h)) * 100.0, 3)
+            clip_effects = [make_static_motion(w, h, seq_w, seq_h, scale=vp_scale, pos=(686.0, 1080.0))]
             clip_scale_to_frame = False
         else:
             clip_effects = [make_static_motion(w, h, seq_w, seq_h)]
@@ -757,50 +996,53 @@ def build_fcproj_document(
         })
         next_id += 1
 
-        if not is_still:
+        if cnum in bd_by_cut:
             cid_a1 = next_id
             next_id += 1
-            if cnum in bd_by_cut:
-                bd = bd_by_cut[cnum]
-                a1_items.append({
-                    "id": cid_a1,
-                    "item": bd_aids[cnum],
-                    "name": bd["stem_file"],
-                    "label": "Caribbean",
-                    "start": start_ticks,
-                    "duration": dur_ticks,
-                    "source_in": 0,
-                    "speed": 1.0,
-                    "reverse": False,
-                    "enabled": True,
-                    "link": None,
-                    "group": None,
-                    "effects": [],
-                    "markers": [],
-                    "gain_db": float(bd.get("mix_gain_db", 0.0)),
-                    "frame_hold": None,
-                    "scale_to_frame": False,
-                })
-            else:
-                a1_items.append({
-                    "id": cid_a1,
-                    "item": mid,
-                    "name": src,
-                    "label": "Iris",
-                    "start": start_ticks,
-                    "duration": dur_ticks,
-                    "source_in": in_ticks,
-                    "speed": 1.0,
-                    "reverse": False,
-                    "enabled": True,
-                    "link": None,
-                    "group": None,
-                    "effects": [],
-                    "markers": [],
-                    "gain_db": float(a1_gain if a1_gain is not None else -14.0),
-                    "frame_hold": None,
-                    "scale_to_frame": False,
-                })
+            bd = bd_by_cut[cnum]
+            stem_in_s = float(bd.get("stem_in", 0.0))
+            stem_in_ticks = int(round(stem_in_s * 30)) * ticks_per_frame
+            a1_items.append({
+                "id": cid_a1,
+                "item": bd_aids[cnum],
+                "name": bd["stem_file"],
+                "label": "Caribbean",
+                "start": start_ticks,
+                "duration": dur_ticks,
+                "source_in": stem_in_ticks,
+                "speed": 1.0,
+                "reverse": False,
+                "enabled": True,
+                "link": None,
+                "group": None,
+                "effects": [],
+                "markers": [],
+                "gain_db": float(bd.get("mix_gain_db", 0.0)),
+                "frame_hold": None,
+                "scale_to_frame": False,
+            })
+        elif not is_still:
+            cid_a1 = next_id
+            next_id += 1
+            a1_items.append({
+                "id": cid_a1,
+                "item": mid,
+                "name": src,
+                "label": "Iris",
+                "start": start_ticks,
+                "duration": dur_ticks,
+                "source_in": in_ticks,
+                "speed": 1.0,
+                "reverse": False,
+                "enabled": True,
+                "link": None,
+                "group": None,
+                "effects": [],
+                "markers": [],
+                "gain_db": float(a1_gain if a1_gain is not None else -14.0),
+                "frame_hold": None,
+                "scale_to_frame": False,
+            })
         curr_frame += dur_frames
 
     for ov in expanded_overlays:
@@ -824,7 +1066,7 @@ def build_fcproj_document(
             "link": None,
             "group": None,
             "effects": [
-                make_static_motion(3840, 2160, seq_w, seq_h),
+                make_static_motion(seq_w, seq_h, seq_w, seq_h),
                 make_opacity_in_out(dur_s, fade_in_s=fade_in_s, fade_out_s=fade_out_s),
             ],
             "markers": [],
@@ -840,43 +1082,85 @@ def build_fcproj_document(
             v2_items.append(item_dict)
         next_id += 1
 
+    active_vo_map = vo_alt_ids if edition != "en" else vo_en_ids
+    vo_speech_windows: list[tuple[float, float]] = []
+    for cue in vo_cues:
+        ckey = cue["id"]
+        st_s = float(cue["start_s"])
+        if ckey in active_vo_map:
+            _, v_dur = active_vo_map[ckey]
+            vo_speech_windows.append((st_s, st_s + v_dur))
+    all_speech_windows = dialog_speech_windows + vo_speech_windows
+    bgm_duck_db = 14.5
+    if bgm_track.exists() and duration_lookup is None:
+        try:
+            bgm_duck_db = float(calculate_bgm_gains(bgm_track)["swell_boost_db"])
+        except Exception:
+            bgm_duck_db = 14.5
+
     bgm_file_dur = max(10.0, dur_fn(bgm_track)) if bgm_track.exists() else max(10.0, total_dur)
     last_bgm_clip_id = None
-    fcproj_bgm_gain_db = float(round(min(riding_gain_db - 10.5, -19.5), 1)) if vo_cues else float(riding_gain_db)
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
+        prev_end_frames = 0
         for b_idx, b_item in enumerate(bgm_tracks_spec):
             bp = studio_root / b_item["file"]
-            b_mid = bgm_media_id if bp.resolve() == bgm_track.resolve() else register_media(bp, "AudioOnly", dur_s=max(10.0, dur_fn(bp) if bp.exists() else total_dur))
-            bst = float(b_item.get("start_s", 0.0))
-            bend = min(float(b_item.get("end_s", total_dur)), total_dur)
-            bdur = max(0.5, bend - bst)
-            bgm_clip_id = next_id
-            next_id += 1
-            last_bgm_clip_id = bgm_clip_id
-            a2_items.append({
-                "id": bgm_clip_id,
-                "item": b_mid,
-                "name": bp.name,
-                "label": "Caribbean",
-                "start": int(round(bst * 30)) * ticks_per_frame,
-                "duration": int(round(bdur * 30)) * ticks_per_frame,
-                "source_in": 0,
-                "speed": 1.0,
-                "reverse": False,
-                "enabled": True,
-                "link": None,
-                "group": None,
-                "effects": [],
-                "markers": [],
-                "gain_db": fcproj_bgm_gain_db,
-                "frame_hold": None,
-                "scale_to_frame": False,
-            })
+            bp_dur = max(10.0, dur_fn(bp)) if bp.exists() else max(10.0, total_dur)
+            b_mid = bgm_media_id if bp.resolve() == bgm_track.resolve() else register_media(bp, "AudioOnly", dur_s=bp_dur)
+            if bp.exists():
+                b_cal = calculate_bgm_gains(bp)
+                track_gain_db = float(b_cal["riding_gain_db"])
+                track_duck_db = float(b_cal["swell_boost_db"])
+            else:
+                track_gain_db = float(riding_gain_db)
+                track_duck_db = bgm_duck_db
+            bst_frames = max(prev_end_frames, int(round(float(b_item.get("start_s", 0.0)) * 30)))
+            bend_frames = min(int(round(float(b_item.get("end_s", total_dur)) * 30)), int(round(total_dur * 30)))
+            rem_frames = max(0, bend_frames - bst_frames)
+            seg_cursor_frames = bst_frames
+            while rem_frames > 2:
+                seg_frames = min(int(round(bp_dur * 30)), rem_frames)
+                seg_cursor_s = seg_cursor_frames / 30.0
+                seg_dur = seg_frames / 30.0
+                bgm_clip_id = next_id
+                next_id += 1
+                last_bgm_clip_id = bgm_clip_id
+                a2_items.append({
+                    "id": bgm_clip_id,
+                    "item": b_mid,
+                    "name": bp.name,
+                    "label": "Caribbean",
+                    "start": seg_cursor_frames * ticks_per_frame,
+                    "duration": seg_frames * ticks_per_frame,
+                    "source_in": 0,
+                    "speed": 1.0,
+                    "reverse": False,
+                    "enabled": True,
+                    "link": None,
+                    "group": None,
+                    "effects": make_bgm_ducking_effects(
+                        seg_cursor_s,
+                        seg_dur,
+                        all_speech_windows,
+                        duck_db=track_duck_db,
+                        ramp_s=0.35,
+                        intro_fade_s=1.5 if seg_cursor_frames == 0 else 0.0,
+                    ),
+                    "markers": [],
+                    "gain_db": track_gain_db,
+                    "frame_hold": None,
+                    "scale_to_frame": False,
+                })
+                seg_cursor_frames += seg_frames
+                rem_frames -= seg_frames
+            prev_end_frames = seg_cursor_frames
     else:
-        rem_bgm = total_dur
-        bgm_cursor_s = 0.0
-        while rem_bgm > 0.05:
-            seg_dur = min(bgm_file_dur, rem_bgm)
+        total_frames = int(round(total_dur * 30))
+        rem_frames = total_frames
+        bgm_cursor_frames = 0
+        while rem_frames > 2:
+            seg_frames = min(int(round(bgm_file_dur * 30)), rem_frames)
+            bgm_cursor_s = bgm_cursor_frames / 30.0
+            seg_dur = seg_frames / 30.0
             bgm_clip_id = next_id
             next_id += 1
             last_bgm_clip_id = bgm_clip_id
@@ -885,33 +1169,64 @@ def build_fcproj_document(
                 "item": bgm_media_id,
                 "name": bgm_track.name,
                 "label": "Caribbean",
-                "start": int(round(bgm_cursor_s * 30)) * ticks_per_frame,
-                "duration": int(round(seg_dur * 30)) * ticks_per_frame,
+                "start": bgm_cursor_frames * ticks_per_frame,
+                "duration": seg_frames * ticks_per_frame,
                 "source_in": 0,
                 "speed": 1.0,
                 "reverse": False,
                 "enabled": True,
                 "link": None,
                 "group": None,
-                "effects": [],
+                "effects": make_bgm_ducking_effects(
+                    bgm_cursor_s,
+                    seg_dur,
+                    all_speech_windows,
+                    duck_db=bgm_duck_db,
+                    ramp_s=0.35,
+                    intro_fade_s=1.5 if bgm_cursor_frames == 0 else 0.0,
+                ),
                 "markers": [],
-                "gain_db": fcproj_bgm_gain_db,
+                "gain_db": float(riding_gain_db),
                 "frame_hold": None,
                 "scale_to_frame": False,
             })
-            bgm_cursor_s += seg_dur
-            rem_bgm -= seg_dur
+            bgm_cursor_frames += seg_frames
+            rem_frames -= seg_frames
 
+    a2_items.sort(key=lambda x: x["start"])
     a2_transitions = []
-    if last_bgm_clip_id is not None:
+    for idx_a2 in range(len(a2_items) - 1):
+        c_prev = a2_items[idx_a2]
+        c_next = a2_items[idx_a2 + 1]
+        cut_ticks = c_next["start"]
+        if abs((c_prev["start"] + c_prev["duration"]) - cut_ticks) <= ticks_per_frame * 2:
+            xfade_ticks = int(round(1.5 * 30)) * ticks_per_frame
+            if c_prev["duration"] > xfade_ticks * 2 and c_next["duration"] > xfade_ticks * 2:
+                tid_xf = next_id
+                next_id += 1
+                a2_transitions.append({
+                    "id": tid_xf,
+                    "effect": {"effect": "constant_power", "enabled": True, "params": {}},
+                    "start": max(0, cut_ticks - xfade_ticks // 2),
+                    "duration": xfade_ticks,
+                    "from": c_prev["id"],
+                    "to": c_next["id"],
+                    "align": "CenterAtCut",
+                    "reverse": False,
+                })
+    if a2_items:
+        last_bgm_clip = a2_items[-1]
+        last_bgm_clip_id = last_bgm_clip["id"]
         tid_outro = next_id
         next_id += 1
         outro_fade_s = 2.2
+        outro_ticks = int(round(outro_fade_s * 30)) * ticks_per_frame
+        end_ticks = last_bgm_clip["start"] + last_bgm_clip["duration"]
         a2_transitions.append({
             "id": tid_outro,
             "effect": {"effect": "constant_power", "enabled": True, "params": {}},
-            "start": int(round(max(0.0, total_dur - outro_fade_s) * 30)) * ticks_per_frame,
-            "duration": int(round(outro_fade_s * 30)) * ticks_per_frame,
+            "start": max(last_bgm_clip["start"], end_ticks - outro_ticks),
+            "duration": outro_ticks,
             "from": last_bgm_clip_id,
             "to": None,
             "align": "EndAtCut",
@@ -970,12 +1285,12 @@ def build_fcproj_document(
             })
             next_id += 1
 
-        if ckey in vo_ru_ids:
-            ru_mid, dur_ru = vo_ru_ids[ckey]
+        if ckey in vo_alt_ids:
+            ru_mid, dur_ru = vo_alt_ids[ckey]
             a5_items.append({
                 "id": next_id,
                 "item": ru_mid,
-                "name": f"voiceover_ru_{ckey}_paced.wav",
+                "name": f"voiceover_{alt_vo_lang}_{ckey}_paced.wav",
                 "label": "Forest",
                 "start": int(round(st_s * 30)) * ticks_per_frame,
                 "duration": int(round(dur_ru * 30)) * ticks_per_frame,
@@ -1021,6 +1336,7 @@ def build_fcproj_document(
     c1_en = parse_srt(proj_dir / "captions.en.srt")
     c2_ua = parse_srt(proj_dir / "captions.ua.srt")
     c3_ru = parse_srt(proj_dir / "captions.ru.srt")
+    c4_es = parse_srt(proj_dir / "captions.es.srt")
 
     cap_style = {
         "font": "Inter",
@@ -1036,6 +1352,11 @@ def build_fcproj_document(
         "outline_color": [0, 0, 0, 255],
         "font_style": "SemiBold",
     }
+
+    # FilmCraft's Rust timeline evaluator uses binary search (`partition_point`) over track items:
+    # EVERY video and audio track MUST be strictly sorted by `start` ticks!
+    for trk_list in (v2_items, v3_items, v4_items, a1_items, a2_items, a3_items, a4_items, a5_items):
+        trk_list.sort(key=lambda x: int(x.get("start", 0)))
 
     seq_id = next_id
     next_id += 1
@@ -1080,20 +1401,25 @@ def build_fcproj_document(
         "video_tracks": [
             make_track(1, "Video", "Video 1", v1_items),
             make_track(2, "Video", "V2 (Overlays / Badges)", v2_items),
-            make_track(3, "Video", "V3 (Russian Speech Cards)" if edition == "ru" else "V3 (English Speech Cards)", v3_items),
-            make_track(4, "Video", "V4 (Live Metric Telemetry HUD)" if edition == "ru" else "V4 (Live Imperial Telemetry HUD)", v4_items),
+            make_track(3, "Video", f"V3 ({edition.upper()} Speech Cards)" if edition != "en" else "V3 (English Speech Cards)", v3_items),
+            make_track(4, "Video", "V4 (Live Metric Telemetry HUD)" if edition != "en" else "V4 (Live Imperial Telemetry HUD)", v4_items),
         ],
         "audio_tracks": [
             make_track(1, "Audio", "A1 - Camera Audio", a1_items),
             make_track(2, "Audio", f"A2 - Music ({bgm_track.stem})", a2_items, transitions=a2_transitions),
             make_track(3, "Audio", "A3 - Cinematic SFX", a3_items),
-            make_track(4, "Audio", "Voice-Over (EN)", a4_items, muted=(edition == "ru")),
-            make_track(5, "Audio", "Russian Voice-Over" if edition == "ru" else "Russian Voice-Over (Alt)", a5_items, muted=(edition != "ru")),
+            make_track(4, "Audio", "Voice-Over (EN)", a4_items, muted=(edition != "en")),
+            make_track(5, "Audio", f"{alt_vo_lang.upper()} Voice-Over" if edition != "en" else "Russian Voice-Over (Alt)", a5_items, muted=(edition == "en")),
         ],
         "caption_tracks": [
             {"id": 1, "name": "English", "format": "Subtitle", "language": "en", "style": cap_style, "enabled": False, "locked": False, "sync_lock": True, "captions": c1_en, "vtt_blocks": []},
             {"id": 2, "name": "Українська", "format": "Subtitle", "language": "uk", "style": cap_style, "enabled": False, "locked": False, "sync_lock": True, "captions": c2_ua, "vtt_blocks": []},
             {"id": 3, "name": "Русский", "format": "Subtitle", "language": "ru", "style": cap_style, "enabled": False, "locked": False, "sync_lock": True, "captions": c3_ru, "vtt_blocks": []},
+            *(
+                [{"id": 4, "name": "Español", "format": "Subtitle", "language": "es", "style": cap_style, "enabled": False, "locked": False, "sync_lock": True, "captions": c4_es, "vtt_blocks": []}]
+                if c4_es
+                else []
+            ),
         ],
         "markers": [],
         "mark_in": None,
@@ -1117,7 +1443,7 @@ def build_fcproj_document(
         "created": seq_id,
     }
 
-    proj_name = f"{proj_dir.name}_RU" if edition == "ru" else proj_dir.name
+    proj_name = f"{proj_dir.name}_{edition.upper()}" if edition != "en" else proj_dir.name
     return {
         "format": "filmcraft.project",
         "schema_version": 17,
@@ -1192,15 +1518,21 @@ def build_fcproj_from_spec(
 
 def apply_v017_essential_sound_via_cli(cli_bin: str, fcproj_path: Path, seq: dict[str, Any]) -> None:
     dialogue_ids, ambience_ids, music_ids, sfx_ids = [], [], [], []
+    has_prebaked_ducking = False
     for idx, track in enumerate(seq.get("audio_tracks", [])):
+        if track.get("muted", False):
+            continue
         tname = (track.get("name") or "").lower()
         for it in track.get("items", []):
             cid = it.get("id")
             cname = (it.get("name") or "").lower()
-            if idx >= 3 or "voiceover" in tname or "dialog" in cname or "voiceover" in cname:
+            if idx >= 3 or "voiceover" in tname or "dialog" in cname or "boosted" in cname or "voiceover" in cname:
                 dialogue_ids.append(cid)
             elif idx == 1 or "music" in tname or "bgm" in tname:
                 music_ids.append(cid)
+                for eff in it.get("effects", []):
+                    if eff.get("effect") == "volume" and "keyframes" in eff.get("params", {}).get("level", {}):
+                        has_prebaked_ducking = True
             elif idx == 2 or "sfx" in tname:
                 sfx_ids.append(cid)
             else:
@@ -1209,22 +1541,19 @@ def apply_v017_essential_sound_via_cli(cli_bin: str, fcproj_path: Path, seq: dic
     commands = []
     if dialogue_ids:
         commands.append({"id": "essentialSound.setType", "params": {"clips": dialogue_ids, "type": "dialogue"}})
-        commands.append({
-            "id": "essentialSound.set",
-            "params": {"clips": dialogue_ids, "values": {"repair.rumble.on": True, "clarity.eq.on": True, "clarity.eqPreset": "Balanced Voice"}},
-        })
     if ambience_ids:
         commands.append({"id": "essentialSound.setType", "params": {"clips": ambience_ids, "type": "ambience"}})
     if sfx_ids:
         commands.append({"id": "essentialSound.setType", "params": {"clips": sfx_ids, "type": "sfx"}})
     if music_ids:
         commands.append({"id": "essentialSound.setType", "params": {"clips": music_ids, "type": "music"}})
-        commands.append({
-            "id": "essentialSound.set",
-            "params": {"clips": music_ids, "values": {"ducking.enabled": True, "ducking.reduceDb": -11.5, "ducking.fadeS": 0.35, "ducking.sensitivity": 6.0}},
-        })
-        if dialogue_ids:
-            commands.append({"id": "essentialSound.generateDucking", "params": {"clips": music_ids}})
+        if not has_prebaked_ducking:
+            commands.append({
+                "id": "essentialSound.set",
+                "params": {"clips": music_ids, "values": {"ducking.enabled": True, "ducking.reduceDb": -14.5, "ducking.fadeS": 0.35, "ducking.sensitivity": 6.0}},
+            })
+            if dialogue_ids:
+                commands.append({"id": "essentialSound.generateDucking", "params": {"clips": music_ids}})
 
     if not commands:
         return
@@ -1301,6 +1630,27 @@ def polish_and_render_project(
 
         still_zoom_toggle = True
         for it in all_v1_items:
+            has_custom_viewport = (
+                it.get("scale_to_frame") is False
+                and any(
+                    e.get("effect") == "motion"
+                    and "keyframes" not in e.get("params", {}).get("scale", {})
+                    and abs(
+                        float(
+                            e.get("params", {})
+                            .get("position", {})
+                            .get("value", {})
+                            .get("Vec2", {})
+                            .get("x", seq_w / 2.0)
+                        )
+                        - (seq_w / 2.0)
+                    )
+                    > 1.0
+                    for e in it.get("effects", [])
+                )
+            )
+            if has_custom_viewport:
+                continue
             name = it.get("name", "")
             dur_s = it.get("duration", 0) / TICKS_PER_SEC
             media_id = str(it.get("item", it.get("media_id")))
@@ -1348,10 +1698,12 @@ def polish_and_render_project(
         audio_tracks = seq.get("audio_tracks", [])
         if len(audio_tracks) > 1 and audio_tracks[1].get("items"):
             a2 = audio_tracks[1]
+            a2["items"].sort(key=lambda x: int(x.get("start", 0)))
             last_music_clip = a2["items"][-1]
             music_end_ticks = last_music_clip["start"] + last_music_clip["duration"]
             audio_fade_ticks = int(2.2 * TICKS_PER_SEC)
-            a2["transitions"] = [{
+            kept_transitions = [tr for tr in a2.get("transitions", []) if tr.get("to") is not None]
+            kept_transitions.append({
                 "id": next_id,
                 "effect": {"effect": "constant_power", "enabled": True, "params": {}},
                 "start": max(last_music_clip["start"], music_end_ticks - audio_fade_ticks),
@@ -1360,7 +1712,8 @@ def polish_and_render_project(
                 "to": None,
                 "align": "EndAtCut",
                 "reverse": False,
-            }]
+            })
+            a2["transitions"] = kept_transitions
             next_id += 1
 
     if seq.get("caption_tracks"):
@@ -1406,7 +1759,40 @@ _AUDIO_LANG_META: dict[str, tuple[str, str, str]] = {
     "en": ("eng", "English", ""),
     "ua": ("ukr", "Українська", "_UA"),
     "ru": ("rus", "Русский", "_RU"),
+    "es": ("spa", "Español", "_ES"),
 }
+
+
+def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) -> str:
+    """
+    Upgrade `localized_4k_render` -> `localized_flickr_1080p` automatically when `publishing_mode`
+    is `option_a` or `en_only` (where `_RU.mp4` is only uploaded to Flickr, which caps files at < 1 GB),
+    unless `force_ru_4k: true` is explicitly set in `timeline_spec.json`.
+    """
+    raw_mode = (spec.get("edition_visual_mode") or "universal_4k_remux").strip().lower()
+    if raw_mode == "flickr_1080p":
+        return "localized_flickr_1080p"
+    if raw_mode != "localized_4k_render" or spec.get("force_ru_4k"):
+        return raw_mode
+
+    pub_mode = str(spec.get("publishing_mode") or "").strip().lower()
+    yt_editions = [str(x).strip().lower() for x in (spec.get("youtube_editions") or [])]
+    if not pub_mode:
+        sb_path = proj_dir / "Storyboard.md"
+        if sb_path.exists():
+            sb_txt = sb_path.read_text(encoding="utf-8")
+            m_pub = re.search(r'publishing_mode:\s*["\']?([A-Za-z0-9_-]+)["\']?', sb_txt)
+            if m_pub:
+                pub_mode = m_pub.group(1).strip().lower()
+            m_yted = re.search(r"youtube_editions:\s*\[([^\]]*)\]", sb_txt)
+            if m_yted:
+                yt_editions = [x.strip().strip("\"'").lower() for x in m_yted.group(1).split(",") if x.strip()]
+
+    if pub_mode in ("option_a", "en_only"):
+        return "localized_flickr_1080p"
+    if pub_mode == "option_b" and yt_editions and "ru" not in yt_editions:
+        return "localized_flickr_1080p"
+    return raw_mode
 
 
 def build_edition_export_plan(
@@ -1414,58 +1800,95 @@ def build_edition_export_plan(
     exports_dir: Path,
     edition_visual_mode: str = "universal_4k_remux",
     available_audio_langs: tuple[str, ...] = ("en", "ua", "ru"),
+    seq_size: tuple[int, int] = (3840, 2160),
 ) -> dict[str, Any]:
     """
-    Build a deterministic 4K UHD export & remux plan with ZERO mid-stream `-f concat` splicing:
+    Build a deterministic export & remux plan with ZERO mid-stream `-f concat` splicing:
     - `universal_4k_remux` (default): Renders Master 4K (`3840x2160`) once via `filmcraft-cli`,
-      then losslessly remuxes `en` (`<proj>.mp4`), `ua` (`<proj>_UA.mp4`), and `ru` (`<proj>_RU.mp4`)
-      via `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` in 0.2s.
-    - `localized_4k_render` (opt-in): Renders both Master (`en`) and Russian (`ru`) `.fcproj` timelines
-      at full 4K UHD (`3840x2160`, never `1080p`), then losslessly remuxes audio + soft subtitles.
+      then losslessly remuxes `en` (`<proj>.mp4`), `ua` (`<proj>_UA.mp4`), `ru` (`<proj>_RU.mp4`),
+      and optional `es` (`<proj>_ES.mp4`) via `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` in 0.2s.
+    - `localized_4k_render` (YouTube Option B): Renders Master (`en`) plus localized (`ru`, `es`) `.fcproj`
+      timelines at full 4K UHD (`3840x2160`), then losslessly remuxes audio + soft subtitles.
+    - `localized_flickr_1080p` (Option A + Flickr RU): Renders Master (`en` + optional YouTube `es`) at
+      full 4K UHD (`3840x2160`), and renders Flickr-bound `ru` (`_RU.fcproj`) directly at `1080p` (`16 Mbps`,
+      `< 1 GB`) so exports run 3-4x faster with zero redundant `ffmpeg` downscale pass during Flickr upload.
     """
     mode = (edition_visual_mode or "universal_4k_remux").strip().lower()
-    if mode not in ("universal_4k_remux", "localized_4k_render"):
+    if mode == "flickr_1080p":
+        mode = "localized_flickr_1080p"
+    if mode not in ("universal_4k_remux", "localized_4k_render", "localized_flickr_1080p"):
         raise ValueError(f"Unsupported edition_visual_mode: {edition_visual_mode!r}")
 
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
     proj_name = proj_dir.name
     master_mp4 = exports_dir / f"{proj_name}.mp4"
     ru_render_mp4 = exports_dir / f"{proj_name}_RU.mp4"
+    es_render_mp4 = exports_dir / f"{proj_name}_ES.mp4"
+    is_portrait = int(seq_size[0]) < int(seq_size[1])
 
+    norm_avail = [l.lower() for l in available_audio_langs]
     filmcraft_renders: list[dict[str, Any]] = [
-        {"edition": "en", "resolution": (3840, 2160), "preset": PRESET_4K_MATCH_SOURCE}
+        {"edition": "en", "resolution": seq_size, "preset": PRESET_4K_MATCH_SOURCE}
     ]
     if mode == "localized_4k_render":
-        filmcraft_renders.append(
-            {"edition": "ru", "resolution": (3840, 2160), "preset": PRESET_4K_MATCH_SOURCE}
-        )
+        for loc_ed in ("ru", "es"):
+            if loc_ed in norm_avail:
+                filmcraft_renders.append(
+                    {"edition": loc_ed, "resolution": seq_size, "preset": PRESET_4K_MATCH_SOURCE}
+                )
+    elif mode == "localized_flickr_1080p":
+        if "ru" in norm_avail:
+            ru_res = (1080, 1920) if is_portrait else (1920, 1080)
+            ru_preset = PRESET_FLICKR_1080P_PORTRAIT if is_portrait else PRESET_FLICKR_1080P_LANDSCAPE
+            filmcraft_renders.append(
+                {"edition": "ru", "resolution": ru_res, "preset": ru_preset}
+            )
+        if "es" in norm_avail:
+            filmcraft_renders.append(
+                {"edition": "es", "resolution": seq_size, "preset": PRESET_4K_MATCH_SOURCE}
+            )
 
-    srt_en = proj_dir / "captions.en.srt"
-    srt_ua = proj_dir / "captions.ua.srt"
-    srt_ru = proj_dir / "captions.ru.srt"
-    has_srts = srt_en.exists() and srt_ua.exists() and srt_ru.exists()
+    srt_candidates = [
+        ("en", "eng", "English", proj_dir / "captions.en.srt"),
+        ("ua", "ukr", "Українська", proj_dir / "captions.ua.srt"),
+        ("ru", "rus", "Русский", proj_dir / "captions.ru.srt"),
+        ("es", "spa", "Español", proj_dir / "captions.es.srt"),
+    ]
+    present_srts = [(code, s_iso3, s_title, p) for code, s_iso3, s_title, p in srt_candidates if p.exists()]
+    has_srts = any(code == "en" for code, _, _, _ in present_srts) and len(present_srts) >= 2
 
+    is_localized_mode = mode in ("localized_4k_render", "localized_flickr_1080p")
     ffmpeg_remuxes: list[dict[str, Any]] = []
     for lang in available_audio_langs:
         lang_clean = lang.lower()
         iso3, title, suffix = _AUDIO_LANG_META.get(lang_clean, ("eng", lang_clean.upper(), f"_{lang_clean.upper()}"))
-        video_src = ru_render_mp4 if (mode == "localized_4k_render" and lang_clean == "ru") else master_mp4
+        if is_localized_mode and lang_clean == "ru":
+            video_src = ru_render_mp4
+        elif is_localized_mode and lang_clean == "es":
+            video_src = es_render_mp4
+        else:
+            video_src = master_mp4
         final_out = exports_dir / f"{proj_name}{suffix}.mp4"
         temp_out = final_out.with_suffix(f".tmp_{lang_clean}.mp4") if final_out == video_src else final_out
         audio_in = proj_dir / f"full_audio_{lang_clean}.m4a"
 
         cmd = [ffmpeg_bin, "-y", "-i", str(video_src), "-i", str(audio_in)]
         if has_srts:
+            for _, _, _, srt_p in present_srts:
+                cmd.extend(["-i", str(srt_p)])
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+            for s_idx in range(len(present_srts)):
+                cmd.extend(["-map", f"{s_idx + 2}:s:0"])
             cmd.extend([
-                "-i", str(srt_en), "-i", str(srt_ua), "-i", str(srt_ru),
-                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map", "3:s:0", "-map", "4:s:0",
                 "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
                 "-metadata:s:a:0", f"language={iso3}", "-metadata:s:a:0", f"title={title}",
-                "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
-                "-metadata:s:s:1", "language=ukr", "-metadata:s:s:1", "title=Українська",
-                "-metadata:s:s:2", "language=rus", "-metadata:s:s:2", "title=Русский",
-                str(temp_out),
             ])
+            for s_idx, (_, s_iso3, s_title, _) in enumerate(present_srts):
+                cmd.extend([
+                    f"-metadata:s:s:{s_idx}", f"language={s_iso3}",
+                    f"-metadata:s:s:{s_idx}", f"title={s_title}",
+                ])
+            cmd.append(str(temp_out))
         else:
             cmd.extend([
                 "-map", "0:v:0", "-map", "1:a:0",
@@ -1497,16 +1920,27 @@ def execute_edition_exports(
     mux_audio_only: bool = False,
     render_en_only: bool = False,
     render_ru_only: bool = False,
+    render_es_only: bool = False,
+    seq_size: tuple[int, int] = (3840, 2160),
 ) -> list[Path]:
-    """Execute FilmCraft 4K renders (with cwd=get_cache_dir()) and lossless 0.2s FFmpeg edition remuxes."""
+    """Execute FilmCraft renders (4K Master + 4K or Flickr-1080p localized) and lossless 0.2s FFmpeg remuxes."""
+    spec_p = proj_dir / "timeline_spec.json"
+    if edition_visual_mode == "localized_4k_render" and spec_p.exists():
+        try:
+            edition_visual_mode = resolve_effective_edition_visual_mode(
+                proj_dir, json.loads(spec_p.read_text(encoding="utf-8"))
+            )
+        except Exception:
+            pass
     avail_langs = tuple(
-        lang for lang in ("en", "ua", "ru") if (proj_dir / f"full_audio_{lang}.m4a").exists()
+        lang for lang in ("en", "ua", "ru", "es") if (proj_dir / f"full_audio_{lang}.m4a").exists()
     ) or ("en",)
     plan = build_edition_export_plan(
         proj_dir=proj_dir,
         exports_dir=exports_dir,
         edition_visual_mode=edition_visual_mode,
         available_audio_langs=avail_langs,
+        seq_size=seq_size,
     )
     exports_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = get_cache_dir()
@@ -1521,8 +1955,13 @@ def execute_edition_exports(
                 continue
             if render_ru_only and ed != "ru":
                 continue
-            fcproj = proj_dir / (f"{proj_dir.name}_RU.fcproj" if ed == "ru" else f"{proj_dir.name}.fcproj")
-            out_mp4 = exports_dir / (f"{proj_dir.name}_RU.mp4" if ed == "ru" else f"{proj_dir.name}.mp4")
+            if render_es_only and ed != "es":
+                continue
+            ed_suffix = f"_{ed.upper()}" if ed != "en" else ""
+            fcproj = proj_dir / f"{proj_dir.name}{ed_suffix}.fcproj"
+            out_mp4 = exports_dir / f"{proj_dir.name}{ed_suffix}.mp4"
+            if not fcproj.exists():
+                fcproj = proj_dir / f"{proj_dir.name}.fcproj"
             subprocess.run(
                 [
                     cli_bin,
@@ -1541,12 +1980,17 @@ def execute_edition_exports(
             continue
         if render_ru_only and remux["edition"] != "ru":
             continue
+        if render_es_only and remux["edition"] != "es":
+            continue
         if not remux["video_source"].exists() or not remux["audio_source"].exists():
             continue
         subprocess.run(remux["cmd"], check=True, capture_output=True)
         if remux["temp_output"] != remux["final_output"]:
             remux["temp_output"].replace(remux["final_output"])
         produced.append(remux["final_output"])
+    en_srt = proj_dir / "captions.en.srt"
+    if en_srt.exists() and exports_dir.exists():
+        shutil.copy2(en_srt, exports_dir / f"{proj_dir.name}.en_US.srt")
     return produced
 
 
@@ -1555,6 +1999,7 @@ def build_project_timeline(
     render_export: bool = False,
     render_ru_only: bool = False,
     render_en_only: bool = False,
+    render_es_only: bool = False,
     mux_audio_only: bool = False,
     allow_used_music: bool = False,
     open_gui: bool = True,
@@ -1572,6 +2017,7 @@ def build_project_timeline(
     exports_dir = get_exports_dir() / year_str
     fcproj_path = proj_dir / f"{proj_dir.name}.fcproj"
     fcproj_ru_path = proj_dir / f"{proj_dir.name}_RU.fcproj"
+    fcproj_es_path = proj_dir / f"{proj_dir.name}_ES.fcproj"
 
     verify_zero_project_scripts(proj_dir)
     bgm_rel = spec["bgm_track"]
@@ -1588,10 +2034,14 @@ def build_project_timeline(
         outro_mp4 = overlays_dir / "bookend_outro_4K.mp4"
         intro_ru_mp4 = overlays_dir / "bookend_intro_4K_RU.mp4"
         outro_ru_mp4 = overlays_dir / "bookend_outro_4K_RU.mp4"
+        intro_es_mp4 = overlays_dir / "bookend_intro_4K_ES.mp4"
+        outro_es_mp4 = overlays_dir / "bookend_outro_4K_ES.mp4"
+        wants_es_bookend = any(k.endswith("_es") for k in bookends_cfg)
         all_valid = (
             prev_hash == bookends_hash
             and intro_mp4.exists() and outro_mp4.exists()
             and intro_ru_mp4.exists() and outro_ru_mp4.exists()
+            and (not wants_es_bookend or (intro_es_mp4.exists() and outro_es_mp4.exists()))
             and intro_mp4.stat().st_size > 100_000 and outro_mp4.stat().st_size > 100_000
         )
         if not all_valid:
@@ -1610,6 +2060,14 @@ def build_project_timeline(
     vo_cues = spec.get("vo_cues", [])
     live_subtitles = spec.get("live_subtitles", [])
 
+    res_cfg = spec.get("resolution")
+    if isinstance(res_cfg, (list, tuple)) and len(res_cfg) == 2:
+        seq_w, seq_h = int(res_cfg[0]), int(res_cfg[1])
+        force_res: tuple[int, int] | None = (seq_w, seq_h)
+    else:
+        seq_w, seq_h = 3840, 2160
+        force_res = None
+
     expanded_overlays_map = render_declarative_overlays(
         overlays_spec,
         overlays_dir,
@@ -1617,9 +2075,13 @@ def build_project_timeline(
         skip_render=mux_audio_only,
         cuts_spec=cuts_spec,
         hud_mode=spec.get("hud_mode", "auto"),
+        hud_position=spec.get("hud_position", "top_left"),
+        hud_opacity=float(spec.get("hud_opacity", 0.50)),
+        canvas_size=(seq_w, seq_h),
     )
     expanded_overlays_en = expanded_overlays_map["en"]
     expanded_overlays_ru = expanded_overlays_map["ru"]
+    expanded_overlays_es = expanded_overlays_map.get("es", expanded_overlays_en)
 
     prepare_paced_voiceovers(proj_dir, vo_cues)
     generate_srt_subtitles(proj_dir, vo_cues, live_subtitles)
@@ -1635,15 +2097,8 @@ def build_project_timeline(
         sfx_cues,
         vo_cues,
         bgm_tracks_spec=spec.get("bgm_tracks"),
+        live_subtitles=live_subtitles,
     )
-
-    res_cfg = spec.get("resolution")
-    if isinstance(res_cfg, (list, tuple)) and len(res_cfg) == 2:
-        seq_w, seq_h = int(res_cfg[0]), int(res_cfg[1])
-        force_res: tuple[int, int] | None = (seq_w, seq_h)
-    else:
-        seq_w, seq_h = 3840, 2160
-        force_res = None
 
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_path, bgm_track, total_dur,
@@ -1660,17 +2115,49 @@ def build_project_timeline(
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
     polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
 
+    has_es_edition = (proj_dir / "full_audio_es.m4a").exists()
+    if has_es_edition:
+        build_fcproj_from_spec(
+            proj_dir, raw_dir, overlays_dir, fcproj_es_path, bgm_track, total_dur,
+            cuts_spec, expanded_overlays_es, boosted_dialogs, sfx_cues, vo_cues,
+            riding_gain_db=riding_gain_db, edition="es", seq_w=seq_w, seq_h=seq_h,
+            bgm_tracks_spec=spec.get("bgm_tracks"),
+        )
+        polish_and_render_project(fcproj_es_path, allow_used_music=allow_used_music, force_resolution=force_res)
+
     if open_gui:
         cache_dir = get_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["open", "-a", "FilmCraft", "--args", "--control", "9876", str(fcproj_path)], cwd=str(cache_dir), check=False)
+        prim_lang = str(spec.get("primary_language") or "en").strip().lower()
+        gui_fcproj = (
+            fcproj_ru_path
+            if prim_lang == "ru" and fcproj_ru_path.exists()
+            else (fcproj_es_path if prim_lang == "es" and fcproj_es_path.exists() else fcproj_path)
+        )
+        cli_bin = find_binary("filmcraft-cli")
+        opened_via_bridge = False
+        if cli_bin:
+            res_open = subprocess.run(
+                [cli_bin, "--bridge", "127.0.0.1:9876", "run", "-"],
+                input=json.dumps({"id": "file.open", "params": {"path": str(gui_fcproj)}}) + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(cache_dir),
+            )
+            opened_via_bridge = res_open.returncode == 0
+        if not opened_via_bridge:
+            subprocess.run(["open", "-a", "FilmCraft", "--args", "--control", "9876", str(gui_fcproj)], cwd=str(cache_dir), check=False)
+            subprocess.run(["open", "-a", "FilmCraft", str(gui_fcproj)], cwd=str(cache_dir), check=False)
 
-    edition_visual_mode = spec.get("edition_visual_mode", "universal_4k_remux")
-    if render_ru_only and edition_visual_mode == "universal_4k_remux":
-        edition_visual_mode = "localized_4k_render"
+    edition_visual_mode = resolve_effective_edition_visual_mode(proj_dir, spec)
+    if (render_ru_only or render_es_only) and edition_visual_mode == "universal_4k_remux":
+        edition_visual_mode = resolve_effective_edition_visual_mode(
+            proj_dir, {**spec, "edition_visual_mode": "localized_4k_render"}
+        )
 
     exported: list[Path] = []
-    if mux_audio_only or render_export or render_en_only or render_ru_only:
+    if mux_audio_only or render_export or render_en_only or render_ru_only or render_es_only:
         exported = execute_edition_exports(
             proj_dir=proj_dir,
             exports_dir=exports_dir,
@@ -1678,15 +2165,20 @@ def build_project_timeline(
             mux_audio_only=mux_audio_only,
             render_en_only=render_en_only,
             render_ru_only=render_ru_only,
+            render_es_only=render_es_only,
+            seq_size=(seq_w, seq_h),
         )
 
-    return {
+    result: dict[str, Any] = {
         "fcproj_en": fcproj_path,
         "fcproj_ru": fcproj_ru_path,
         "exported_mp4s": exported,
         "edition_visual_mode": edition_visual_mode,
         "total_dur_s": total_dur,
     }
+    if has_es_edition:
+        result["fcproj_es"] = fcproj_es_path
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1694,6 +2186,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project-dir", required=True, help="Path to project directory in 04_Project_Catalog/YEAR/<project>")
     p.add_argument("--render-export", action="store_true", help="Render 4K MP4 via filmcraft-cli and remux editions")
     p.add_argument("--render-ru-only", action="store_true", help="Render 4K Russian Edition (_RU.mp4) via filmcraft-cli")
+    p.add_argument("--render-es-only", action="store_true", help="Render 4K Spanish Edition (_ES.mp4) via filmcraft-cli")
     p.add_argument("--render-en-only", action="store_true", help="Render 4K Master EN Video via filmcraft-cli")
     p.add_argument("--mux-audio-only", action="store_true", help="Losslessly remux updated audio/subtitles into existing 4K MP4")
     p.add_argument("--allow-used-music", action="store_true", help="Override Music Non-Reuse Law check")
@@ -1704,9 +2197,14 @@ def main(argv: list[str] | None = None) -> int:
         proj_dir=Path(args.project_dir),
         render_export=args.render_export,
         render_ru_only=args.render_ru_only,
+        render_es_only=args.render_es_only,
         render_en_only=args.render_en_only,
         mux_audio_only=args.mux_audio_only,
         allow_used_music=args.allow_used_music,
         open_gui=not args.no_open_gui,
     )
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

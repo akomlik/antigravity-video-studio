@@ -52,6 +52,7 @@ def test_post_bookend_continuity_and_disabled_burn_captions_and_4k_editions(tmp_
         attach_bookend_cuts_if_needed,
         build_edition_export_plan,
         build_fcproj_document,
+        resolve_effective_edition_visual_mode,
         verify_and_repair_v1_continuity,
     )
 
@@ -129,3 +130,106 @@ def test_post_bookend_continuity_and_disabled_burn_captions_and_4k_editions(tmp_
     for r in plan_localized["filmcraft_renders"]:
         assert r["resolution"] == (3840, 2160), "Localized RU render must be 4K UHD (3840x2160), never 1080p!"
         assert "1080p" not in r["preset"]
+
+    # Flickr-only RU optimization: Option A upgrades localized_4k_render -> localized_flickr_1080p (4K EN + <1GB 1080p RU)
+    (proj_dir / "Storyboard.md").write_text("youtube_publishing:\n  publishing_mode: \"option_a\"\n", encoding="utf-8")
+    assert resolve_effective_edition_visual_mode(proj_dir, {"edition_visual_mode": "localized_4k_render"}) == "localized_flickr_1080p"
+    (proj_dir / "Storyboard.md").write_text("youtube_publishing:\n  publishing_mode: \"option_b\"\n", encoding="utf-8")
+    assert resolve_effective_edition_visual_mode(proj_dir, {"edition_visual_mode": "localized_4k_render"}) == "localized_4k_render"
+
+    plan_flickr_1080p = build_edition_export_plan(
+        proj_dir=proj_dir,
+        exports_dir=tmp_path / "exports",
+        edition_visual_mode="localized_flickr_1080p",
+        available_audio_langs=("en", "ru", "es"),
+    )
+    renders_by_ed = {r["edition"]: r for r in plan_flickr_1080p["filmcraft_renders"]}
+    assert renders_by_ed["en"]["resolution"] == (3840, 2160)
+    assert renders_by_ed["es"]["resolution"] == (3840, 2160)
+    assert renders_by_ed["ru"]["resolution"] == (1920, 1080)
+    assert renders_by_ed["ru"]["preset"] == "YouTube 1080p Full HD"
+
+    # 3. V4 HUD track sorting & A2 keyframed ducking verification
+    for ov_name in ("hud_later.png", "hud_earlier.png"):
+        (overlays_dir / ov_name).write_bytes(b"\x00" * 1024)
+    (proj_dir / "voiceover_en_cue01_paced.wav").write_bytes(b"\x00" * 1024)
+    fcproj_duck = build_fcproj_document(
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        bgm_track=raw_dir / "bgm.mp3",
+        cuts_spec=full_cuts,
+        expanded_overlays=[
+            {"file": "hud_later.png", "start_s": 6.0, "dur_s": 2.0, "track": "V4"},
+            {"file": "hud_earlier.png", "start_s": 2.0, "dur_s": 2.0, "track": "V4"},
+        ],
+        boosted_dialogs=[],
+        sfx_cues=[],
+        vo_cues=[{"id": "cue01", "start_s": 2.5}],
+        riding_gain_db=-12.0,
+        edition="en",
+        dimension_lookup=lambda _p, _s: (3840, 2160),
+        duration_lookup=lambda p: 4.0 if "voiceover" in p.name else 30.0,
+    )
+    seq2 = fcproj_duck["project"]["items"][str(fcproj_duck["view"]["active_sequence"])]["kind"]["Sequence"]
+    v4_starts = [it["start"] for it in seq2["video_tracks"][3]["items"]]
+    assert v4_starts == sorted(v4_starts) and len(v4_starts) == 2
+    a2_effs = seq2["audio_tracks"][1]["items"][0]["effects"]
+    vol_eff = next(e for e in a2_effs if e["effect"] == "volume")
+    kfs = vol_eff["params"]["level"]["keyframes"]
+    assert any(kf["value"]["Float"] <= -14.0 for kf in kfs)
+
+
+def test_broll_cutaway_over_continuous_boosted_dialog_stem(tmp_path: Path):
+    """Verify B-roll cutaway over a continuous boosted_dialog stem slices stem_in cleanly on A1 with 1:1 lip-sync."""
+    from agvs_core.timeline_builder import build_fcproj_document
+
+    raw_dir = tmp_path / "raw"
+    overlays_dir = tmp_path / "overlays"
+    proj_dir = tmp_path / "proj"
+    raw_dir.mkdir()
+    overlays_dir.mkdir()
+    proj_dir.mkdir()
+
+    for name in ("monologue.mov", "broll_lamps.mov", "bgm.mp3"):
+        (raw_dir / name).write_bytes(b"\x00" * 1024)
+    (proj_dir / "dialog_monologue.wav").write_bytes(b"\x00" * 1024)
+
+    cuts = [
+        {"cut_num": 1, "source": "monologue.mov", "is_still": False, "src_in": 0.8, "dur": 43.0},
+        {"cut_num": 2, "source": "broll_lamps.mov", "is_still": False, "src_in": 1.5, "dur": 15.5},
+        {"cut_num": 3, "source": "monologue.mov", "is_still": False, "src_in": 59.3, "dur": 19.5},
+    ]
+    boosted_dialogs = [
+        {"cut_num": 1, "source": "monologue.mov", "src_in": 0.8, "dur": 43.0, "stem_dur": 78.0, "stem_in": 0.0, "stem_file": "dialog_monologue.wav"},
+        {"cut_num": 2, "stem_only": True, "stem_in": 43.0, "dur": 15.5, "stem_file": "dialog_monologue.wav"},
+        {"cut_num": 3, "stem_only": True, "stem_in": 58.5, "dur": 19.5, "stem_file": "dialog_monologue.wav"},
+    ]
+
+    fcproj = build_fcproj_document(
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        bgm_track=raw_dir / "bgm.mp3",
+        cuts_spec=cuts,
+        expanded_overlays=[],
+        boosted_dialogs=boosted_dialogs,
+        sfx_cues=[],
+        vo_cues=[],
+        riding_gain_db=-12.0,
+        edition="en",
+        dimension_lookup=lambda _p, _s: (3840, 2160),
+        duration_lookup=lambda _p: 78.0,
+    )
+    seq = fcproj["project"]["items"][str(fcproj["view"]["active_sequence"])]["kind"]["Sequence"]
+    a1_items = seq["audio_tracks"][0]["items"]
+    assert len(a1_items) == 3
+    # All 3 cuts share the exact same registered stem media ID
+    assert a1_items[0]["item"] == a1_items[1]["item"] == a1_items[2]["item"]
+    ticks_per_frame = TICKS_PER_SEC // 30
+    assert a1_items[0]["source_in"] == 0
+    assert a1_items[1]["source_in"] == int(round(43.0 * 30)) * ticks_per_frame
+    assert a1_items[2]["source_in"] == int(round(58.5 * 30)) * ticks_per_frame
+    # Contiguous timeline placement == contiguous stem source_in
+    assert a1_items[0]["start"] + a1_items[0]["duration"] == a1_items[1]["start"]
+    assert a1_items[1]["start"] + a1_items[1]["duration"] == a1_items[2]["start"]
