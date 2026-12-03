@@ -71,8 +71,8 @@ def get_previously_used_tracks(studio_root: Optional[Path] = None) -> set[str]:
             if data.get("bgm_track"):
                 tracks.append(str(data["bgm_track"]))
             for bt in data.get("bgm_tracks") or []:
-                if isinstance(bt, dict) and bt.get("track"):
-                    tracks.append(str(bt["track"]))
+                if isinstance(bt, dict) and (bt.get("file") or bt.get("track")):
+                    tracks.append(str(bt.get("file") or bt.get("track")))
             for t_str in tracks:
                 fname = Path(t_str).name.lower()
                 used.add(fname)
@@ -91,6 +91,25 @@ def get_previously_used_tracks(studio_root: Optional[Path] = None) -> set[str]:
                 parts = fname.split("_")
                 if len(parts) >= 3:
                     used.add(parts[2].lower())
+        except Exception:
+            pass
+
+    yt_idx = root / "00_Archive_Indexes" / "youtube_motion_index.jsonl"
+    if yt_idx.exists():
+        try:
+            for line in yt_idx.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                for mt in rec.get("music_tracks") or []:
+                    fname = Path(str(mt)).name.lower()
+                    used.add(fname)
+                    parts = fname.split("_")
+                    if len(parts) >= 3:
+                        used.add(parts[2].lower())
+                desc = str(rec.get("description_snippet") or "")
+                for m_q in re.finditer(r'•\s*"([^"]+)"\s+by\s+CreatorMix', desc, re.IGNORECASE):
+                    used.add(camel_clean(m_q.group(1)).lower())
         except Exception:
             pass
 
