@@ -317,7 +317,7 @@ No human editor wants to proofread hundreds of rows of numerical timecodes in a 
     - Because BleeqUP Rover / Ranger AI glasses follow Alexander's eyes, **every deliberate head-turn, sustained side-glance off the road axis, or mid-ride BleeqUP photo (`IMG_*.JPG` outside `calibration_clock_only`) is an intentional director's cue** marking a place, event, or sight he noticed in the moment.
     - During `/storyboard` and `/build-timeline`, the agent MUST:
         1. Audit dense contact strips (`<= 5s` interval) across all POV video clips and visually inspect **every** mid-ride BleeqUP still (`IMG_*.JPG`).
-        2. For every head-turn (e.g., peering into a dry creek bed, turning toward a packed Little League/school ballfield lot along a trail, glancing up at tower cranes) and every mid-ride photo, compute the exact GPX coordinate at `clip_start_utc + offset_s`, reverse-geocode via OpenStreetMap / web search to identify the **exact trail name, park, community/school event, landmark, or redevelopment project**, and verify the scene at full resolution.
+        2. For every head-turn (e.g., peering into a dry creek bed, turning toward a packed Little League/school ballfield lot along a trail, glancing up at tower cranes) and every mid-ride photo, compute the exact GPX coordinate at `clip_start_utc + offset_s`, query exact OpenStreetMap bounding-box feature tags (`https://api.openstreetmap.org/api/0.6/map?bbox=...` — checking actual `waterway=*`, `leisure=*`, `building=*`, and `highway=*` geometries rather than trusting a generic Nominatim joint-trail label like *"San Tomas Aquino / Saratoga Creek Trail"* when the actual channel is `waterway=Saratoga Creek`!), and verify the scene at full resolution.
         3. **Weave and comment on (via `A4` VO and/or `V2` callout badge) every genuine discovery** unless visual inspection confirms the shot is unusable or accidental ("garbage": motion smear, pocket misfire, or plain red-light crosswalk check with no subject). Never leave a viewer—or Alexander himself—wondering what trail, park, or roadside scene just rolled past!
 - **The Long-Clip Blindness Prevention Standard ($\ge 12$s):**
     - Clips longer than 12 seconds must never be treated as monolithic B-roll blocks, and must **never** default to arbitrary `src_in: 0.0` or `5.0`.
@@ -387,6 +387,35 @@ No human editor wants to proofread hundreds of rows of numerical timecodes in a 
     - **Zero-Internet Local Stages:** Media ingestion (`ranger-sync`, `.HEIC` $\rightarrow$ `.jpg`, `.proxies/`), Lightroom `.lrcat` GPX flashback discovery, local Metal GPU speech-to-text (`whisper-cli` + `~/.cache/whisper/ggml-large-v3-turbo.bin`), local Vision subclip fallback & storyboard drafting (`ollama` `gemma3:12b` when `GEMINI_API_KEY` is unreachable or `AGVS_OFFLINE=1`), live FilmCraft timeline scrubbing, and 4K `.mp4` + `_RU.mp4` rendering run 100% locally on Apple Silicon.
     - **Tiny-Burst Hotspot Stages (LTE / Supercharger Stops):** `/storyboard` co-design, Gemini TTS voice-over synthesis (`$GEMINI_VOICE_ID`), and optional AI creative shots (`paint_morph` / `fpv_drone` / `living_memory`).
     - **Destination Wi-Fi Only:** Never upload multi-GB 4K `.mp4` / `_RU.mp4` masters over a moving cellular hotspot; stage exports locally on the road and run `/publish-youtube` + `/publish-flickr` (which then auto-clean `~/Movies/Exports/YEAR/`) once on reliable Wi-Fi.
+
+### ARTICLE XVII: HARD-EFFORT & STRAVA SEGMENT COMPLETION LAW ("NEVER CUT AN EFFORT SHORT")
+
+- **Show the Full Effort Arc — Physical Tell through Crest / Finish Marker:**
+    - Whenever voice-over narration, telemetry HUDs, or badges highlight a major climb, sprint, out-of-the-saddle surge, or Strava segment push (e.g., McClellan Dip `646W` wall, Mt. Eden Attempt `#199`), **cutting away mid-effort or right on the finish frame is strictly forbidden**.
+    - Every hard-effort cut (`[src_in, src_in + dur]`) MUST visibly capture all three beats of the athletic effort:
+        1. **The Physical Tell:** Standing out of the saddle (rider's shadow swaying side-to-side on the pavement, handlebars rocking, or Garmin stem glance) — keep `hud_position: "top_left"` clear of bottom-frame swaying shadows!
+        2. **The Crux & Finish Line:** Carrying all the way past the actual physical Strava segment finish marker (roadside post, sign, fence, crest curve, or intersection) with `2.5s–4.0s` of follow-through after passing the marker.
+        3. **The Effort Drop / Crest Release:** Letting the viewer see and feel the rider crest the turn and ease off the pedals (`watts` dropping on the live 1Hz HUD).
+- **Open-Ear Speaker Music Suppression on Non-Dialogue `A1` Cuts:**
+    - When riding with open-ear cycling glasses (e.g., BleeqUP Rover / Ranger playing music), mute non-dialogue B-roll cuts (`a1_gain: -60.0`) so faint recorded speaker music never bleeds or clashes underneath `A2` studio background music, reserving `A1` strictly for clean band-passed `boosted_dialogs` live speech sparks.
+- **Ground-Truth Meteorological Weather Law (Never Trust Garmin Head-Unit Thermistor!):**
+    - **STRICTLY FORBIDDEN:** Never cite GPX `<gpxtpx:atemp>`, `.FIT` device temperature, or Strava's Garmin `average_temp` row as ambient air temperature—direct sunlight on the black Garmin Edge 1040 housing routinely inflates thermistor readings by `+4°C to +6°C` (`+7°F to +11°F`).
+    - **Mandatory Weather Sources:** Always read the **`-- myWindsock.com Report --`** block inside the Strava activity description (`verified_weather` from `agvs_core.strava_intel`) and/or official local meteorological station historical observations (e.g., Open-Meteo archive / airport METAR for the exact ride hours and coordinates). Never invent or guess weather conditions.
+
+### ARTICLE XVIII: ANIMATED `V2` MOTION GRAPHICS, SCREENSHOT STYLE EXTRACTION & CONTINUOUS RULE PERSISTENCE LAW
+
+- **30fps ProRes 4444 Animated `V2` Motion-Graphic Overlays (`agvs_core.motion_graphics`):**
+    - For signature climbs, Strava PR/breakthrough reveals, power/DXA comparisons, and marquee chapter openings, upgrade static PNG cards to GPU straight-alpha **30fps ProRes 4444 (`yuva444p10le` `.mov`)** animated overlays on `V2` (zero Node/Chromium bloat; 100% offline-capable via Python Pillow + `ffmpeg` raw RGBA pipe):
+        1. **`kind: "animated_climb_profile"`:** Progressive gradient-colored GPX elevation spline (`<4%` emerald, `4–7%` amber, `7–10%` burnt-orange, `>=10%` crimson) with a glowing animated rider dot and counting distance/ascent/grade telemetry (`EN` Imperial `mi / ft` vs `RU` Metric `км / м`).
+        2. **`kind: "animated_stat_gauge"`:** Spring-eased card entrance + counting hero number (`0 -> 431 W` or `657 W`) + sweeping primary/comparison progress bars and accent PR pill badge.
+        3. **`kind: "animated_lower_third"`:** Kinetic broadcast lower-third (expanding vertical accent stripe -> horizontal card wipe -> staggered title & subtitle reveal -> clean wipe-out).
+- **Screenshot & Reference-Video Style Cloning (`/clone-graphic-style` / `agvs_core.style_extractor`):**
+    - Rather than writing prose descriptions of broadcast graphics, feed any reference screenshot, local clip, or YouTube URL + timestamp to `agvs_core/style_extractor.py` to reverse-engineer structured RGBA/geometry design tokens into `03_Style_Presets/<name>.json` (alongside built-in presets `vintage_parchment`, `tdf_broadcast_dark`, and `gcn_clean_crimson`), selectable on any overlay via `"style_preset": "<name>"`.
+- **Live Dialogue Cut-Tail Safety & Continuous Rule Persistence Law ("Fix Here + Bake Into Studio"):**
+    - Whenever trimming live camera commentary (`boosted_dialogs`), verify via `silencedetect` / tail RMS (`highpass=f=200`) that `0.6–1.0s` of clean post-sentence breathing room remains before cutting to the next shot so final syllables are never clipped.
+    - Every time Alexander catches a visual, audio, geographic, or editorial nitpick during FilmCraft review, fix it in the active timeline **AND** bake the underlying guardrail permanently into `agvs_core`, `.agents/skills/`, or `editing_constitution.md` so the next film inherits it automatically on the first pass.
+
+
 
 
 

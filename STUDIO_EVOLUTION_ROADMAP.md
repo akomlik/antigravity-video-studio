@@ -31,7 +31,8 @@
    - **Two `10g` clip/magnetic transmitters (`TX1` + `TX2`)** + wind muffs—one for you, one for Nina—all stored and charged together inside a single pocket case so tiny transmitters never get lost in travel bags.
    - **Works seamlessly with BOTH cameras:**
      - **With `Osmo Action 5 Pro`:** Both `TX1` and `TX2` pair **directly to the camera via `OsmoAudio`** (leave the receiver in the case!).
-     - **With `iPhone 15 Pro` (Palma / markets / villa chats):** Snap the tiny USB-C receiver (`RX`) straight into the iPhone's bottom USB-C port for instant 2-person wireless audio in 4K iPhone clips too!
+     - **With `iPhone 15 Pro` (Palma / markets / villa chats):** Snap the tiny USB-C receiver (`RX`) straight into the iPhone's bottom USB-C port with the **RX gain dial at `0`** (`-26.6 LUFS` / `-2.7 dBFS` peak—sweet spot).
+     - **With `MacBook Air` (Voice Memos / Zoom / Studio VO):** Connect via USB-C and roll the **RX gain dial to `+6`** with macOS Input Volume at `100%` (`-22.7 LUFS` / `-1.7 dBFS` peak—studio-clean, zero clipping; macOS doesn't apply iOS's extra +6 dB auto-boost).
    - On solo rides where you plan to use studio `A4` voice-over, just leave the mics at home and ride camera-only.
 
 > **Hardware Guardrail — Never Rigidly Mount the iPhone on Road Handlebars:**  
@@ -43,10 +44,11 @@
 | :--- | :--- | :--- |
 | **Primary 4K Road & Swim Cam** | **DJI Osmo Action 5 Pro (`Standard Combo`)** | True `4K60`, `1/1.3"` HDR sensor, `47 GB` built-in storage, `20m` bare waterproofing (Skalki swims!), 1-press QuickCapture right under Garmin, and 1-sec magnetic pop-off at cafés/viewpoints. |
 | **2-Person Dialogue Mic Kit** | **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** | Dual `10g` mics for conversations with Nina—pairs receiver-free to Action 5 Pro (`OsmoAudio`) *and* plugs into iPhone 15 Pro via the included USB-C `RX`. |
-| **Cockpit Mount (Already Owned!)** | **Existing Dual Garmin / GoPro Out-Front Mount** | Swap the modified bottom Bontrager light adapter back to standard GoPro 2-prong tabs and leave the Action 5 Pro mounted cleanly underneath the Garmin Edge 1040 all season. |
+| **Cockpit Mounts Across All 3 Trek Bikes (Already Owned!)** | **Émonda (`Blendr Duo Base`) + Domane SLR 9 & Mallorca Madone 7 (`Panmout Extended Out-Front`)** | All 3 bikes already have a bottom 3-prong GoPro mount! Adding a 2-pack of spare **Osmo Action Magnetic Quick-Release Bases (`~$15–$19`)** lets one Action 5 Pro click between all 3 bikes in 1 second with zero tools (plus optional `$15` `1-1/8"` Top-Cap GoPro Mount on Domane/Madone—or Émonda w/ thin spacer—if stem-top cockpit POV is desired). |
 | **Optional Memory Expansion** | **`256GB` microSDXC (`V30 A2`, e.g. SanDisk Extreme / Samsung PRO Plus, `~$22`)** | Expands built-in `47 GB` storage to `6+ hours` of 4K60 footage (must be rated `V30 A2`). |
 | **Secondary Instant-Glance Cam** | **BleeqUP Ranger Glasses** *(Existing)* | Keep for instant 1-tap head-turn moments (`"¡Hola!"` peloton passes, sideways glances at friends, goats, or landmarks) that a forward bar camera can't see. |
-| **Pocket Cinema & Stills Cam** | **iPhone 15 Pro** *(Existing)* | Pocketed safely; used at cafés, market strolls, summit panoramas, 2-mic chats with Nina, and staged mini-tripod pass-bys. |
+| **Pocket Cinema & 2-Mic Cam** | **iPhone 15 Pro + `CAMOLO MG-05` Tripod** *(Existing)* | Pocketed safely; MagSafe front face + `Coldshoe Mount` / `1/4"-20` back slot; used at cafés, market strolls, Apple-Watch-framed roadside pass-bys, and 2-mic chats with Nina. |
+| **1" Sensor `10×` Telephoto Cam** | **Panasonic LUMIX `ZS100` (`25–250mm` Leica) + Red `Pedco UltraPod`** *(Existing)* | Real `10×` (`250mm`) Leica optical compression + `1"` sensor `4K30` (`P117*.MP4` / `.RW2` stills) for distant coastal vistas, Zumba/court action, wildlife, and strapping onto trees/rails/signposts with the UltraPod's built-in Velcro strap! *(No mic jack—if recording distant dialogue at `200mm`, record audio via DJI Mic Mini into pocket iPhone and sync in AGVS in 1 sec!)* |
 
 ### Pre-Trip Setup Checklist (`Before Apr 1, 2027`)
 - [x] Order **DJI Osmo Action 5 Pro Standard Combo** *(Ordered Nov 30, 2026 via Sweetwater w/ 2-yr warranty + Capital One rewards; ETA Dec 1 in Palm Springs)*.

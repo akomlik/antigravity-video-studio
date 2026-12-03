@@ -52,6 +52,7 @@ Welcome to **Alexander Komlik's (`@akomlik`) Universal AI Video Studio**. Whenev
 - **`/ingest-media <folder>`** — Runs `ingest_and_sync_media.py` to generate `.proxies/` and `project_manifest.json`.
 - **`/relink-archive`** — Runs `relink_project_media.py` when moving folders between `~/Movies/` and `/Volumes/Crucial-4T/Movies/`.
 - **`/lr-organize`** — Audits `.lrcat` keywords & Face tags in read-only SQLite (`<100ms`), proposes duplicate/hierarchy consolidations for approval, and executes safe batch edits via the live `lightroom` MCP server (`@mskalski/lightroom-mcp`).
+- **`/clone-graphic-style`** — Reverse-engineers broadcast graphic design tokens (colors, borders, accents, elevation palette) from any screenshot or YouTube timestamp into `03_Style_Presets/<name>.json` for 30fps ProRes 4444 animated `V2` overlays (`animated_climb_profile`, `animated_stat_gauge`, `animated_lower_third` in `agvs_core.motion_graphics`).
 - **`/roadtrip`** — **Offline & Low-Connectivity Road-Trip Toolkit (`agvs_core.roadtrip_offline` & `export_cleanup`):** Checks backlog readiness, transcribes EN/RU/UA camera speech 100% offline on Apple M5 Metal GPU (`whisper-cli` + `ggml-large-v3-turbo.bin`), drafts `Storyboard.md` outlines or indexes contact-strip subclips offline via local `ollama` (`gemma3:12b`), pre-caches Esri GPX topo tiles, and cleans up verified YT+Flickr exports.
 
 ---

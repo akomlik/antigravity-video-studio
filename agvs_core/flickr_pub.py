@@ -509,7 +509,10 @@ def cross_link_flickr_on_youtube(entry: dict[str, Any], flickr_url: str) -> None
             yt_meta_path.write_text(json.dumps(yt_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             return
         desc = yt_meta.get("description", "")
-        if flickr_url not in desc:
+        if re.search(r"https://www\.flickr\.com/photos/[^\s\n]+", desc):
+            desc = re.sub(r"https://www\.flickr\.com/photos/[^\s\n]+", flickr_url, desc)
+            yt_meta["description"] = desc
+        elif flickr_url not in desc:
             ru_link_line = f"🔊 Версия с авторской озвучкой на русском (Flickr): {flickr_url}\n\n"
             if "🌐 ПО-РУССКИ\n" in desc:
                 desc = desc.replace("🌐 ПО-РУССКИ\n", f"🌐 ПО-РУССКИ\n{ru_link_line}")
@@ -523,16 +526,23 @@ def cross_link_flickr_on_youtube(entry: dict[str, Any], flickr_url: str) -> None
         build_facebook_promo(Path(cat_dir), yt_meta)
         yt = get_youtube_service()
         update_existing_video_via_api(yt_meta_path, vid_id, skip_playlists=True, skip_captions=True, youtube=yt)
-        existing = yt.commentThreads().list(part="snippet", videoId=vid_id).execute().get("items", [])
-        for item in existing:
-            txt = item["snippet"]["topLevelComment"]["snippet"].get("textOriginal", "")
-            if flickr_url in txt or "flickr.com" in txt:
-                return
         comment_text = (
             f"🔊 Версия с авторской озвучкой на русском (Flickr):\n"
             f"👉 {flickr_url}\n\n"
             f"💬 Subtitles [CC] available on this video in English, Українська & Русский."
         )
+        existing = yt.commentThreads().list(part="snippet", videoId=vid_id).execute().get("items", [])
+        for item in existing:
+            top_c = item["snippet"]["topLevelComment"]
+            txt = top_c["snippet"].get("textOriginal", "")
+            if flickr_url in txt:
+                return
+            if "flickr.com" in txt:
+                yt.comments().update(
+                    part="snippet",
+                    body={"id": top_c["id"], "snippet": {"textOriginal": comment_text}},
+                ).execute()
+                return
         yt.commentThreads().insert(
             part="snippet",
             body={

@@ -678,6 +678,7 @@ def get_ride_segment_highlights(
 
     dist_m = float(detail.get("distance") or 0.0)
     elev_m = float(detail.get("total_elevation_gain") or 0.0)
+    verified_weather = parse_windsock_weather(str(detail.get("description") or ""))
     return {
         "activity_id": detail.get("id"),
         "name": detail.get("name"),
@@ -696,11 +697,50 @@ def get_ride_segment_highlights(
         "pr_count": detail.get("pr_count"),
         "achievement_count": detail.get("achievement_count"),
         "gear_name": (detail.get("gear") or {}).get("name"),
+        "verified_weather": verified_weather,
         "total_segments_count": len(parsed_efforts),
         "highlights_count": len(highlights),
         "highlights": highlights,
         "all_segment_efforts": parsed_efforts,
     }
+
+
+def parse_windsock_weather(description: str) -> Dict[str, Any]:
+    """
+    Extracts ground-truth meteorological conditions from `-- myWindsock.com Report --`
+    in the Strava activity description. NEVER use Garmin head-unit `average_temp` or
+    GPX `<atemp>` (direct sun on the black Garmin bezel inflates readings by +4..+6°C).
+    """
+    desc = description or ""
+    out: Dict[str, Any] = {
+        "source": "none_in_strava_description",
+        "warning": "NEVER use Garmin Edge average_temp or GPX <gpxtpx:atemp> for ambient weather (solar heating inflates by +4..+6°C).",
+    }
+    m_temp = re.search(r"Temp:\s*([+-]?\d+(?:\.\d+)?)(?:\s*-\s*([+-]?\d+(?:\.\d+)?))?\s*°?\s*([CF])", desc, re.IGNORECASE)
+    if m_temp:
+        v1 = float(m_temp.group(1))
+        v2 = float(m_temp.group(2)) if m_temp.group(2) is not None else v1
+        unit = m_temp.group(3).upper()
+        if unit == "C":
+            c_min, c_max = min(v1, v2), max(v1, v2)
+            f_min, f_max = round(c_min * 9.0 / 5.0 + 32.0, 1), round(c_max * 9.0 / 5.0 + 32.0, 1)
+        else:
+            f_min, f_max = min(v1, v2), max(v1, v2)
+            c_min, c_max = round((f_min - 32.0) * 5.0 / 9.0, 1), round((f_max - 32.0) * 5.0 / 9.0, 1)
+        out["source"] = "strava_mywindsock_report"
+        out["temp_c_min"] = c_min
+        out["temp_c_max"] = c_max
+        out["temp_f_min"] = f_min
+        out["temp_f_max"] = f_max
+        out["summary_metric"] = f"{c_min}-{c_max} °C" if c_min != c_max else f"{c_max} °C"
+        out["summary_imperial"] = f"{int(round(f_min))}-{int(round(f_max))} °F" if int(round(f_min)) != int(round(f_max)) else f"{int(round(f_max))} °F"
+    m_hw = re.search(r"Headwind:\s*([^\n\r]+)", desc, re.IGNORECASE)
+    if m_hw:
+        out["headwind"] = m_hw.group(1).strip()
+    m_pr = re.search(r"Precip:\s*([^\n\r]+)", desc, re.IGNORECASE)
+    if m_pr:
+        out["precip"] = m_pr.group(1).strip()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +992,7 @@ def match_segments_to_clips(
         "manifest_path": str(manifest_path.relative_to(STUDIO_ROOT)) if manifest_path.is_relative_to(STUDIO_ROOT) else str(manifest_path),
         "strava_activity_id": ride_data["activity_id"],
         "strava_activity_name": ride_data["name"],
+        "verified_weather": ride_data.get("verified_weather"),
         "garmin_fit_fused": bool(fit_path),
         "garmin_fit_file": fit_path.name if fit_path else None,
         "matched_segments_count": sum(1 for x in matched_results if x["matched_clips"]),

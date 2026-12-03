@@ -722,7 +722,15 @@ def build_fcproj_document(
     items: dict[str, Any] = {}
     root_children: list[dict[str, int]] = []
 
-    def register_media(path: Path, kind_type: str, width: int | None = None, height: int | None = None, dur_s: float = 180.0, rgba_png: bool = False) -> int:
+    def register_media(
+        path: Path,
+        kind_type: str,
+        width: int | None = None,
+        height: int | None = None,
+        dur_s: float = 180.0,
+        rgba_png: bool = False,
+        alpha_movie: bool = False,
+    ) -> int:
         nonlocal next_id
         mid = next_id
         next_id += 1
@@ -763,18 +771,18 @@ def build_fcproj_document(
                     "height": height or 2160,
                     "frame_rate": {"num": 30, "den": 1},
                     "par": [1, 1],
-                    "codec": "HEVC" if "MOV" in path.name.upper() else "H.264",
-                    "pixel_format": "YUV 4:2:0 8-bit",
+                    "codec": "ProRes" if alpha_movie else ("HEVC" if "MOV" in path.name.upper() else "H.264"),
+                    "pixel_format": "YUVA 4:4:4:4 10-bit" if alpha_movie else "YUV 4:2:0 8-bit",
                     "color": {"matrix": "Bt709", "transfer": "Bt709", "primaries": "Bt709", "range": "Limited"},
-                    "has_alpha": False,
+                    "has_alpha": bool(alpha_movie),
                     "bitrate": 75000000,
                 },
-                "audio_streams": [{"sample_rate": 48000, "channels": 2, "codec": "AAC", "bits_per_sample": None}],
+                "audio_streams": [] if alpha_movie else [{"sample_rate": 48000, "channels": 2, "codec": "AAC", "bits_per_sample": None}],
                 "container": "QuickTime",
                 "start_timecode": None,
                 "file_size": file_sz,
             }
-            lbl = "Iris"
+            lbl = "Cerulean" if alpha_movie else "Iris"
         else:
             is_wav = path.suffix.lower() == ".wav"
             media_info = {
@@ -865,12 +873,19 @@ def build_fcproj_document(
             sfx_ids[sname] = (register_media(p, "AudioOnly", dur_s=d_sfx), d_sfx)
 
     overlay_ids: dict[str, int] = {}
+    overlay_dims: dict[str, tuple[int, int]] = {}
     for ov in expanded_overlays:
         oname = ov["file"]
         if oname not in overlay_ids:
             p = overlays_dir / oname
-            ov_w, ov_h = (dim_fn(p, True) if p.exists() else (seq_w, seq_h))
-            overlay_ids[oname] = register_media(p, "Still", width=ov_w, height=ov_h, dur_s=total_dur, rgba_png=True)
+            is_ov_mov = p.suffix.lower() in (".mov", ".webm", ".mp4")
+            ov_w, ov_h = (dim_fn(p, not is_ov_mov) if p.exists() else (seq_w, seq_h))
+            overlay_dims[oname] = (ov_w, ov_h)
+            if is_ov_mov:
+                ov_dur = max(float(ov.get("dur_s", 5.0)), dur_fn(p) if p.exists() else 5.0)
+                overlay_ids[oname] = register_media(p, "Movie", width=ov_w, height=ov_h, dur_s=ov_dur, alpha_movie=True)
+            else:
+                overlay_ids[oname] = register_media(p, "Still", width=ov_w, height=ov_h, dur_s=total_dur, rgba_png=True)
 
     cuts_media_ids: dict[int, int] = {}
     cuts_dims: dict[int, tuple[int, int]] = {}
@@ -970,6 +985,18 @@ def build_fcproj_document(
             vp_scale = round(max(1154.0 / max(1, w), 2050.0 / max(1, h)) * 100.0, 3)
             clip_effects = [make_static_motion(w, h, seq_w, seq_h, scale=vp_scale, pos=(686.0, 1080.0))]
             clip_scale_to_frame = False
+        elif cut.get("motion"):
+            mot = cut["motion"]
+            m_scale = float(mot.get("scale", 100.0))
+            m_pos = mot.get("pos")
+            clip_effects = [
+                make_static_motion(
+                    w, h, seq_w, seq_h,
+                    scale=m_scale,
+                    pos=(float(m_pos[0]), float(m_pos[1])) if m_pos else None,
+                )
+            ]
+            clip_scale_to_frame = False
         else:
             clip_effects = [make_static_motion(w, h, seq_w, seq_h)]
             clip_scale_to_frame = True
@@ -1052,6 +1079,10 @@ def build_fcproj_document(
         fade_in_s = float(ov.get("fade_in_s", 0.25))
         fade_out_s = float(ov.get("fade_out_s", 0.30))
         target_track = ov.get("track", "V2")
+        ov_src_w, ov_src_h = overlay_dims.get(oname, (seq_w, seq_h))
+        ov_effects = [make_static_motion(ov_src_w, ov_src_h, seq_w, seq_h)]
+        if fade_in_s > 0.01 or fade_out_s > 0.01:
+            ov_effects.append(make_opacity_in_out(dur_s, fade_in_s=fade_in_s, fade_out_s=fade_out_s))
         item_dict = {
             "id": next_id,
             "item": overlay_ids[oname],
@@ -1065,10 +1096,7 @@ def build_fcproj_document(
             "enabled": True,
             "link": None,
             "group": None,
-            "effects": [
-                make_static_motion(seq_w, seq_h, seq_w, seq_h),
-                make_opacity_in_out(dur_s, fade_in_s=fade_in_s, fade_out_s=fade_out_s),
-            ],
+            "effects": ov_effects,
             "markers": [],
             "gain_db": 0.0,
             "frame_hold": None,

@@ -17,9 +17,15 @@ TRIM_ONLY_VO_FILTER = (
 
 STUDIO_DRY_CORE_FILTER = (
     "highpass=f=90,"
-    "equalizer=f=380:width_type=q:w=1.4:g=-1.8,"
-    "equalizer=f=2800:width_type=q:w=1.2:g=1.5,"
-    "loudnorm=I=-16:TP=-1.5:LRA=9"
+    "afftdn=nr=10:nf=-42:tn=1,"
+    "equalizer=f=250:width_type=q:w=1.3:g=-1.5,"
+    "equalizer=f=380:width_type=q:w=1.4:g=-1.2,"
+    "equalizer=f=2300:width_type=q:w=1.2:g=1.0,"
+    "treble=f=6000:g=-2.5,"
+    "lowpass=f=9200,"
+    "acompressor=threshold=-22dB:ratio=2.0:attack=15:release=250:makeup=2.5dB,"
+    "loudnorm=I=-16:TP=-1.5:LRA=8,"
+    "volume=0.6dB"
 )
 
 STUDIO_DRY_VO_FILTER = f"{TRIM_ONLY_VO_FILTER},{STUDIO_DRY_CORE_FILTER}"

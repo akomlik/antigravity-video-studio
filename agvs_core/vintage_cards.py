@@ -1633,7 +1633,7 @@ def render_declarative_overlays(
         accent_name = (ov.get("accent") or "crimson").lower()
         accent_col = COLOR_FOREST_GREEN if "green" in accent_name else COLOR_CRIMSON
         pos = ov.get("position", "bottom_left")
-        if kind in ("character_badge", "context_card", "stat_callout") and pos in ("bottom_left", "bottom_right"):
+        if kind in ("character_badge", "context_card", "stat_callout", "animated_climb_profile", "animated_stat_gauge", "animated_lower_third") and pos in ("bottom_left", "bottom_right"):
             ov_t0, ov_t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
             if any(ov_t0 < s_end and ov_t1 > s_start for s_start, s_end in subtitle_windows):
                 pos = "top_left"
@@ -1870,16 +1870,19 @@ def render_declarative_overlays(
                             })
             continue
 
+        is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third")
         file_en = ov["file"]
         stem = Path(file_en).stem
-        ext = Path(file_en).suffix
+        ext = ".mov" if is_animated_mov else (Path(file_en).suffix or ".png")
+        if is_animated_mov and not file_en.lower().endswith(".mov"):
+            file_en = f"{stem}.mov"
         file_ru = f"{stem}_ru{ext}"
         file_es = f"{stem}_es{ext}"
         out_png_en = overlays_dir / file_en
         out_png_ru = overlays_dir / file_ru
         out_png_es = overlays_dir / file_es
 
-        has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map"
+        has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map" or is_animated_mov
         has_es_text = any(k.endswith("_es") for k in ov.keys())
 
         if not skip_render:
@@ -2003,14 +2006,36 @@ def render_declarative_overlays(
                     t_idx = int(ov.get("target_idx", len(pts) // 3))
                     render_corner_map_widget(pts, t_idx, ov.get("scene_label", "Route Progress"), out_png_en, lang="en")
                     render_corner_map_widget(pts, t_idx, ov.get("scene_label_ru", "Маршрут"), out_png_ru, lang="ru")
+            elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third"):
+                from agvs_core.motion_graphics import (
+                    render_animated_climb_profile_mov,
+                    render_animated_lower_third_mov,
+                    render_animated_stat_gauge_mov,
+                )
 
+                ov_eff = {**ov, "position": pos}
+                mov_canvas = tuple(ov.get("render_size") or (1920, 1080))
+                mov_fps = int(ov.get("fps", 30))
+                if kind == "animated_climb_profile":
+                    pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
+                    render_animated_climb_profile_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_climb_profile_mov(ov_eff, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+                elif kind == "animated_stat_gauge":
+                    render_animated_stat_gauge_mov(ov_eff, out_png_en, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_stat_gauge_mov(ov_eff, out_png_ru, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+                else:
+                    render_animated_lower_third_mov(ov_eff, out_png_en, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_lower_third_mov(ov_eff, out_png_ru, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+
+        default_fi = 0.0 if is_animated_mov else 0.25
+        default_fo = 0.0 if is_animated_mov else 0.30
         item_en = {
             "file": file_en,
             "start_s": float(ov["start_s"]),
             "dur_s": float(ov["dur_s"]),
             "track": ov.get("track", "V2"),
-            "fade_in_s": float(ov.get("fade_in_s", 0.25)),
-            "fade_out_s": float(ov.get("fade_out_s", 0.30)),
+            "fade_in_s": float(ov.get("fade_in_s", default_fi)),
+            "fade_out_s": float(ov.get("fade_out_s", default_fo)),
             "desc": ov.get("desc", file_en),
         }
         item_ru = {
@@ -2018,8 +2043,8 @@ def render_declarative_overlays(
             "start_s": float(ov["start_s"]),
             "dur_s": float(ov["dur_s"]),
             "track": ov.get("track", "V2"),
-            "fade_in_s": float(ov.get("fade_in_s", 0.25)),
-            "fade_out_s": float(ov.get("fade_out_s", 0.30)),
+            "fade_in_s": float(ov.get("fade_in_s", default_fi)),
+            "fade_out_s": float(ov.get("fade_out_s", default_fo)),
             "desc": ov.get("desc_ru") or ov.get("desc", file_ru),
         }
         item_es = {
@@ -2027,8 +2052,8 @@ def render_declarative_overlays(
             "start_s": float(ov["start_s"]),
             "dur_s": float(ov["dur_s"]),
             "track": ov.get("track", "V2"),
-            "fade_in_s": float(ov.get("fade_in_s", 0.25)),
-            "fade_out_s": float(ov.get("fade_out_s", 0.30)),
+            "fade_in_s": float(ov.get("fade_in_s", default_fi)),
+            "fade_out_s": float(ov.get("fade_out_s", default_fo)),
             "desc": ov.get("desc_es") or ov.get("desc", file_es),
         }
         expanded_items_en.append(item_en)

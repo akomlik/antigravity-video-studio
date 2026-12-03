@@ -66,7 +66,7 @@ def test_all_skill_scripts_are_thin_shims_and_legacy_v1_removed() -> None:
     assert not (skills_dir / "publish-youtube/scripts/extract_facebook_stills.py").exists()
 
     scripts = sorted(skills_dir.glob("*/scripts/*.py"))
-    assert len(scripts) == 22
+    assert len(scripts) == 23
     for script in scripts:
         txt = script.read_text(encoding="utf-8")
         lines = txt.splitlines()

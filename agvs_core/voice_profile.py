@@ -12,6 +12,7 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -134,6 +135,7 @@ def store_voice_id_securely(
 
 
 DEFAULT_STANDARD_VOICE = "Charon"
+DEFAULT_LIVELY_NARRATION_STYLE = "moderately upbeat, relaxed everyday conversation"
 
 
 def ensure_custom_voice(client: Any, use_replicated: bool = False) -> str:
@@ -358,9 +360,17 @@ def synthesize_narration(
             }
         ]
 
+    def _alarm_handler(signum: int, frame: Any) -> None:
+        raise TimeoutError("Gemini TTS request exceeded 28s hard wall-clock timeout")
+
     last_err: Optional[Exception] = None
     for attempt in range(3):
+        old_handler = None
+        use_sigalrm = hasattr(signal, "SIGALRM")
         try:
+            if use_sigalrm:
+                old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+                signal.alarm(28)
             interaction = client.interactions.create(
                 model="gemini-3.8-flash-tts",
                 input=[
@@ -371,17 +381,24 @@ def synthesize_narration(
                 ],
                 response_format={"type": "audio"},
                 generation_config={"speech_config": [{"voice": voice_id}]},
-                timeout=30.0,
+                timeout=25.0,
                 automatic_continuation=False,
                 store=False,
             )
+            if use_sigalrm:
+                signal.alarm(0)
             raw_wav.write_bytes(base64.b64decode(interaction.output_audio.data))
             last_err = None
             break
         except Exception as exc:
+            if use_sigalrm:
+                signal.alarm(0)
             last_err = exc
             print(f"  [Attempt {attempt + 1}/3] Gemini TTS retry ({exc})...", flush=True)
             time.sleep(2.0 * (attempt + 1))
+        finally:
+            if use_sigalrm and old_handler is not None:
+                signal.signal(signal.SIGALRM, old_handler)
 
     if last_err is not None:
         raise RuntimeError(f"Gemini TTS failed after 3 attempts: {last_err}")
@@ -417,6 +434,8 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
 
     scripts = json.loads(scripts_path.read_text(encoding="utf-8"))
     phonetics_cfg = scripts.get("tts_phonetics") if isinstance(scripts.get("tts_phonetics"), dict) else {}
+    default_style = args.style if args.style is not None else str(scripts.get("default_style") or DEFAULT_LIVELY_NARRATION_STYLE)
+    cue_styles_cfg = scripts.get("cue_styles") if isinstance(scripts.get("cue_styles"), dict) else {}
     client = genai.Client(
         http_options={
             "api_version": "v1beta",
@@ -426,7 +445,7 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     )
     voice_id = args.voice_id or ensure_custom_voice(client)
 
-    tasks: list[tuple[str, Path, str]] = []
+    tasks: list[tuple[str, Path, str, str]] = []
     for lang, val in scripts.items():
         if lang.lower() not in _SPOKEN_LANG_KEYS:
             continue
@@ -434,18 +453,19 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
             for seg_key, seg_text in val.items():
                 if only_set and f"{lang}:{seg_key}" not in only_set and lang not in only_set:
                     continue
-                tasks.append((seg_text, proj_dir / f"voiceover_{lang}_{seg_key}.wav", lang))
+                seg_style = str(cue_styles_cfg.get(seg_key) or default_style)
+                tasks.append((seg_text, proj_dir / f"voiceover_{lang}_{seg_key}.wav", lang, seg_style))
         elif isinstance(val, str):
             if only_set and lang not in only_set:
                 continue
-            tasks.append((val, proj_dir / f"voiceover_{lang}.wav", lang))
+            tasks.append((val, proj_dir / f"voiceover_{lang}.wav", lang, default_style))
 
-    for idx, (t_txt, t_wav, t_lang) in enumerate(tasks, 1):
+    for idx, (t_txt, t_wav, t_lang, t_style) in enumerate(tasks, 1):
         if args.skip_existing and t_wav.exists() and t_wav.stat().st_size > 10000:
             continue
         print(f"[{idx}/{len(tasks)}] Synthesizing {t_lang.upper()} -> {t_wav.name}...", flush=True)
         lang_phonetics = phonetics_cfg.get(t_lang) if isinstance(phonetics_cfg.get(t_lang), dict) else None
-        synthesize_narration(t_txt, t_wav, voice_id, client, t_lang, style=args.style, custom_phonetics=lang_phonetics)
+        synthesize_narration(t_txt, t_wav, voice_id, client, t_lang, style=t_style, custom_phonetics=lang_phonetics)
         if idx < len(tasks):
             time.sleep(1.5)
 

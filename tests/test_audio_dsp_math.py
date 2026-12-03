@@ -84,7 +84,10 @@ def test_vo_single_pass_studio_dry_and_no_atempo_stretch(tmp_path: Path):
         pace_and_normalize_vo_cue,
     )
 
+    assert STUDIO_DRY_VO_FILTER.count("equalizer=f=250") == 1
     assert STUDIO_DRY_VO_FILTER.count("equalizer=f=380") == 1
+    assert "afftdn=" in STUDIO_DRY_VO_FILTER
+    assert "acompressor=" in STUDIO_DRY_VO_FILTER
     assert "atempo" not in STUDIO_DRY_VO_FILTER
 
     raw_vo = _write_synthetic_wav(

@@ -487,21 +487,21 @@ def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: fl
                 ql_png.unlink(missing_ok=True)
 
     if duration_s >= 10.0 and not strip_path.exists() and ffmpeg_bin:
-        interval = max(1.5, round(duration_s / 6.2, 2))
+        # Fast keyframe-seek 3x2 contact strip (decodes 6 frames instead of full 4K HEVC stream)
+        times = [round(max(0.1, duration_s * frac), 2) for frac in (0.04, 0.21, 0.38, 0.56, 0.74, 0.91)]
+        cmd = [ffmpeg_bin, "-y"]
+        for t_s in times:
+            cmd.extend(["-ss", f"{t_s:.2f}", "-i", str(video_path)])
+        scale_chain = "".join(f"[{i}:v]scale=480:-1[v{i}];" for i in range(6))
+        fc = (
+            scale_chain
+            + "[v0][v1][v2]hstack=inputs=3[top];"
+            + "[v3][v4][v5]hstack=inputs=3[bot];"
+            + "[top][bot]vstack=inputs=2[out]"
+        )
+        cmd.extend(["-filter_complex", fc, "-map", "[out]", "-frames:v", "1", "-q:v", "4", str(strip_path)])
         subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(video_path),
-                "-vf",
-                f"fps=1/{interval},scale=480:-1,tile=3x2",
-                "-frames:v",
-                "1",
-                "-q:v",
-                "4",
-                str(strip_path),
-            ],
+            cmd,
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
