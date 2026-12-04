@@ -36,10 +36,11 @@ Run `generate_youtube_metadata.py`:
   --thumb-text-ua "ВРЯТОВАНИЙ БІЛЯ ВОРІТ" \
   --thumb-text-ru "СПАСЁН У ВОРОТ"
 ```
-- **Thumbnail Modes (`--thumb-mode`):**
-  - `preserve` (default): Keeps an existing custom/composite `thumbnail.jpg` in the project directory and automatically generates localized `thumbnail_ua.jpg` and `thumbnail_ru.jpg` if missing.
-  - `composite_ai`: Uses Gemini 3 Pro Image (`gemini-3-pro-image-preview`) with `--thumb-hero <hero.jpg>`, `--thumb-prop <prop.jpg>`, and `--thumb-text "<3-4 WORD HOOK>"` to generate a YouTube-Studio-style composite thumbnail (blurred scenic backdrop + left smiling rider + right white-bordered sticker cutout of the key prop + bold yellow/white top headline).
-  - `frame`: Extracts a clean 1920×1080 frame at `--thumb-sec`.
+- **Thumbnail Modes (`--thumb-mode`) & Proven `4.8%` CTR Standard:**
+  - **Home-Feed CTR Rule (Learned from `PGvbuUYT7uo` `4.8%` CTR / `500` views vs. `1PaVfyzaW9k` `0.9%` CTR):** YouTube's Home Feed (`Browse`) pushes `1.5K–2.2K+` impressions to new 55–64 cycling viewers when retention hits `42–50%`. Always default new ride films to **`composite_ai`** (or a tight close-up human/rider expression + 3–4 word curiosity hook + punchy stat pill like `646W | +47s`), and **avoid distant wide-angle bike/scenery frames** where the rider/bike becomes tiny on mobile screens!
+  - `preserve` (default when a custom composite already exists): Keeps an existing custom/composite `thumbnail.jpg` in the project directory and automatically generates localized `thumbnail_ua.jpg` and `thumbnail_ru.jpg` if missing.
+  - `composite_ai`: Uses Gemini Image generation with `--thumb-hero <hero.jpg>`, `--thumb-prop <prop.jpg>`, and `--thumb-text "<3-4 WORD HOOK>"` to generate a YouTube-Studio-style composite thumbnail (blurred scenic backdrop + left smiling rider + right white-bordered sticker cutout of the key prop + bold yellow/white top headline).
+  - `frame`: Extracts a clean 1920×1080 frame at `--thumb-sec` (use only as a fallback or backdrop input, not as a tiny wide-shot final thumbnail).
 
 ## Step 2: Upload to YouTube (`en_only`, `option_a`, or `option_b` — Default `unlisted`)
 ### Mode 1: Single Video Upload (`en_only` or `option_a` — Everyday Default)

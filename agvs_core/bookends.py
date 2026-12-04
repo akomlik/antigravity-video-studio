@@ -979,7 +979,7 @@ def _composite_bookend_mp4(
         f"[v_padded][2:v]overlay=0:0:format=auto[card];"
         f"[card]rotate={tilt_deg}*PI/180:c=none:ow=rotw({tilt_deg}*PI/180):oh=roth({tilt_deg}*PI/180):bilinear=1[card_rot];"
         f"[0:v][card_rot]overlay={pos_x}:{pos_y}:format=auto[v_out];"
-        f"[1:a]atrim=start=0:duration={duration_s},asetpts=PTS-STARTPTS,volume=0.0dB[a_out]"
+        f"anullsrc=r=48000:cl=stereo:d={duration_s}[a_out]"
     )
 
     base_inputs = [
@@ -1071,6 +1071,19 @@ def _select_bookend_video_clips(
     intro_clip = resolve_cand(first_clip) or resolve_cand(spec.get("first_clip"))
     outro_clip = resolve_cand(last_clip) or resolve_cand(spec.get("last_clip"))
 
+    # Load offline transcripts so silent Polaroid bookends avoid auto-picking talking-selfie clips (No Silent Lip-Flap Law)
+    spoken_clips: set[str] = set()
+    tr_path = raw_dir / ".proxies" / "offline_transcripts.json"
+    if tr_path.exists():
+        try:
+            tr_data = json.loads(tr_path.read_text(encoding="utf-8"))
+            for fname, entry in (tr_data or {}).items():
+                words = [w for w in str((entry or {}).get("full_text") or "").split() if not w.startswith("*")]
+                if len(words) >= 4:
+                    spoken_clips.add(fname.lower())
+        except Exception:
+            pass
+
     # Inspect timeline_spec.json cuts dynamically (zero project-hardcoded filenames)
     tspec_p = project_dir / "timeline_spec.json"
     if (intro_clip is None or outro_clip is None) and tspec_p.exists():
@@ -1083,14 +1096,15 @@ def _select_bookend_video_clips(
                 and not str(c.get("source", "")).startswith(("bookend_", "ai_"))
                 and Path(str(c.get("source", ""))).suffix.lower() in video_exts
             ]
+            non_spoken_cuts = [s for s in video_cuts if str(s).lower() not in spoken_clips]
             if intro_clip is None:
-                for src in video_cuts:
+                for src in (non_spoken_cuts or video_cuts):
                     cand = resolve_cand(src)
                     if cand:
                         intro_clip = cand
                         break
             if outro_clip is None:
-                for src in reversed(video_cuts):
+                for src in reversed(non_spoken_cuts or video_cuts):
                     cand = resolve_cand(src)
                     if cand:
                         outro_clip = cand

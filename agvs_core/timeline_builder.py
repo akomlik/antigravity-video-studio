@@ -271,7 +271,7 @@ def attach_bookend_cuts_if_needed(
             "is_still": False,
             "src_in": 0.0,
             "dur": intro_dur,
-            "a1_gain": -14.0,
+            "a1_gain": -60.0,
             "hud": False,
             "desc": "AGVS Opening Bookend",
         })
@@ -282,13 +282,15 @@ def attach_bookend_cuts_if_needed(
             "is_still": False,
             "src_in": 0.0,
             "dur": outro_dur,
-            "a1_gain": -14.0,
+            "a1_gain": -60.0,
             "hud": False,
             "desc": "AGVS Closing Bookend",
         })
 
     for idx, c in enumerate(out, 1):
         c["cut_num"] = idx
+        if str(c.get("source", "")).startswith("bookend_") and not c.get("allow_bookend_audio", False):
+            c["a1_gain"] = -60.0
     return out
 
 
@@ -1048,7 +1050,7 @@ def build_fcproj_document(
                 "frame_hold": None,
                 "scale_to_frame": False,
             })
-        elif not is_still:
+        elif not is_still and not (str(src).startswith("bookend_") and not cut.get("allow_bookend_audio", False)):
             cid_a1 = next_id
             next_id += 1
             a1_items.append({
@@ -2055,7 +2057,7 @@ def build_project_timeline(
     bookends_cfg = spec.get("bookends", {})
     if not mux_audio_only and bookends_cfg.get("enabled", False):
         overlays_dir.mkdir(parents=True, exist_ok=True)
-        bookends_hash = hashlib.sha256(json.dumps(bookends_cfg, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        bookends_hash = hashlib.sha256(("v2_silent_a1:" + json.dumps(bookends_cfg, sort_keys=True)).encode("utf-8")).hexdigest()[:16]
         bookends_hash_file = overlays_dir / ".bookends_hash"
         prev_hash = bookends_hash_file.read_text(encoding="utf-8").strip() if bookends_hash_file.exists() else ""
         intro_mp4 = overlays_dir / "bookend_intro_4K.mp4"

@@ -562,8 +562,10 @@ def ai_creative_cli_main(argv: Optional[list[str]] = None) -> None:
                     real_16x9,
                     refs,
                     rider_bike_spec,
-                    "Generate a photorealistic 16:9 high-angle FPV drone view from 7 meters up looking down at an angle "
-                    "toward the road where this exact cyclist on this exact road bike is pedaling forward along this exact road.",
+                    "Generate a photorealistic 16:9 high-angle rear-chase FPV drone view from 6 meters up AND 8 meters "
+                    "BEHIND the cyclist, looking down and forward along the road toward the distant horizon, showing "
+                    "the cyclist's BACK and REAR WHEEL as this exact cyclist on this exact road bike pedals AWAY from "
+                    "the camera into the distance (NEVER facing toward the camera!).",
                     start_kf,
                 )
             if args.force_keyframes or not end_kf.exists():

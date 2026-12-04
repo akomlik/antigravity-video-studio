@@ -78,6 +78,8 @@ def test_post_bookend_continuity_and_disabled_burn_captions_and_4k_editions(tmp_
     assert len(full_cuts) == 3
     assert full_cuts[0]["source"] == "bookend_intro_4K.mp4"
     assert full_cuts[-1]["source"] == "bookend_outro_4K.mp4"
+    assert full_cuts[0]["a1_gain"] == -60.0
+    assert full_cuts[-1]["a1_gain"] == -60.0
 
     fcproj = build_fcproj_document(
         proj_dir=proj_dir,
@@ -101,6 +103,8 @@ def test_post_bookend_continuity_and_disabled_burn_captions_and_4k_editions(tmp_
     assert len(v1) == 3
     for idx in range(len(v1) - 1):
         assert v1[idx]["start"] + v1[idx]["duration"] == v1[idx + 1]["start"]
+    a1_names = [it["name"] for it in seq["audio_tracks"][0]["items"]]
+    assert not any(n.startswith("bookend_") for n in a1_names), "Bookend clips must never leak camera audio onto A1"
 
     for cap_track in seq["caption_tracks"]:
         assert cap_track["enabled"] is False, "Caption track must default to enabled=False (no double burn-in)"

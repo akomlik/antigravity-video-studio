@@ -54,6 +54,9 @@ When `Storyboard.md` defines explicit scenes (like `Scene 00` through `Scene 12`
 - **`A4` Studio Storytelling + Short Candid `A1` Human Sparks (Zero Live-Monologue Pressure):**
     - Narrative storytelling stays on polished **`A4` Studio Voice-Over** (which sounds broadcast-clean in English *and* powers native `UA` and `RU` voiced editions for Flickr and family).
     - Reserve **`A1` live camera speech (`2.5s–12.0s` uncut, `A4` silent)** strictly for **effortless, authentic in-the-moment sparks**: quick peloton greetings (`"¡Hola!"`, `"Good morning!"`), café banter with Bruce/Lisa/companions, and natural Russian/Ukrainian exchanges with Nina (paired with `V3` translation cards)—never talking over good live reactions, while requiring zero on-bike English monologues or wireless mics.
+- **No Silent Lip-Flap Law (Selfies, Close-Ups & Silent Bookend Postcards):**
+    - **Never place an on-camera selfie or close-up person shot on `V1`—or inside a silent AGVS bookend Polaroid (`bookend_intro_4K.mp4` / `bookend_outro_4K.mp4`)—with muted camera audio while the subject's lips are visibly moving.** Seeing someone talk directly to the lens with no voice heard looks unnatural and broken.
+    - Whenever a clip shows a person speaking to the camera, either **(a)** play/boost their live speech on `A1` (keeping `A4` silent), **(b)** trim strictly to a verified non-speaking smile/look window, or **(c)** use a still portrait or scenic rolling shot instead.
 - **Mandatory 4K Scenic + Music "Breathing Room" Law (42"+ 4K Smart-TV Cinema Standard):**
     - Wall-to-wall voice-over (`> 65%` timeline coverage) keeps `A2` music perpetually ducked and causes listener fatigue on living-room 4K TVs.
     - Every ride and travel film MUST cap `A4` narration at **`<= 55–60%` of total runtime** and include **at least 2–3 intentional `15s–45s` VO-free scenic + musical swells** (`30s–75s` in `"scenic_tv_feature"` mode) where `A2` music rises to full `-15.5 LUFS` open volume over smooth, unhurried **`5.0s–10.0s` true-4K vistas/switchbacks/coastal stretches**, letting viewers soak in the road and music together.
@@ -388,8 +391,11 @@ No human editor wants to proofread hundreds of rows of numerical timecodes in a 
     - **Tiny-Burst Hotspot Stages (LTE / Supercharger Stops):** `/storyboard` co-design, Gemini TTS voice-over synthesis (`$GEMINI_VOICE_ID`), and optional AI creative shots (`paint_morph` / `fpv_drone` / `living_memory`).
     - **Destination Wi-Fi Only:** Never upload multi-GB 4K `.mp4` / `_RU.mp4` masters over a moving cellular hotspot; stage exports locally on the road and run `/publish-youtube` + `/publish-flickr` (which then auto-clean `~/Movies/Exports/YEAR/`) once on reliable Wi-Fi.
 
-### ARTICLE XVII: HARD-EFFORT & STRAVA SEGMENT COMPLETION LAW ("NEVER CUT AN EFFORT SHORT")
+### ARTICLE XVII: HARD-EFFORT & STRAVA SEGMENT COMPLETION LAW ("NEVER CUT AN EFFORT SHORT" & `>= 80% FTP` GENUINE EFFORT GATE)
 
+- **Genuine Hard-Effort Strava Segment & PR Gate (`segment_avg_watts >= 80% FTP` — Zero "Fake" Leisure PRs!):**
+    - **STRICTLY FORBIDDEN:** Never cite Strava segment numbers, PRs (`1st/2nd/3rd` medals), or segment achievements in `Storyboard.md`, voice-overs, on-screen `V2` badges, YouTube descriptions, Flickr posts, or Facebook promos **unless the segment was a genuine hard athletic effort with `average_watts >= 80%` of current FTP** (e.g., `>= 156 W` at `195 W` FTP, such as the `431 W` McClellan Dip wall or `236 W` Mt. Eden climb in `2026-11-28_Mt.Eden_Loop`) AND—when claiming a PR/medal—backed by real prior attempts rather than beating a single prior Zone 1/2 leisure cruise by 1 mph (`121–150 W` @ `105–114 bpm`)!
+    - Enforced programmatically in `agvs_core/strava_intel.py` (`MIN_HARD_EFFORT_FTP_RATIO = 0.80`, `meets_hard_effort_gate`, `suppressed_low_effort_pr`): any segment below `80% FTP` is automatically excluded from `highlights` and stripped of PR callouts.
 - **Show the Full Effort Arc — Physical Tell through Crest / Finish Marker:**
     - Whenever voice-over narration, telemetry HUDs, or badges highlight a major climb, sprint, out-of-the-saddle surge, or Strava segment push (e.g., McClellan Dip `646W` wall, Mt. Eden Attempt `#199`), **cutting away mid-effort or right on the finish frame is strictly forbidden**.
     - Every hard-effort cut (`[src_in, src_in + dur]`) MUST visibly capture all three beats of the athletic effort:
@@ -414,6 +420,30 @@ No human editor wants to proofread hundreds of rows of numerical timecodes in a 
 - **Live Dialogue Cut-Tail Safety & Continuous Rule Persistence Law ("Fix Here + Bake Into Studio"):**
     - Whenever trimming live camera commentary (`boosted_dialogs`), verify via `silencedetect` / tail RMS (`highpass=f=200`) that `0.6–1.0s` of clean post-sentence breathing room remains before cutting to the next shot so final syllables are never clipped.
     - Every time Alexander catches a visual, audio, geographic, or editorial nitpick during FilmCraft review, fix it in the active timeline **AND** bake the underlying guardrail permanently into `agvs_core`, `.agents/skills/`, or `editing_constitution.md` so the next film inherits it automatically on the first pass.
+
+### ARTICLE XIX: 3-CAMERA CYCLING RIG, SIMULTANEOUS MULTI-ANGLE SYNC & MIC MINI / `.WAV` ROUTING LAW
+
+- **3-Camera Role Hierarchy (Field-Proven on `2026-12-03_HWY_74_Climb`):**
+    1. **DJI Osmo Action 5 Pro (`DJI_*.MP4` — `3840×2160` `29.97fps`, `10-bit BT.709 Normal`, `Standard (Dewarp)` FOV, `RockSteady`, `~92 Mbps` HEVC):** Primary 4K forward hero A-roll & high-speed descent camera (`30+ mph`). Prefer `DJI_*.MP4` over Rover/iPhone whenever forward road clarity, sky highlight retention (`1/1.3"` 10-bit sensor), low-cockpit speed sensation (`~3.1 ft` height), or 42"+ 4K Smart-TV crispness matters; pair with **DJI GPS Bluetooth Remote** for visual `REC`/timecode confirmation without relying on audible beeps in road wind.
+    2. **BleeqUP Rover AI Glasses (`VIDEO_*.MP4` `2880×1620` `8-bit ~25 Mbps` + `IMG_*.JPG`):** Intentional rider-gaze / sideways head-turn landmark camera (Article XIII), eye-level POV cutaway (`~5.5 ft` height to intercut against low handlebar DJI shots), and aggressive `<180 Hz` DSP high-pass speech backup on climbs when Mic Mini is asleep.
+    3. **iPhone 15 Pro (`IMG_*.MOV` / `IMG_*.HEIC`):** Stopped hero portraits, Garmin/plaque/sign macro close-ups, and scenic panoramas.
+- **Per-Bike Cockpit & FOV Calibration Scope (Currently Tested on `2021 Trek Émonda SLR 9 Di2` Only!):**
+    - Handlebar clearance, `Standard (Dewarp)` vs. `Ultra-Wide` STI brake-hood intrusion (`14%–18%` edge block in `Ultra-Wide` vs. `0%` in `Standard`), and the **Cestbon `83 mm` Blendr Out-Front Combo Mount** have so far been tested **exclusively on the `2021 Trek Émonda SLR 9 Di2`** (`90 mm / 42 cm` Bontrager Aeolus RSL integrated bar/stem).
+    - Whenever a project is filmed on another bike—such as the **`2018 Trek Domane SLR 9 RSL`** (with mini clip-on aero bars), Mallorca island bikes, or **Pro Cycle Hire** rentals—always inspect `.proxies/*_head.jpg` / `*_thumb.jpg` on the first clip of that bike to verify brake-hood, cable, or aero-bar edge clearance before assuming FOV/crop defaults, and update per-bike notes as each bike is tested.
+- **Simultaneous Multi-Camera Overlap Law (`multi_camera_overlaps` in `project_manifest.json`):**
+    - During `/ingest-media` and `/storyboard`, automatically detect overlapping video clips across cameras (`overlap_s > 0.5s`, with exact `offset_b_minus_a_s`).
+    - **STRICTLY FORBIDDEN:** Never cut two overlapping clips sequentially in a way that rewinds physical time or GPX distance! Instead, either:
+        1. **Intercut Frame-Locked Multi-Angle A/B Cuts Advancing Forward in Real Time** (`src_in_B = src_out_A - offset_b_minus_a_s`, e.g., low handlebar DJI ↔ eye-level Rover on a `31 mph` descent, or iPhone Garmin screen macro ↔ hands-free DJI wide storm horizon), OR
+        2. **Select the Single Superior Angle** for that moment and discard the redundant duplicate.
+- **DJI Mic Mini vs. Companion `.WAV` Backup Audio Routing Law (`companion_wav_backup`):**
+    - With **"Built-in Mic Audio Backup"** enabled, Action 5 Pro writes `.MP4` Stream `#1` (`317 kbps AAC`: wireless **DJI Mic Mini** when awake, or seamless onboard fallback if Mic Mini hit its `15-min` Auto Power-Off during a quiet stretch) alongside companion `DJI_*_D.WAV` (`48 kHz` stereo PCM from the camera's onboard mics).
+    - **Solo Riding Commentary:** Always pull `A1` / `boosted_dialogs` from `.MP4` Stream `#1` (`+8 to +13 dB` cleaner `<180 Hz` wind rejection and `0%` clipping at `30+ mph`).
+    - **Two-Person / Off-Bike Conversation Check (e.g., Greeting Nina or Talking with Riding Companions):** If Mic Mini was still active on Alexander's chest, `.MP4` Stream `#1` can under-record a second speaker standing `6–10 ft` away—always compare against companion **`DJI_*_D.WAV`** (onboard stereo camera mics) and route the clearer balanced track into `boosted_dialogs`! Never mis-index `DJI_*.WAV` files as standalone music/SFX.
+- **Field Hygiene Guards (`RockSteady` Parked Tilt, Handheld Edge Fingers & Raw `mp42` Rover Clips):**
+    - **`RockSteady` Parked Lean:** Because `RockSteady` banks naturally with the bike (ideal in sweeping corners), parked/leaning bike tails produce a `12°–25°` Dutch tilt—always trim out parked leaning tails or apply level/crop only when needed.
+    - **Handheld Action-Cam Edge Check:** When Action 5 Pro is unclipped from its magnetic mount and carried by hand, inspect extreme left/right frame borders for accidental fingertip intrusion and apply a clean `115%–130%` shifted GPU crop if present.
+    - **Un-Stabilized Rover Raw Clips (`rover_unstabilized_raw: true`):** Flag any `VIDEO_*.MP4` carrying `major_brand == "mp42"` / bitrate `> 60 Mbps` (raw un-cropped stream that bypassed BleeqUP iOS app `qt` EIS export) before placing it un-stabilized on a 4K Smart-TV timeline.
+
 
 
 

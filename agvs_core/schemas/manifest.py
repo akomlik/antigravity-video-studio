@@ -89,6 +89,9 @@ class MediaInventoryItem(BaseModel):
     qt_lat: Optional[float] = None
     qt_lon: Optional[float] = None
     proxy_thumb: Optional[str] = None
+    companion_wav_backup: Optional[str] = None
+    video_bitrate_mbps: Optional[float] = None
+    rover_unstabilized_raw: Optional[bool] = None
     calibration_clock_only: bool = False
     exclude_from_timeline: bool = False
     editorial: Optional[EditorialTelemetry] = None
@@ -104,7 +107,7 @@ class MediaInventoryItem(BaseModel):
                 data["subclips"] = data.pop("sub_clips") or []
         return data
 
-    @field_validator("relpath", "proxy_thumb")
+    @field_validator("relpath", "proxy_thumb", "companion_wav_backup")
     @classmethod
     def _validate_item_relpaths(cls, v: Optional[str]) -> Optional[str]:
         return _check_rel_path(v)
@@ -123,6 +126,7 @@ class ProjectManifest(BaseModel):
     detected_genre: str = "cycling_ride"
     gpx_file: Optional[str] = None
     archival_gpx_files: list[str] = Field(default_factory=list)
+    multi_camera_overlaps: list[dict[str, Any]] = Field(default_factory=list)
     music_library_root: Optional[str] = None
     recommended_music_candidates: list[Any] = Field(default_factory=list)
     project_summary: dict[str, Any] = Field(default_factory=dict)

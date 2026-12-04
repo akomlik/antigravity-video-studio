@@ -210,6 +210,8 @@ def classify_video_source_device(filepath: Path, width: int, height: int, format
     ).lower()
     if "apple" in make or filepath.suffix.lower() == ".mov":
         return "iPhone_15_Pro"
+    if "dji" in make or filepath.name.upper().startswith("DJI_"):
+        return "DJI_Osmo_Action_5_Pro"
     if "bleequp" in make or is_bleequp_filename(filepath.name) or (width, height) in (
         (2880, 1620),
         (1620, 2880),
@@ -539,6 +541,8 @@ def probe_media_file(filepath: Path, proxy_dir: Path) -> dict[str, Any]:
                 fmt = data.get("format", {})
                 tags = fmt.get("tags", {})
                 info["duration_s"] = round(float(fmt.get("duration", 0.0)), 2)
+                if fmt.get("bit_rate"):
+                    info["video_bitrate_mbps"] = round(float(fmt["bit_rate"]) / 1e6, 2)
 
                 for s in data.get("streams", []):
                     if s.get("codec_type") == "video":
@@ -552,6 +556,17 @@ def probe_media_file(filepath: Path, proxy_dir: Path) -> dict[str, Any]:
                         break
 
                 info["source_device"] = classify_video_source_device(filepath, info["width"], info["height"], tags)
+                if info["source_device"] == "DJI_Osmo_Action_5_Pro":
+                    for wav_ext in (".WAV", ".wav"):
+                        wav_cand = filepath.with_suffix(wav_ext)
+                        if wav_cand.exists():
+                            info["companion_wav_backup"] = wav_cand.name
+                            break
+                elif info["source_device"] == "BleeqUP_Ranger_AI":
+                    major_brand = str(tags.get("major_brand") or "").strip().lower()
+                    br_mbps = float(info.get("video_bitrate_mbps") or 0.0)
+                    if major_brand == "mp42" or br_mbps > 60.0:
+                        info["rover_unstabilized_raw"] = True
                 ctime = tags.get("com.apple.quicktime.creationdate") or tags.get("creation_time")
                 if ctime:
                     dt_utc = parse_media_utc(str(ctime))
@@ -930,6 +945,60 @@ def verify_visual_gpx_anchors(
     return verified
 
 
+def detect_multi_camera_overlaps(
+    media_items: list[dict[str, Any]],
+    gpx_points: Optional[list[dict[str, Any]]] = None,
+    min_overlap_s: float = 0.5,
+) -> list[dict[str, Any]]:
+    """
+    Detects simultaneous multi-camera video overlaps across distinct devices (e.g., DJI Osmo Action 5 Pro,
+    BleeqUP Rover, iPhone 15 Pro) and computes exact sync offsets (`offset_b_minus_a_s`) per Article XIX.
+    """
+    pts = gpx_points or []
+    spans: list[tuple[float, float, dict[str, Any]]] = []
+    for item in media_items:
+        if item.get("media_type") != "video" or item.get("exclude_from_timeline"):
+            continue
+        dur = float(item.get("duration_s") or 0.0)
+        if dur <= 0.0:
+            continue
+        dt_start = parse_media_utc(item, pts)
+        if dt_start is None:
+            continue
+        s_ep = dt_start.timestamp()
+        spans.append((s_ep, s_ep + dur, item))
+
+    spans.sort(key=lambda x: (x[0], x[2].get("filename", "")))
+    overlaps: list[dict[str, Any]] = []
+    for i in range(len(spans)):
+        s1, e1, m1 = spans[i]
+        dev1 = str(m1.get("source_device") or "unknown")
+        for j in range(i + 1, len(spans)):
+            s2, e2, m2 = spans[j]
+            if s2 >= e1:
+                break
+            dev2 = str(m2.get("source_device") or "unknown")
+            if dev1 == dev2:
+                continue
+            ov = min(e1, e2) - max(s1, s2)
+            if ov >= min_overlap_s:
+                ov_start = dt.datetime.fromtimestamp(max(s1, s2), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                ov_end = dt.datetime.fromtimestamp(min(e1, e2), tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                overlaps.append(
+                    {
+                        "clip_a": m1["filename"],
+                        "device_a": dev1,
+                        "clip_b": m2["filename"],
+                        "device_b": dev2,
+                        "overlap_s": round(ov, 2),
+                        "offset_b_minus_a_s": round(s2 - s1, 2),
+                        "overlap_start_utc": ov_start,
+                        "overlap_end_utc": ov_end,
+                    }
+                )
+    return overlaps
+
+
 def ingest_project_media(
     project_dir: Path,
     genre: str = "auto",
@@ -1056,6 +1125,8 @@ def ingest_project_media(
 
     from agvs_core.music_catalog import recommend_music_tracks
 
+    multi_cam_overlaps = detect_multi_camera_overlaps(media_items, gpx_points)
+
     manifest: dict[str, Any] = {
         "project_name": p_dir.name,
         "year_bucket": year_folder,
@@ -1068,6 +1139,7 @@ def ingest_project_media(
         "gpx_file": gpx_files[0].name if gpx_files else None,
         "archival_gpx_files": [g.name for g in archival_gpx],
         "visual_gpx_anchors": verified_anchors,
+        "multi_camera_overlaps": multi_cam_overlaps,
         "music_library_root": "03_Audio_Library/01_Curated_BGM",
         "recommended_music_candidates": recommend_music_tracks(detected_genre, studio_root=root, allow_online_probe=False),
         "project_summary": {

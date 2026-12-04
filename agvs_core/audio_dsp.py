@@ -510,6 +510,7 @@ def build_broadcast_audio_mixes(
 
     cam_inputs: list[str] = []
     cam_filter_parts: list[str] = []
+    cam_labels: list[str] = []
     dialog_windows: list[tuple[float, float]] = []
     curr_t = 0.0
     input_idx = 0
@@ -527,12 +528,15 @@ def build_broadcast_audio_mixes(
                 f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=start={stem_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
                 f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
+            cam_labels.append(f"[c{cut_num}]")
             if bd.get("duck_bgm", True):
                 duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
                 if curr_t + duck_off < curr_t + dur:
                     dialog_windows.append((curr_t + duck_off, curr_t + dur))
             input_idx += 1
-        elif cut.get("is_still", False):
+        elif cut.get("is_still", False) or (
+            str(cut.get("source", "")).startswith("bookend_") and not cut.get("allow_bookend_audio", False)
+        ):
             curr_t += dur
             continue
         else:
@@ -545,16 +549,13 @@ def build_broadcast_audio_mixes(
                 f"[{input_idx}:a]highpass=f=90,volume={gain_val:.1f}dB,asetpts=PTS-STARTPTS,"
                 f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
+            cam_labels.append(f"[c{cut_num}]")
             input_idx += 1
         curr_t += dur
 
     cam_stem = proj_dir / "camera_audio_master.wav"
     if input_idx > 0:
-        cam_mix_inputs = "".join(
-            f"[c{c['cut_num']}]"
-            for c in cuts_spec
-            if (int(c["cut_num"]) in bd_by_cut or not c.get("is_still", False))
-        )
+        cam_mix_inputs = "".join(cam_labels)
         cam_fc = ";".join(cam_filter_parts) + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=first:dropout_transition=0:normalize=0[cam_master]"
         subprocess.run(
             [

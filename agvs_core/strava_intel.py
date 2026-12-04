@@ -50,6 +50,28 @@ CACHE_DB_PATH = Path.home() / ".cache" / "agvs" / "strava_intel.sqlite"
 # Alexander's key physiological & racing eras (from `my_digital_brain.md`)
 POST_DIAGNOSIS_START_DATE = "2022-03-01"  # March 2022 Stanford diagnosis / post-2022 comeback era
 PEAK_RACING_END_DATE = "2015-12-31"       # 2012-2015 SJBC 45+ Masters / 320W FTP peak era
+DEFAULT_SSOT_FTP_W = 195.0
+MIN_HARD_EFFORT_FTP_RATIO = 0.80          # Never cite Strava segments/PRs unless avg_watts >= 80% of FTP
+
+
+def resolve_ssot_ftp_w(default_ftp_w: float = DEFAULT_SSOT_FTP_W) -> float:
+    """Reads current SSOT cycling FTP from Bio-Observability SQLite if present, falling back to `default_ftp_w`."""
+    ledger_candidates = [
+        GDRIVE_ROOT / "Health_Fitness" / ".agents" / "cache" / "bio_observability.sqlite",
+        GDRIVE_ROOT / "Health_Fitness" / "bio_observability.sqlite",
+    ]
+    for db_p in ledger_candidates:
+        if db_p.exists():
+            try:
+                with sqlite3.connect(str(db_p)) as conn:
+                    row = conn.execute(
+                        "SELECT ssot_ftp_w FROM activities_fit WHERE ssot_ftp_w IS NOT NULL ORDER BY start_utc_iso DESC LIMIT 1"
+                    ).fetchone()
+                    if row and row[0]:
+                        return float(row[0])
+            except Exception:
+                pass
+    return float(default_ftp_w)
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +616,9 @@ def get_ride_segment_highlights(
     detail = find_activity_by_date_or_recent(activity_id=activity_id, date=date, days=days, refresh=refresh)
     efforts = detail.get("segment_efforts") or []
 
+    ssot_ftp_w = resolve_ssot_ftp_w()
+    min_hard_effort_w = round(ssot_ftp_w * MIN_HARD_EFFORT_FTP_RATIO, 1)
+
     parsed_efforts: List[Dict[str, Any]] = []
     for e in efforts:
         seg = e.get("segment") or {}
@@ -610,13 +635,35 @@ def get_ride_segment_highlights(
         kom_rank = e.get("kom_rank")
         avg_w = round(float(e["average_watts"]), 1) if e.get("average_watts") is not None else None
 
-        is_climb_or_featured = bool(
-            pr_rank in (1, 2, 3)
-            or (kom_rank is not None and kom_rank <= 10)
+        avg_hr = round(float(e["average_heartrate"]), 1) if e.get("average_heartrate") is not None else None
+        max_hr = round(float(e["max_heartrate"]), 1) if e.get("max_heartrate") is not None else None
+
+        # Genuine Hard-Effort Gate (Article XVII): Never cite Strava numbers or "fake" PRs
+        # from casual Zone 1/2 cruising unless segment average power >= 80% of FTP
+        # (and not a brief flat Zone 1/low-Zone-2 roll < 125 bpm under 90% FTP).
+        is_zone12_cruise = bool(
+            avg_hr is not None
+            and avg_hr < 125.0
+            and (avg_w is None or avg_w < ssot_ftp_w * 0.90)
+        )
+        meets_hard_effort_gate = bool(
+            avg_w is not None
+            and avg_w >= min_hard_effort_w
+            and not is_zone12_cruise
+        )
+        ftp_pct = round((avg_w / ssot_ftp_w) * 100.0, 1) if (avg_w is not None and ssot_ftp_w > 0) else None
+        suppressed_low_effort_pr = bool(pr_rank in (1, 2, 3) and not meets_hard_effort_gate)
+
+        is_genuine_climb_or_sprint = bool(
+            (kom_rank is not None and kom_rank <= 10)
             or (seg.get("climb_category") or 0) >= 1
-            or (avg_grade is not None and float(avg_grade) >= 4.0 and elapsed_s >= 60)
+            or (avg_grade is not None and float(avg_grade) >= 4.0 and elapsed_s >= 120)
             or (avg_w is not None and avg_w >= 260 and elapsed_s >= 25)
             or seg.get("starred")
+        )
+        is_climb_or_featured = bool(
+            meets_hard_effort_gate
+            and (pr_rank in (1, 2, 3) or is_genuine_climb_or_sprint)
         )
 
         item: Dict[str, Any] = {
@@ -637,24 +684,40 @@ def get_ride_segment_highlights(
             "average_grade_pct": avg_grade,
             "maximum_grade_pct": seg.get("maximum_grade"),
             "average_watts": avg_w,
-            "average_hr_bpm": round(float(e["average_heartrate"]), 1) if e.get("average_heartrate") is not None else None,
-            "max_hr_bpm": round(float(e["max_heartrate"]), 1) if e.get("max_heartrate") is not None else None,
+            "ftp_pct": ftp_pct,
+            "meets_hard_effort_gate": meets_hard_effort_gate,
+            "suppressed_low_effort_pr": suppressed_low_effort_pr,
+            "suppressed_trivial_history_pr": False,
+            "is_valid_pr_citation": False,
+            "average_hr_bpm": avg_hr,
+            "max_hr_bpm": max_hr,
             "vam_m_h": compute_vam_mh(elev_low, elev_high, elapsed_s),
             "pr_rank": pr_rank,
             "kom_rank": kom_rank,
             "achievements": e.get("achievements") or [],
             "is_notable": is_climb_or_featured,
+            "_is_genuine_climb_or_sprint": is_genuine_climb_or_sprint,
         }
         parsed_efforts.append(item)
 
-    # Enrich notable segments (up to 10) with full era comparison from `compare_segment_history`
+    # Enrich notable segments (prioritizing PR medals, starred segments, and longest climbs)
     if include_history_for_highlights:
-        notable_targets = [x for x in parsed_efforts if x["is_notable"] and x["segment_id"]][:10]
+        notable_targets = sorted(
+            [x for x in parsed_efforts if x["is_notable"] and x["segment_id"]],
+            key=lambda x: (
+                0 if x["pr_rank"] in (1, 2, 3) else 1,
+                0 if x["starred"] else 1,
+                -(x["elapsed_time_s"] or 0),
+            ),
+        )[:25]
         for x in notable_targets:
             try:
                 hist = compare_segment_history(int(x["segment_id"]), current_effort_id=x["effort_id"], refresh=False)
+                total_att = int(hist.get("total_attempts") or 0)
+                p22_att = int(hist.get("post_2022_attempts") or 0)
                 x["history_summary"] = {
-                    "total_attempts": hist["total_attempts"],
+                    "total_attempts": total_att,
+                    "post_2022_attempts": p22_att,
                     "current_all_time_rank": hist["current_all_time_rank"],
                     "current_post_2022_rank": hist["current_post_2022_rank"],
                     "is_post_2022_era_pr": hist["is_post_2022_era_pr"],
@@ -663,17 +726,30 @@ def get_ride_segment_highlights(
                     "post_2022_era_best": hist["post_2022_era_best"],
                     "most_recent_prior": hist["most_recent_prior"],
                 }
-                if hist["is_post_2022_era_pr"] or (hist["current_post_2022_rank"] in (1, 2, 3) and hist["post_2022_attempts"] >= 3):
+                # Never cite a PR / 2nd / 3rd medal unless ridden >= 3 times total
+                # (riding an obscure segment once before at a leisurely pace does not count!).
+                has_meaningful_benchmark = total_att >= 3
+                if x["pr_rank"] in (1, 2, 3) and not has_meaningful_benchmark:
+                    x["suppressed_trivial_history_pr"] = True
+                    if not x["_is_genuine_climb_or_sprint"]:
+                        x["is_notable"] = False
+                elif x["meets_hard_effort_gate"] and has_meaningful_benchmark and (
+                    x["pr_rank"] in (1, 2, 3)
+                    or hist["is_post_2022_era_pr"]
+                    or (hist["current_post_2022_rank"] in (1, 2, 3) and p22_att >= 3)
+                ):
+                    x["is_valid_pr_citation"] = True
                     x["is_notable"] = True
             except Exception as exc:
                 x["history_error"] = str(exc)
 
+    for x in parsed_efforts:
+        x.pop("_is_genuine_climb_or_sprint", None)
+
     highlights = [
         x for x in parsed_efforts
-        if x["pr_rank"] in (1, 2, 3)
-        or (x.get("history_summary") or {}).get("is_post_2022_era_pr")
-        or (x.get("history_summary") or {}).get("current_post_2022_rank") in (1, 2)
-        or x["is_notable"]
+        if x["meets_hard_effort_gate"]
+        and (x["is_valid_pr_citation"] or x["is_notable"])
     ]
 
     dist_m = float(detail.get("distance") or 0.0)
@@ -944,25 +1020,28 @@ def match_segments_to_clips(
         fit_summary = _summarize_fit_window(fit_records, s_start, s_end)
 
         # Build ready-to-render bilingual badge text (`EN` Imperial + `RU` Metric)
+        # Enforce Genuine Hard-Effort Gate (`>= 80% FTP` + `>= 2` career attempts before claiming PRs!)
         hist = eff.get("history_summary") or {}
+        has_real_history = int(hist.get("total_attempts") or 0) >= 2
         pr_tag_en = ""
         pr_tag_ru = ""
-        if eff.get("pr_rank") == 1:
-            pr_tag_en = "ALL-TIME PR"
-            pr_tag_ru = "ЛИЧНЫЙ РЕКОРД"
-        elif eff.get("pr_rank") == 2:
-            pr_tag_en = "2ND ALL-TIME"
-            pr_tag_ru = "2-Е ВРЕМЯ ЗА ВСЁ ВРЕМЯ"
-        elif eff.get("pr_rank") == 3:
-            pr_tag_en = "3RD ALL-TIME"
-            pr_tag_ru = "3-Е ВРЕМЯ ЗА ВСЁ ВРЕМЯ"
-        elif hist.get("is_post_2022_era_pr"):
-            pr_tag_en = "POST-2022 ERA PR"
-            pr_tag_ru = "ЛУЧШЕЕ С 2022 ГОДА"
-        elif hist.get("all_time_pr"):
-            all_pr = hist["all_time_pr"]
-            pr_tag_en = f"PR {all_pr['elapsed_mmss']} ({all_pr['year']})"
-            pr_tag_ru = f"Рекорд {all_pr['elapsed_mmss']} ({all_pr['year']})"
+        if eff.get("meets_hard_effort_gate") and has_real_history:
+            if eff.get("pr_rank") == 1:
+                pr_tag_en = "ALL-TIME PR"
+                pr_tag_ru = "ЛИЧНЫЙ РЕКОРД"
+            elif eff.get("pr_rank") == 2:
+                pr_tag_en = "2ND ALL-TIME"
+                pr_tag_ru = "2-Е ВРЕМЯ ЗА ВСЁ ВРЕМЯ"
+            elif eff.get("pr_rank") == 3:
+                pr_tag_en = "3RD ALL-TIME"
+                pr_tag_ru = "3-Е ВРЕМЯ ЗА ВСЁ ВРЕМЯ"
+            elif hist.get("is_post_2022_era_pr"):
+                pr_tag_en = "POST-2022 ERA PR"
+                pr_tag_ru = "ЛУЧШЕЕ С 2022 ГОДА"
+            elif hist.get("all_time_pr"):
+                all_pr = hist["all_time_pr"]
+                pr_tag_en = f"PR {all_pr['elapsed_mmss']} ({all_pr['year']})"
+                pr_tag_ru = f"Рекорд {all_pr['elapsed_mmss']} ({all_pr['year']})"
 
         sub_parts_en = [f"{eff['elapsed_mmss']}"]
         sub_parts_ru = [f"{eff['elapsed_mmss']}"]
