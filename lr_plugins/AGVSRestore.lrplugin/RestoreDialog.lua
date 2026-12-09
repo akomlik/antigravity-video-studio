@@ -91,7 +91,7 @@ function RestoreDialog.present(selectedPhotos)
                     value = LrView.bind("eraHint"),
                     width_in_chars = 44,
                     immediate = true,
-                    tooltip = "Optional period or subject context, e.g. '1975 Soviet home portrait, natural subdued 35mm film tones'",
+                    tooltip = "Optional period or subject context, e.g. '1975 school friends outdoors, spring greenery, natural 35mm film color'",
                 },
             },
 

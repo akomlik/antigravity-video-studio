@@ -670,13 +670,22 @@ def build_restoration_prompt(
         else ""
     )
 
+    edge_to_edge_color_rule = (
+        "COMPLETE EDGE-TO-EDGE COLORIZATION (NO SEPIA FALLOFF IN BACKGROUND BOKEH): "
+        "Fully colorize the entire frame from foreground to background — including out-of-focus background bokeh "
+        "trees, leaves, bushes, grass, lawns, and sky — with natural, lifelike daylight 35mm film foliage greens "
+        "and sky blues, never leaving blurred background vegetation in sepia, brown, or desaturated monochrome. "
+        "Keep neutral wool/cotton garments (caps, berets, collars, uniforms), tree bark, pavement, and brushed "
+        "metal cameras/props true to their authentic material colors without artificial color casts, neon hues, "
+        "HDR contrast, or oversaturated skin tones. "
+    )
+
     if mode == "restore_and_colorize":
         return (
-            "In-place optical darkroom archival scan clean-up and subtle 35mm analog film colorization. "
+            "In-place optical darkroom archival scan clean-up and natural, full-spectrum 35mm analog film colorization. "
             "Remove physical scanning defects ONLY (dust specks, hair, vertical/diagonal white and black scratches, "
             "Newton rings, silvering, paper creases, chemical spots, halftone dots, and JPEG block noise). "
-            "Apply believable, subdued period-authentic 35mm color tones — strictly avoid neon hues, HDR contrast, "
-            "or oversaturated skin tones. "
+            f"{edge_to_edge_color_rule}"
             f"{geometry_and_face_lock}{pad_clause}{era_clause}{variation_clause}"
         )
     if mode == "restore_only":
@@ -689,9 +698,8 @@ def build_restoration_prompt(
         )
     if mode == "colorize_only":
         return (
-            "In-place period-accurate 35mm analog film colorization of this black-and-white photograph. "
-            "Apply subtle, realistic historical film colors to skin, clothing, and environment without neon hues "
-            "or oversaturated skin tones. "
+            "In-place period-accurate, full-spectrum 35mm analog film colorization of this black-and-white photograph. "
+            f"{edge_to_edge_color_rule}"
             f"{geometry_and_face_lock}{pad_clause}{era_clause}{variation_clause}"
         )
     raise ValueError(f"Unsupported restoration mode: {mode!r}")
