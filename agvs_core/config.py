@@ -17,6 +17,9 @@ from typing import Any, Optional, Union
 
 _FORBIDDEN_ABS_PREFIXES = ("/" + "Users/", "/" + "Volumes/", "/private/" + "var/folders/")
 
+NB3_MODEL_ID = "gemini-nano-banana-3"
+KEYCHAIN_GEMINI_API_KEY_SERVICE = "AGVS_GEMINI_API_KEY"
+
 
 def _find_studio_root() -> Path:
     """Discovers studio root via env var or by searching upward for studio.conf."""
@@ -117,6 +120,33 @@ def get_map_tile_cache_dir() -> Path:
     p = get_cache_dir() / "tiles"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def get_nb3_model_id() -> str:
+    """Returns the configured Nano Banana 3 model ID (overridable via AGVS_NB3_MODEL_ID)."""
+    override = os.environ.get("AGVS_NB3_MODEL_ID", "").strip()
+    return override or NB3_MODEL_ID
+
+
+def get_nb3_cache_dir() -> Path:
+    """Persistent content-addressed disk cache for Nano Banana 3 assets outside Google Drive."""
+    override = os.environ.get("AGVS_NB3_CACHE_DIR", "").strip()
+    p = Path(override).expanduser().resolve() if override else (get_cache_dir() / "nb3_cache")
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def get_local_lr_plugin_bridge_file() -> Path:
+    """Local untracked 0o600 Lightroom Classic plugin bridge config outside Google Drive."""
+    return Path.home() / ".config" / "antigravity_studio" / "lr_plugin_bridge.json"
+
+
+def get_lightroom_modules_dir() -> Path:
+    """Returns the standard macOS Adobe Lightroom Classic Modules folder dynamically via Path.home()."""
+    override = os.environ.get("AGVS_LR_MODULES_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return Path.home() / "Library" / "Application Support" / "Adobe" / "Lightroom" / "Modules"
 
 
 def get_exports_dir() -> Path:
@@ -332,6 +362,144 @@ def mask_secret(secret: Optional[str]) -> str:
     if len(s) <= 8:
         return "***"
     return f"{s[:7]}...{s[-3:]}"
+
+
+def _read_env_file_var(env_path: Path, var_name: str) -> Optional[str]:
+    """Reads a single KEY=VALUE entry from an untracked .env file without external dependencies."""
+    if not env_path.exists():
+        return None
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if line.startswith(f"{var_name}="):
+                val = line.split("=", 1)[1].strip().strip("\"'")
+                if val and val != f"${var_name}":
+                    return val
+    except Exception:
+        pass
+    return None
+
+
+def get_gemini_api_key(
+    *,
+    allow_keychain: bool = True,
+    allow_op_fallback: bool = True,
+    keychain_service: str = KEYCHAIN_GEMINI_API_KEY_SERVICE,
+) -> Optional[str]:
+    """
+    Resolves GEMINI_API_KEY seamlessly across interactive CLI and Finder/Dock-launched macOS GUI apps
+    (such as Adobe Lightroom Classic) without hardcoding secrets or triggering redundant 1Password prompts:
+      1. Process environment (`os.environ.get("GEMINI_API_KEY")`)
+      2. Untracked repo-local `.env` or `~/.config/antigravity_studio/.env`
+      3. macOS Keychain (`security find-generic-password -s "AGVS_GEMINI_API_KEY" -w`)
+      4. 1Password CLI (`op`) fallback when running outside unit tests
+    """
+    env_val = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_val and env_val != "$GEMINI_API_KEY":
+        return env_val
+
+    for env_candidate in (
+        STUDIO_ROOT / ".env",
+        Path.home() / ".config" / "antigravity_studio" / ".env",
+    ):
+        dotenv_val = _read_env_file_var(env_candidate, "GEMINI_API_KEY")
+        if dotenv_val:
+            os.environ["GEMINI_API_KEY"] = dotenv_val
+            return dotenv_val
+
+    if allow_keychain and sys.platform == "darwin":
+        sec_bin = find_binary("security", required=False)
+        if sec_bin:
+            try:
+                res = subprocess.run(
+                    [sec_bin, "find-generic-password", "-s", keychain_service, "-w"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    val = res.stdout.strip()
+                    os.environ["GEMINI_API_KEY"] = val
+                    return val
+            except Exception:
+                pass
+
+    if allow_op_fallback and not os.environ.get("PYTEST_CURRENT_TEST"):
+        op_bin = find_binary("op", required=False)
+        if op_bin:
+            try:
+                res = subprocess.run(
+                    [
+                        op_bin,
+                        "item",
+                        "get",
+                        "envvar:GEMINI_API_KEY",
+                        "--vault",
+                        "Private",
+                        "--fields",
+                        "credential",
+                        "--reveal",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    val = res.stdout.strip()
+                    os.environ["GEMINI_API_KEY"] = val
+                    return val
+            except Exception:
+                pass
+
+    return None
+
+
+def store_gemini_api_key_in_keychain(
+    api_key: Optional[str] = None,
+    *,
+    service_name: str = KEYCHAIN_GEMINI_API_KEY_SERVICE,
+    account_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Stores GEMINI_API_KEY in macOS login Keychain (`AGVS_GEMINI_API_KEY`) so Finder/Dock-launched
+    Lightroom Classic plugins authenticate cleanly without `.zshrc` inheritance.
+    """
+    resolved_key = (api_key or "").strip() or get_gemini_api_key(allow_keychain=False, allow_op_fallback=True)
+    if not resolved_key:
+        raise ValueError(
+            "No GEMINI_API_KEY found in environment, .env, or 1Password. "
+            "Export GEMINI_API_KEY or pass --api-key / enter interactively."
+        )
+    if sys.platform != "darwin":
+        raise RuntimeError("macOS Keychain storage requires darwin (`security` CLI).")
+
+    sec_bin = find_binary("security", required=True)
+    assert sec_bin is not None
+    acct = account_name or os.environ.get("USER") or "agvs"
+    cmd = [
+        sec_bin,
+        "add-generic-password",
+        "-U",
+        "-a",
+        acct,
+        "-s",
+        service_name,
+        "-w",
+        resolved_key,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to store key in macOS Keychain: {(res.stderr or res.stdout).strip()}")
+    return {
+        "stored": True,
+        "service": service_name,
+        "account": acct,
+        "masked_key": mask_secret(resolved_key),
+    }
 
 
 def get_gemini_voice_id(prefer_1password: bool = False) -> Optional[str]:

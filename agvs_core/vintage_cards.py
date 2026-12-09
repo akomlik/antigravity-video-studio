@@ -758,6 +758,87 @@ def render_flashback_memory_badge(
     return out_png
 
 
+def composite_vintage_corner_stamp(
+    image_or_path: Image.Image | Path,
+    label: str = "AGVS ILLUSTRATED RECONSTRUCTION",
+    out_path: Path | None = None,
+    position: str = "top_right",
+    accent_color: tuple[int, int, int, int] = COLOR_CRIMSON,
+) -> Image.Image | Path:
+    """
+    Composite a subtle, honest Warm Mediterranean Parchment archival/editorial corner stamp
+    (e.g. `AGVS ILLUSTRATED RECONSTRUCTION` or `ARCHIVE · COLORIZED`) directly onto an image
+    without burning long language-specific paragraphs, preserving `universal_4k_remux`.
+    """
+    if isinstance(image_or_path, Image.Image):
+        base_im = image_or_path.convert("RGBA")
+    else:
+        with Image.open(image_or_path) as opened:
+            base_im = opened.convert("RGBA")
+
+    w, h = base_im.size
+    clean_label = strip_unicode_emojis(label).upper().strip() or "AGVS ILLUSTRATED RECONSTRUCTION"
+    scale = max(0.45, min(1.35, w / 3840.0))
+    font_sz = max(16, int(round(28 * scale)))
+    font_stamp = load_apple_font("stamp_typewriter", font_sz, text=clean_label)
+
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    tb = draw.textbbox((0, 0), clean_label, font=font_stamp)
+    tw = tb[2] - tb[0]
+    th = tb[3] - tb[1]
+
+    pad_x = max(18, int(round(34 * scale)))
+    pad_y = max(10, int(round(18 * scale)))
+    dot_r = max(4, int(round(7 * scale)))
+    dot_gap = max(10, int(round(18 * scale)))
+    pill_w = pad_x * 2 + dot_r * 2 + dot_gap + tw
+    pill_h = pad_y * 2 + th
+    margin_x = max(24, int(round(76 * scale)))
+    margin_y = max(24, int(round(72 * scale)))
+
+    pos_norm = (position or "top_right").strip().lower()
+    if pos_norm == "bottom_right":
+        x0 = max(12, w - pill_w - margin_x)
+        y0 = max(12, h - pill_h - margin_y)
+    elif pos_norm == "bottom_left":
+        x0 = margin_x
+        y0 = max(12, h - pill_h - margin_y)
+    elif pos_norm == "top_left":
+        x0 = margin_x
+        y0 = margin_y
+    else:
+        x0 = max(12, w - pill_w - margin_x)
+        y0 = margin_y
+    x1, y1 = x0 + pill_w, y0 + pill_h
+    radius = max(8, int(round(14 * scale)))
+
+    fill_col = (242, 236, 225, 226)  # #F2ECE1 Warm Mediterranean Parchment
+    border_col = (accent_color[0], accent_color[1], accent_color[2], 215)
+    neat_col = (216, 207, 192, 195)
+    draw.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=fill_col, outline=border_col, width=max(2, int(round(3 * scale))))
+    inset = max(3, int(round(5 * scale)))
+    draw.rounded_rectangle([x0 + inset, y0 + inset, x1 - inset, y1 - inset], radius=max(4, radius - 4), outline=neat_col, width=1)
+
+    cy = (y0 + y1) // 2
+    dot_cx = x0 + pad_x + dot_r
+    draw.ellipse([dot_cx - dot_r, cy - dot_r, dot_cx + dot_r, cy + dot_r], fill=accent_color)
+    tx = dot_cx + dot_r + dot_gap
+    ty = y0 + (pill_h - th) // 2 - tb[1]
+    draw.text((tx, ty), clean_label, font=font_stamp, fill=COLOR_ESPRESSO_INK)
+
+    composited = Image.alpha_composite(base_im, overlay)
+    if out_path is not None:
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.suffix.lower() in (".jpg", ".jpeg"):
+            composited.convert("RGB").save(out_path, "JPEG", quality=95, subsampling=0)
+        elif out_path.suffix.lower() in (".tif", ".tiff"):
+            composited.convert("RGB").save(out_path, "TIFF", compression="tiff_lzw")
+        else:
+            composited.save(out_path, "PNG", compress_level=1)
+        return out_path
+    return composited
 
 
 # ---------------------------------------------------------------------------

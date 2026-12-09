@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from PIL import Image
 
-from agvs_core.config import find_binary, get_studio_root
+from agvs_core.config import find_binary, get_gemini_api_key, get_studio_root
 
 try:
     from google import genai
@@ -434,11 +434,12 @@ def process_project_subclips(project_dir: Path, force: bool = False, studio_root
 
     offline_mode = os.environ.get("AGVS_OFFLINE", "").strip() in {"1", "true", "yes"}
     client: Any = None
-    if not offline_mode and genai and os.environ.get("GEMINI_API_KEY"):
+    api_key = get_gemini_api_key(allow_op_fallback=False) if not offline_mode else None
+    if not offline_mode and genai and api_key:
         try:
-            client = genai.Client(http_options={"timeout": 15000})
+            client = genai.Client(api_key=api_key, http_options={"timeout": 15000})
         except Exception:
-            client = genai.Client()
+            client = genai.Client(api_key=api_key)
     else:
         from agvs_core.roadtrip_offline import is_ollama_available
         if not is_ollama_available():
@@ -502,7 +503,7 @@ def ai_creative_cli_main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--output", required=True, help="Output MP4 file path")
     args = parser.parse_args(argv)
 
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = get_gemini_api_key()
     if not api_key or not genai:
         sys.exit("Error: GEMINI_API_KEY and google-genai are required.")
 
