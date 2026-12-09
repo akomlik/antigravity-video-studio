@@ -489,7 +489,9 @@ def build_facebook_promo(
 
     vid_match = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", yt_url)
     short_yt_url = f"https://youtu.be/{vid_match.group(1)}" if vid_match else yt_url
-    clean_strava_title = re.sub(r"\s*\|\s*[^|]+$", "", clean_title).strip()[:100].rstrip(" ·-—,")
+    from agvs_core.strava_intel import clean_strava_title_from_video_title
+
+    clean_strava_title = clean_strava_title_from_video_title(clean_title)
     strava_data = {
         "ride_title": clean_strava_title,
         "prepend_line": f"🎬 4K Video: {short_yt_url}",
@@ -602,6 +604,70 @@ def print_promo_box(promo: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Metadata Generation
 # ---------------------------------------------------------------------------
+MAX_YOUTUBE_MOBILE_TITLE_CHARS = 65
+
+_REGION_RESCUE_TOKENS = (
+    "Palm Springs",
+    "Mallorca",
+    "California",
+    "Палм-Спрінгс",
+    "Палм-Спрингс",
+    "Майорка",
+    "Каліфорнія",
+    "Калифорния",
+)
+
+
+def compact_mobile_video_title(title: str, max_chars: int = MAX_YOUTUBE_MOBILE_TITLE_CHARS) -> str:
+    """
+    Compacts over-long YouTube titles to `<= 65` chars so mobile Home/Browse feeds never cut off
+    with `...`, preserving any ` | <Region>` search anchor and never slicing mid-word.
+    """
+    from agvs_core.strava_intel import _trim_at_word_boundary
+
+    t = (title or "").strip()
+    if len(t) <= max_chars:
+        return t
+
+    t = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·\-–—]\s*", "", t).strip()
+    if len(t) <= max_chars:
+        return t
+
+    region_suffix = ""
+    if " | " in t:
+        head_pipe, tail_pipe = t.rsplit(" | ", 1)
+        if len(tail_pipe.strip()) <= 20:
+            region_suffix = f" | {tail_pipe.strip()}"
+            t = head_pipe.strip()
+
+    if not region_suffix:
+        for reg in _REGION_RESCUE_TOKENS:
+            if reg.lower() in t.lower():
+                for sep in (" — ", " – ", ": "):
+                    if sep in t:
+                        h0, t0 = t.split(sep, 1)
+                        if reg.lower() in t0.lower() and reg.lower() not in h0.lower():
+                            region_suffix = f" | {reg}"
+                            t = h0.strip()
+                        break
+                if region_suffix:
+                    break
+
+    budget = max(20, max_chars - len(region_suffix))
+    if len(t) > budget:
+        for sep in (" — ", " – ", ": ", " · "):
+            if sep in t:
+                cand = t.split(sep, 1)[0].strip().rstrip(" ·-—–,:")
+                if 16 <= len(cand) <= budget:
+                    t = cand
+                    break
+    if len(t) > budget:
+        t = _trim_at_word_boundary(t, budget)
+
+    combined = f"{t}{region_suffix}".strip()
+    return combined if len(combined) <= max_chars else _trim_at_word_boundary(combined, max_chars)
+
+
 def parse_storyboard_thumbnail_cfg(storyboard_text: str) -> dict[str, str]:
     cfg: dict[str, str] = {}
     m_th = re.search(r"thumbnail:\s*\n((?:\s{2,}.*\n?)+)", storyboard_text)
@@ -693,15 +759,15 @@ def generate_project_youtube_metadata(
     m_title_es = re.search(r"\*\s*\*\*(?:Spanish|Title ES|ES).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_title_tr = re.search(r"\*\s*\*\*(?:Turkish|Title TR|TR).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     if m_pri:
-        title_primary = m_pri.group(1).strip()
+        title_primary = compact_mobile_video_title(m_pri.group(1).strip())
     if m_alt1:
         title_alt_1 = m_alt1.group(1).strip()
     if m_arch:
         title_alt_2 = m_arch.group(1).strip()
-    title_ua_parsed = m_title_ua.group(1).strip() if m_title_ua else title_primary
-    title_ru_parsed = m_title_ru.group(1).strip() if m_title_ru else title_primary
-    title_es_parsed = m_title_es.group(1).strip() if m_title_es else title_primary
-    title_tr_parsed = m_title_tr.group(1).strip() if m_title_tr else title_primary
+    title_ua_parsed = compact_mobile_video_title(m_title_ua.group(1).strip()) if m_title_ua else title_primary
+    title_ru_parsed = compact_mobile_video_title(m_title_ru.group(1).strip()) if m_title_ru else title_primary
+    title_es_parsed = compact_mobile_video_title(m_title_es.group(1).strip()) if m_title_es else title_primary
+    title_tr_parsed = compact_mobile_video_title(m_title_tr.group(1).strip()) if m_title_tr else title_primary
 
     m_sum = re.search(r"###\s*(?:Narrative Summary|Controlling Idea)[^\n]*\n(.*?)(?=\n###|\n##|\Z)", storyboard_text, re.DOTALL)
     if m_sum:
@@ -1691,11 +1757,12 @@ def output_facebook_promo_after_publish(meta_path: Path, live_url: str, edition_
                     meta["strava_url"] = s_res["strava_url"]
             if s_aid and live_url and "YOUR_VIDEO" not in live_url:
                 custom_strava_title = ((meta.get("facebook_promo") or {}).get("strava") or {}).get("ride_title")
-                target_strava_title = (
-                    clean_strava_title_from_video_title(meta.get("title", ""))
-                    if not custom_strava_title or len(custom_strava_title) == 62
+                raw_for_strava = (
+                    meta.get("title", "")
+                    if not custom_strava_title or len(custom_strava_title) >= 60
                     else custom_strava_title
                 )
+                target_strava_title = clean_strava_title_from_video_title(raw_for_strava)
                 link_res = prepend_youtube_link_to_strava(
                     video_id_or_url=live_url,
                     activity_id=int(s_aid),

@@ -1184,16 +1184,66 @@ def run_interactive_oauth_setup(
     }
 
 
-def clean_strava_title_from_video_title(video_title: str) -> str:
+MAX_STRAVA_MOBILE_TITLE_CHARS = 52
+
+_TRAILING_STOPWORDS_RE = re.compile(
+    r"\s+(?:&|and|with|in|on|at|for|to|of|from|the|a|an|и|та|з|із|на|в|у|по)$",
+    re.IGNORECASE,
+)
+
+
+def _trim_at_word_boundary(text: str, max_chars: int) -> str:
+    s = text.strip().rstrip(" ·-—–,:")
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars + 1]
+    sp = cut.rfind(" ")
+    out = (cut[:sp] if sp >= 12 else s[:max_chars]).strip().rstrip(" ·-—–,:")
+    while True:
+        cleaned = _TRAILING_STOPWORDS_RE.sub("", out).strip().rstrip(" ·-—–,:")
+        if cleaned == out or len(cleaned) < 12:
+            break
+        out = cleaned
+    return out
+
+
+def clean_strava_title_from_video_title(
+    video_title: str,
+    max_chars: int = MAX_STRAVA_MOBILE_TITLE_CHARS,
+) -> str:
     """
-    Derives a clean, catchy Strava activity title directly from the YouTube video title:
+    Derives a mobile-safe (`<= 52` chars, zero cutoff / zero mid-word slicing) Strava activity
+    title directly from the YouTube video title:
       - Strips any leading `YYYY-MM-DD · ` archive date prefix
-      - Strips trailing ` | <Region>` SEO suffix (e.g. ` | California`, ` | Mallorca`, since
-        Strava already displays city/state right above the title!)
+      - Strips trailing ` | <Region>` SEO suffix and redundant `(10.1 mi)` distance parentheticals
+        (Strava already displays city/state above and exact distance below the title!)
+      - If still over `max_chars`, drops secondary ` — ...` / `: ...` / `, ...` subtitle clauses
+        cleanly at phrase or whole-word boundaries.
     """
-    t = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·\-–]\s*", "", (video_title or "").strip())
+    t = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·\-–—]\s*", "", (video_title or "").strip())
     t = re.sub(r"\s*\|\s*[^|]+$", "", t).strip()
-    return t[:100].rstrip(" ·-—,")
+    t = re.sub(r"\s*\(\d+(?:[.,]\d+)?\s*(?:mi|km|миль|км)[^)]*\)\s*$", "", t, flags=re.IGNORECASE).strip()
+    t = t.rstrip(" ·-—–,:")
+    if len(t) <= max_chars:
+        return t
+
+    for sep in (" — ", " – ", ": ", " · "):
+        if sep in t:
+            head = t.split(sep, 1)[0].strip().rstrip(" ·-—–,:")
+            if 14 <= len(head) <= max_chars:
+                return head
+            if len(head) > max_chars:
+                t = head
+                break
+
+    for sub_sep in (", ", " & "):
+        while len(t) > max_chars and sub_sep in t:
+            cand = t.rsplit(sub_sep, 1)[0].strip().rstrip(" ·-—–,:")
+            if len(cand) < 16:
+                break
+            t = cand
+
+    return _trim_at_word_boundary(t, max_chars)
 
 
 def extract_youtube_video_id(video_id_or_url: str) -> str:

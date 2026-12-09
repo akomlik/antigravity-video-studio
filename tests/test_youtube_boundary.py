@@ -107,3 +107,21 @@ def test_youtube_default_privacy_unlisted_and_storyboard_headline_and_flickr_cat
         assert len(lines) <= 3, f"{opt_key} exceeded 3 lines ({len(lines)} lines): {lines}"
     assert len(promo["options"]["option_1_direct_card"]["post_text"].splitlines()[0]) <= 170
     assert "first_comment" in promo["options"]["option_2_direct_story"]
+
+
+def test_mobile_safe_youtube_and_strava_title_length_ceilings() -> None:
+    from agvs_core.strava_intel import MAX_STRAVA_MOBILE_TITLE_CHARS, clean_strava_title_from_video_title
+    from agvs_core.youtube_pub import MAX_YOUTUBE_MOBILE_TITLE_CHARS, compact_mobile_video_title
+
+    long_raw = "Dialing In My Road Bike Camera Cockpit — Forward Blendr Mount, GPS Remote & 726W Palm Springs Ride"
+    yt_short = compact_mobile_video_title(long_raw)
+    assert len(yt_short) <= MAX_YOUTUBE_MOBILE_TITLE_CHARS
+    assert yt_short == "Dialing In My Road Bike Camera Cockpit | Palm Springs"
+
+    st_short = clean_strava_title_from_video_title(long_raw)
+    assert len(st_short) <= MAX_STRAVA_MOBILE_TITLE_CHARS
+    assert st_short == "Dialing In My Road Bike Camera Cockpit"
+
+    curated_yt = "New Bike Camera Cockpit & GPS Remote | Palm Springs"
+    assert compact_mobile_video_title(curated_yt) == curated_yt
+    assert clean_strava_title_from_video_title(curated_yt) == "New Bike Camera Cockpit & GPS Remote"
