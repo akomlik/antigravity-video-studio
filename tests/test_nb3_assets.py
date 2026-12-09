@@ -23,7 +23,9 @@ from agvs_core.nb3_assets import (
     find_lightroom_nb3_sibling,
     generate_vintage_story_illustration,
     outpaint_still_to_16x9,
+    pad_image_for_exact_aspect,
     restore_archival_photo,
+    unpad_restored_image,
     validate_thinking_level,
 )
 from agvs_core.nb3_cli import install_lightroom_plugin, main as nb3_cli_main
@@ -355,6 +357,40 @@ def test_macos_gui_key_resolution_and_cli_json_contract(
     assert Path(payload["outputs"][0]).exists()
 
 
+def test_non_standard_scan_aspect_padding_prevents_face_stretching() -> None:
+    """
+    Regression test for 855x912 (0.9375) and 777x1020 (0.7618) archival scans:
+    Padding to an exact rational grid (1:1 or 3:4) before NB3 and unpadding fractionally after
+    must preserve an embedded square fiducial at 1:1 aspect ratio with zero horizontal/vertical stretch.
+    """
+    from PIL import ImageDraw
+
+    for src_w, src_h, expected_grid in ((855, 912, "1:1"), (777, 1020, "3:4")):
+        src_im = Image.new("RGB", (src_w, src_h), (40, 40, 40))
+        draw = ImageDraw.Draw(src_im)
+        # Draw an exact 300x300 square fiducial ("face") in the center of the non-standard scan
+        cx, cy = src_w // 2, src_h // 2
+        draw.rectangle([cx - 150, cy - 150, cx + 149, cy + 149], fill=(240, 240, 240))
+
+        padded_im, aspect_label, pad_dims, crop_fracs = pad_image_for_exact_aspect(src_im)
+        assert aspect_label == expected_grid
+
+        # Simulate Nano Banana 3 generating a 2K output at that exact aspect ratio (e.g. 2048x2048 or 1752x2336)
+        sim_api_size = (2048, 2048) if expected_grid == "1:1" else (1752, 2336)
+        sim_gen = padded_im.resize(sim_api_size, Image.Resampling.BILINEAR)
+
+        restored = unpad_restored_image(sim_gen, pad_dims, crop_fracs, (src_w, src_h))
+        assert restored.size == (src_w, src_h)
+
+        # Measure bounding box of bright fiducial square in restored output — must still be ~300x300 (zero stretch!)
+        mask = restored.convert("L").point(lambda p: 255 if p > 150 else 0)
+        bbox = mask.getbbox()
+        assert bbox is not None
+        fid_w = bbox[2] - bbox[0]
+        fid_h = bbox[3] - bbox[1]
+        assert abs(fid_w - 300) <= 2 and abs(fid_h - 300) <= 2, f"Fiducial stretched: {fid_w}x{fid_h} != 300x300"
+
+
 def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -364,8 +400,10 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
     required_lua = (
         "Info.lua",
         "BridgeUtils.lua",
+        "MetadataDefinition.lua",
         "RestoreDialog.lua",
         "RestoreMenuItem.lua",
+        "SyncStackMenuItem.lua",
         "PluginInfoProvider.lua",
     )
     for fname in required_lua:

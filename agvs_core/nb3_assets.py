@@ -10,9 +10,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import math
 import mimetypes
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
 
@@ -54,6 +56,17 @@ SUPPORTED_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
     ("16:9", 16.0 / 9.0),
     ("9:16", 9.0 / 16.0),
     ("21:9", 21.0 / 9.0),
+)
+
+# Exact rational output grids on gemini-nano-banana-3 (zero grid-quantization stretch)
+EXACT_RESTORE_ASPECT_GRIDS: tuple[tuple[str, int, int], ...] = (
+    ("1:1", 1, 1),
+    ("4:3", 4, 3),
+    ("3:4", 3, 4),
+    ("3:2", 3, 2),
+    ("2:3", 2, 3),
+    ("16:9", 16, 9),
+    ("9:16", 9, 16),
 )
 
 WARM_VINTAGE_ILLUSTRATION_STYLE_DIRECTIVE = (
@@ -140,6 +153,88 @@ def closest_aspect_ratio_label(width: int, height: int) -> str:
     return best_label
 
 
+def select_enclosing_aspect_grid(src_w: int, src_h: int) -> tuple[str, int, int, int, int]:
+    """
+    Finds the tightest exact Nano Banana aspect-ratio canvas `(aspect_label, pad_w, pad_h, pad_left, pad_top)`
+    that strictly encloses `(src_w, src_h)` with ZERO cropping and ZERO aspect-ratio rounding error.
+    """
+    if src_w <= 0 or src_h <= 0:
+        return ("4:3", 4, 3, 0, 0)
+
+    best_choice: Optional[tuple[int, str, int, int, int, int]] = None
+    for label, num, den in EXACT_RESTORE_ASPECT_GRIDS:
+        k = max(math.ceil(src_w / float(num)), math.ceil(src_h / float(den)))
+        pad_w = int(k * num)
+        pad_h = int(k * den)
+        area = pad_w * pad_h
+        pad_left = (pad_w - src_w) // 2
+        pad_top = (pad_h - src_h) // 2
+        if best_choice is None or area < best_choice[0]:
+            best_choice = (area, label, pad_w, pad_h, pad_left, pad_top)
+
+    assert best_choice is not None
+    _, label, pad_w, pad_h, pad_left, pad_top = best_choice
+    return (label, pad_w, pad_h, pad_left, pad_top)
+
+
+def pad_image_for_exact_aspect(
+    im: Image.Image,
+) -> tuple[Image.Image, str, tuple[int, int], tuple[float, float, float, float]]:
+    """
+    Pads `im` onto an exact Nano Banana rational aspect-ratio canvas using soft blurred ambient edge fill
+    so input ratio == output ratio to infinite precision (0.00% horizontal/vertical face stretch).
+    Returns `(padded_rgb, aspect_label, (pad_w, pad_h), (fx0, fy0, fx1, fy1))`.
+    """
+    rgb = im.convert("RGB")
+    src_w, src_h = rgb.size
+    aspect_label, pad_w, pad_h, pad_left, pad_top = select_enclosing_aspect_grid(src_w, src_h)
+    if pad_w == src_w and pad_h == src_h:
+        return (rgb, aspect_label, (pad_w, pad_h), (0.0, 0.0, 1.0, 1.0))
+
+    backdrop = rgb.resize((pad_w, pad_h), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=18))
+    backdrop = ImageEnhance.Brightness(backdrop).enhance(0.55)
+    backdrop.paste(rgb, (pad_left, pad_top))
+    fracs = (
+        pad_left / float(pad_w),
+        pad_top / float(pad_h),
+        (pad_left + src_w) / float(pad_w),
+        (pad_top + src_h) / float(pad_h),
+    )
+    return (backdrop, aspect_label, (pad_w, pad_h), fracs)
+
+
+def unpad_restored_image(
+    gen_im: Image.Image,
+    pad_dims: tuple[int, int],
+    crop_fracs: tuple[float, float, float, float],
+    target_dims: tuple[int, int],
+) -> Image.Image:
+    """
+    Extracts the exact inner photograph sub-rectangle from a padded Nano Banana 3 output and scales
+    isotropically to `target_dims` with ZERO anamorphic stretch and ZERO edge cropping.
+    """
+    fx0, fy0, fx1, fy1 = crop_fracs
+    gen_w, gen_h = gen_im.size
+    pad_w, pad_h = pad_dims
+    tgt_w, tgt_h = target_dims
+
+    is_padded = (fx0 > 1e-6) or (fy0 > 1e-6) or (fx1 < 1.0 - 1e-6) or (fy1 < 1.0 - 1e-6)
+    if is_padded and gen_w > 0 and gen_h > 0:
+        gen_ratio = gen_w / float(gen_h)
+        pad_ratio = pad_w / float(max(1, pad_h))
+        tgt_ratio = tgt_w / float(max(1, tgt_h))
+        # Crop fractional padding whenever the returned image matches the requested padded aspect ratio
+        if abs(gen_ratio - pad_ratio) <= abs(gen_ratio - tgt_ratio) + 1e-4:
+            x0 = max(0, min(gen_w - 1, int(round(fx0 * gen_w))))
+            y0 = max(0, min(gen_h - 1, int(round(fy0 * gen_h))))
+            x1 = max(x0 + 1, min(gen_w, int(round(fx1 * gen_w))))
+            y1 = max(y0 + 1, min(gen_h, int(round(fy1 * gen_h))))
+            cropped = gen_im.crop((x0, y0, x1, y1))
+            return cropped.resize(target_dims, Image.Resampling.LANCZOS) if cropped.size != target_dims else cropped
+
+    return gen_im.resize(target_dims, Image.Resampling.LANCZOS) if gen_im.size != target_dims else gen_im.copy()
+
+
 def compute_target_dimensions(
     src_w: int,
     src_h: int,
@@ -147,13 +242,12 @@ def compute_target_dimensions(
 ) -> tuple[int, int]:
     """Computes exact output pixel dimensions preserving the source scan's true aspect ratio."""
     if target_resolution == "match_source" or src_w <= 0 or src_h <= 0:
-        return (max(2, src_w), max(2, src_h))
+        return (max(1, src_w), max(1, src_h))
     target_long_edge = 3840 if target_resolution == "4K" else 2048
     src_long = max(src_w, src_h)
-    # Never downscale a higher-res archival scan when "4K" is selected unless exceeding target_long_edge
     scale = target_long_edge / float(src_long)
-    out_w = max(2, int(round((src_w * scale) / 2.0)) * 2)
-    out_h = max(2, int(round((src_h * scale) / 2.0)) * 2)
+    out_w = max(2, int(round(src_w * scale)))
+    out_h = max(2, int(round(src_h * scale)))
     return (out_w, out_h)
 
 
@@ -359,11 +453,15 @@ def _save_formatted_output(
     *,
     target_dims: Optional[tuple[int, int]] = None,
     output_format: OutputFormat = "jpg",
+    allow_center_crop: bool = True,
 ) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     work = im.copy()
     if target_dims and work.size != target_dims:
-        work = ImageOps.fit(work, target_dims, method=Image.Resampling.LANCZOS)
+        if allow_center_crop:
+            work = ImageOps.fit(work, target_dims, method=Image.Resampling.LANCZOS)
+        else:
+            work = work.resize(target_dims, Image.Resampling.LANCZOS)
 
     exif_obj = Image.Exif()
     exif_obj[0x0131] = NB3_SOFTWARE_TAG  # EXIF Software tag fallback when exiftool is absent
@@ -382,9 +480,9 @@ def copy_archival_exif_metadata(
     software_tag: str = NB3_SOFTWARE_TAG,
 ) -> bool:
     """
-    Copies `DateTimeOriginal`, `CreateDate`, `GPS*`, and `Keywords`/`Subject` tags from `source_meta_path`
-    onto `target_path` via `exiftool -overwrite_original -TagsFromFile` and embeds `Software` tag.
-    Falls back gracefully when `source_meta_path` lacks EXIF or `exiftool` is absent.
+    Copies full archival capture, caption/title, GPS, location, rating/pick, and keyword metadata
+    from `source_meta_path` onto `target_path` via `exiftool -overwrite_original -TagsFromFile`,
+    stripping raw Camera Raw crop/grayscale tags (`-XMP-crs:All=`) so Lightroom does not double-crop.
     """
     exiftool_bin = find_binary("exiftool", required=False)
     if not exiftool_bin or not target_path.exists():
@@ -393,16 +491,47 @@ def copy_archival_exif_metadata(
     if source_meta_path is not None and Path(source_meta_path).exists():
         cmd = [
             exiftool_bin,
+            "-charset",
+            "iptc=UTF8",
+            "-charset",
+            "exif=UTF8",
             "-overwrite_original",
             "-P",
             "-TagsFromFile",
             str(source_meta_path),
+            "-CodedCharacterSet=UTF8",
             "-DateTimeOriginal",
             "-CreateDate",
+            "-ModifyDate",
+            "-DateCreated",
+            "-TimeCreated",
             "-GPS*",
+            "-ImageDescription",
+            "-Description",
+            "-Caption-Abstract",
+            "-Title",
+            "-ObjectName",
+            "-Headline",
             "-Keywords",
             "-Subject",
             "-HierarchicalSubject",
+            "-Creator",
+            "-Artist",
+            "-Copyright",
+            "-Rights",
+            "-UsageTerms",
+            "-Location",
+            "-Sub-location",
+            "-City",
+            "-State",
+            "-Province-State",
+            "-Country",
+            "-Country-PrimaryLocationName",
+            "-Country-PrimaryLocationCode",
+            "-Rating",
+            "-Pick",
+            "-Good",
+            "-XMP-crs:All=",
             "-Orientation=1",
             "-n",
             f"-Software={software_tag}",
@@ -426,49 +555,62 @@ def build_restoration_prompt(
     mode: RestoreMode,
     era_hint: Optional[str] = None,
     candidate_index: int = 0,
+    has_aspect_padding: bool = False,
 ) -> str:
-    """Constructs the period-authentic, face-locked Nano Banana 3 archival restoration prompt."""
+    """Constructs the period-authentic, 1:1 pixel-registered, face-locked Nano Banana 3 archival prompt."""
     era_clause = ""
     if era_hint and era_hint.strip():
         assert_no_private_residence_pii(era_hint, context_label="nb3_era_hint")
         era_clause = f" Historical & subject context: {era_hint.strip()}."
 
+    pad_clause = (
+        " The thin blurred outer margin pads the scan to an exact frame ratio — keep the inner photograph "
+        "at its exact pixel coordinates without shifting, zooming, or reframing."
+        if has_aspect_padding
+        else ""
+    )
+
+    geometry_and_face_lock = (
+        "STRICT 1:1 PIXEL REGISTRATION & FACIAL IDENTITY LOCK: "
+        "Do NOT crop, zoom, reframe, stretch, tilt, or shift any subject or border. "
+        "Do NOT beautify, symmetrize, smooth, age, de-age, or redraw any person's face — preserve every millimeter "
+        "of the original facial proportions, natural asymmetries, eyelid folds, eye spacing, gaze direction, "
+        "nose contour, lip shape, jawline, ears, eyeglasses, and expression 100% identical to the input scan, "
+        "healing ONLY physical white/black dust specks and scratch lines crossing the skin. "
+        "STRICT NON-HALLUCINATION IN SHADOWS: NEVER invent or add new background objects, chalkboards, windows, "
+        "furniture, or scenery inside dark or underexposed background shadows — keep dark backgrounds dark and "
+        "faithful to the original shadow density, faint room patterns, and film grain."
+    )
+
     variation_clause = (
-        f" Subtle authentic film grade variation #{candidate_index + 1} (vary warmth/tonal balance subtly while keeping identity 100% locked)."
+        f" Subtle authentic film color-balance variation #{candidate_index + 1} (vary tonal warmth subtly while keeping facial geometry 100% locked)."
         if candidate_index > 0
         else ""
     )
 
     if mode == "restore_and_colorize":
         return (
-            "Archival 35mm photograph restoration and period-authentic natural colorization. "
-            "Remove all film scanning artifacts including dust, hair, white and black scratches, Newton rings, "
-            "silvering, paper creases, chemical stains, halftone dots, and JPEG compression block noise. "
-            "Apply subtle, period-authentic natural 35mm analog film colorization with realistic muted color balance "
-            "— strictly avoid neon colors, modern digital HDR saturation, or oversaturated skin tones. "
-            "CRITICAL IDENTITY & TEXTURE LOCK: Preserve 100% of every person's exact facial bone structure, "
-            "eye gaze, expressions, eyeglasses, wrinkles, and authentic micro-textures (stone, fabric weave, hair strands, foliage) "
-            "locked frame-accurately to the original scan."
-            f"{era_clause}{variation_clause}"
+            "In-place optical darkroom archival scan clean-up and subtle 35mm analog film colorization. "
+            "Remove physical scanning defects ONLY (dust specks, hair, vertical/diagonal white and black scratches, "
+            "Newton rings, silvering, paper creases, chemical spots, halftone dots, and JPEG block noise). "
+            "Apply believable, subdued period-authentic 35mm color tones — strictly avoid neon hues, HDR contrast, "
+            "or oversaturated skin tones. "
+            f"{geometry_and_face_lock}{pad_clause}{era_clause}{variation_clause}"
         )
     if mode == "restore_only":
         return (
-            "Archival photograph physical artifact restoration ONLY. "
-            "Carefully remove all physical scan blemishes, dust specks, hair, white/black scratches, Newton rings, "
-            "silvering, paper tears/creases, halftone dots, and JPEG block noise while STRICTLY preserving the original "
-            "monochrome black-and-white silver-gelatin tonal palette (or exact original color palette if already a color scan). "
-            "CRITICAL IDENTITY & TEXTURE LOCK: Do NOT colorize monochrome scans, and preserve 100% of human facial structure, "
-            "expressions, eyeglasses, and fine micro-textures (stone, fabric, hair, foliage) locked to the original scan."
-            f"{era_clause}{variation_clause}"
+            "In-place optical darkroom archival scan physical blemish removal ONLY. "
+            "Remove dust specks, hair, white and black scratches, Newton rings, silvering, paper creases, "
+            "and JPEG block noise while STRICTLY preserving the original monochrome black-and-white silver-gelatin "
+            "tonal palette (or original color palette if already a color scan). Do NOT colorize monochrome scans. "
+            f"{geometry_and_face_lock}{pad_clause}{era_clause}{variation_clause}"
         )
     if mode == "colorize_only":
         return (
-            "Natural period-accurate 35mm analog film colorization of this clean black-and-white photograph. "
-            "Apply subtle, believable historical film color tones to skin, clothing, sky, architecture, and foliage "
-            "without neon hues or oversaturated skin tones. "
-            "CRITICAL IDENTITY & TEXTURE LOCK: Keep 100% of every person's facial structure, expressions, eyeglasses, "
-            "lighting contrast, and fine film grain/micro-textures locked to the original image."
-            f"{era_clause}{variation_clause}"
+            "In-place period-accurate 35mm analog film colorization of this black-and-white photograph. "
+            "Apply subtle, realistic historical film colors to skin, clothing, and environment without neon hues "
+            "or oversaturated skin tones. "
+            f"{geometry_and_face_lock}{pad_clause}{era_clause}{variation_clause}"
         )
     raise ValueError(f"Unsupported restoration mode: {mode!r}")
 
@@ -522,56 +664,80 @@ def restore_archival_photo(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     with Image.open(src) as raw_im:
-        upright = ImageOps.exif_transpose(raw_im)
+        upright = ImageOps.exif_transpose(raw_im).convert("RGB")
         src_w, src_h = upright.size
 
-    aspect_label = closest_aspect_ratio_label(src_w, src_h)
+    padded_im, aspect_label, pad_dims, crop_fracs = pad_image_for_exact_aspect(upright)
+    has_padding = pad_dims != (src_w, src_h)
     out_dims = compute_target_dimensions(src_w, src_h, cfg.target_resolution)
     api_size = "2K" if cfg.target_resolution == "2K" else ("4K" if max(out_dims) > 2048 else "2K")
-    res_token = f"{cfg.target_resolution}:{out_dims[0]}x{out_dims[1]}"
+    res_token = f"{cfg.target_resolution}:{out_dims[0]}x{out_dims[1]}:pad{pad_dims[0]}x{pad_dims[1]}"
     src_sha = sha256_file(src)
     ext = "tif" if cfg.output_format == "tif" else "jpg"
     name_tag = naming_suffix_for_operation(mode)
 
     outputs: list[Path] = []
-    for idx in range(cfg.num_candidates):
-        prompt = build_restoration_prompt(mode, era_hint=era_hint, candidate_index=idx)
-        mode_token = mode if idx == 0 else f"{mode}#v{idx + 1}"
-        cache_key = compute_nb3_cache_key(
-            source_file_sha256=src_sha,
-            mode=mode_token,
-            prompt=prompt,
-            aspect_ratio=aspect_label,
-            resolution=res_token,
-        )
-        gen_im, _hit = _generate_or_load_cached_image(
-            cache_key=cache_key,
-            cache_dir=cache_dir,
-            client=client,
-            prompt=prompt,
-            source_image_path=src,
-            aspect_ratio=aspect_label,
-            api_image_size=api_size,
-            thinking_level=cfg.thinking_level,
-        )
+    with tempfile.TemporaryDirectory(prefix="agvs_nb3_pad_") as tmp_pad_dir:
+        api_input_path = src
+        if has_padding:
+            api_input_path = Path(tmp_pad_dir) / f"{src.stem}_padded.png"
+            padded_im.save(api_input_path, "PNG", compress_level=1)
 
-        cand_suffix = f"_v{idx + 1}" if cfg.num_candidates > 1 else ""
-        out_file = dest_dir / f"{orig_stem}{name_tag}{cand_suffix}.{ext}"
-        if apply_archive_badge and mode in ("restore_and_colorize", "colorize_only"):
-            fitted = ImageOps.fit(gen_im, out_dims, method=Image.Resampling.LANCZOS)
-            stamped = composite_vintage_corner_stamp(
-                fitted,
-                label=archive_badge_label,
-                position="top_right",
-                accent_color=COLOR_FOREST_GREEN,
+        for idx in range(cfg.num_candidates):
+            prompt = build_restoration_prompt(
+                mode,
+                era_hint=era_hint,
+                candidate_index=idx,
+                has_aspect_padding=has_padding,
             )
-            assert isinstance(stamped, Image.Image)
-            _save_formatted_output(stamped, out_file, target_dims=out_dims, output_format=cfg.output_format)
-        else:
-            _save_formatted_output(gen_im, out_file, target_dims=out_dims, output_format=cfg.output_format)
+            mode_token = f"{mode}_v2pad" if idx == 0 else f"{mode}_v2pad#v{idx + 1}"
+            cache_key = compute_nb3_cache_key(
+                source_file_sha256=src_sha,
+                mode=mode_token,
+                prompt=prompt,
+                aspect_ratio=aspect_label,
+                resolution=res_token,
+            )
+            gen_im, _hit = _generate_or_load_cached_image(
+                cache_key=cache_key,
+                cache_dir=cache_dir,
+                client=client,
+                prompt=prompt,
+                source_image_path=api_input_path,
+                aspect_ratio=aspect_label,
+                api_image_size=api_size,
+                thinking_level=cfg.thinking_level,
+            )
 
-        copy_archival_exif_metadata(meta_src, out_file)
-        outputs.append(out_file)
+            restored_exact = unpad_restored_image(gen_im, pad_dims, crop_fracs, out_dims)
+            cand_suffix = f"_v{idx + 1}" if cfg.num_candidates > 1 else ""
+            out_file = dest_dir / f"{orig_stem}{name_tag}{cand_suffix}.{ext}"
+            if apply_archive_badge and mode in ("restore_and_colorize", "colorize_only"):
+                stamped = composite_vintage_corner_stamp(
+                    restored_exact,
+                    label=archive_badge_label,
+                    position="top_right",
+                    accent_color=COLOR_FOREST_GREEN,
+                )
+                assert isinstance(stamped, Image.Image)
+                _save_formatted_output(
+                    stamped,
+                    out_file,
+                    target_dims=out_dims,
+                    output_format=cfg.output_format,
+                    allow_center_crop=False,
+                )
+            else:
+                _save_formatted_output(
+                    restored_exact,
+                    out_file,
+                    target_dims=out_dims,
+                    output_format=cfg.output_format,
+                    allow_center_crop=False,
+                )
+
+            copy_archival_exif_metadata(meta_src, out_file)
+            outputs.append(out_file)
 
     return outputs
 

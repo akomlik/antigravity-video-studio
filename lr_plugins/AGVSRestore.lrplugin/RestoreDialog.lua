@@ -18,18 +18,20 @@ function RestoreDialog.present(selectedPhotos)
         props.eraHint = prefs.eraHint or ""
         props.numCandidates = tonumber(prefs.numCandidates) or 1
         props.outputFormat = prefs.outputFormat or "jpg"
-        props.targetResolution = prefs.targetResolution or "4K"
+        props.targetResolution = prefs.targetResolution or "match_source"
+        props.thinkingLevel = prefs.thinkingLevel or "minimal"
         props.stackAbove = (prefs.stackAbove == nil) and true or prefs.stackAbove
         props.copyMetadata = (prefs.copyMetadata == nil) and true or prefs.copyMetadata
+        props.hideOriginalInSmartFolders = (prefs.hideOriginalInSmartFolders == nil) and true or prefs.hideOriginalInSmartFolders
 
         local f = LrView.osFactory()
         local selectionSummary
         if count == 1 then
             local name = selectedPhotos[1]:getFormattedMetadata("fileName") or "1 selected photo"
-            selectionSummary = "Selected Photo: " .. name .. " (Develop adjustments & crop will be applied)"
+            selectionSummary = "Selected Photo: " .. name .. " (1:1 aspect-padded, Develop adjustments & crop applied)"
         else
             selectionSummary = string.format(
-                "Batch Selection: %d photos selected (Develop adjustments & crops will be applied per scan)",
+                "Batch Selection: %d photos selected (1:1 aspect-padded, Develop adjustments & crops applied)",
                 count
             )
         end
@@ -51,7 +53,7 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "Operation:",
-                    width = 145,
+                    width = 155,
                     alignment = "right",
                 },
                 f:popup_menu {
@@ -82,14 +84,14 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "Era / Subject Hint:",
-                    width = 145,
+                    width = 155,
                     alignment = "right",
                 },
                 f:edit_field {
                     value = LrView.bind("eraHint"),
                     width_in_chars = 44,
                     immediate = true,
-                    tooltip = "Optional period or subject context, e.g. '1980s university classmates, natural 35mm film tones'",
+                    tooltip = "Optional period or subject context, e.g. '1975 Soviet home portrait, natural subdued 35mm film tones'",
                 },
             },
 
@@ -97,10 +99,10 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "",
-                    width = 145,
+                    width = 155,
                 },
                 f:static_text {
-                    title = "Optional context (e.g. \"1980s university classmates, natural 35mm film tones\"). Persisted across runs.",
+                    title = "Optional context (e.g. \"1975 Soviet home portrait, natural 35mm film tones\"). Persisted across runs.",
                     font = "<system/small>",
                 },
             },
@@ -109,12 +111,12 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "Candidates per Photo:",
-                    width = 145,
+                    width = 155,
                     alignment = "right",
                 },
                 f:popup_menu {
                     value = LrView.bind("numCandidates"),
-                    width = 240,
+                    width = 270,
                     items = {
                         { title = "1 (Direct Stack)", value = 1 },
                         { title = "2 Candidates", value = 2 },
@@ -127,12 +129,12 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "Output Format:",
-                    width = 145,
+                    width = 155,
                     alignment = "right",
                 },
                 f:popup_menu {
                     value = LrView.bind("outputFormat"),
-                    width = 240,
+                    width = 270,
                     items = {
                         { title = "High-Quality JPEG (95%, compact)", value = "jpg" },
                         { title = "16-bit TIFF", value = "tif" },
@@ -144,16 +146,34 @@ function RestoreDialog.present(selectedPhotos)
                 spacing = f:label_spacing(),
                 f:static_text {
                     title = "Target Resolution:",
-                    width = 145,
+                    width = 155,
                     alignment = "right",
                 },
                 f:popup_menu {
                     value = LrView.bind("targetResolution"),
-                    width = 240,
+                    width = 270,
                     items = {
+                        { title = "Match Source Scan Dimensions (Exact 1:1)", value = "match_source" },
+                        { title = "2K Proportional (2048px long edge)", value = "2K" },
                         { title = "4K Master (3840px long edge)", value = "4K" },
-                        { title = "2K Compact (2048px long edge)", value = "2K" },
-                        { title = "Match Source Scan Dimensions", value = "match_source" },
+                    },
+                },
+            },
+
+            f:row {
+                spacing = f:label_spacing(),
+                f:static_text {
+                    title = "Face / Scene Fidelity:",
+                    width = 155,
+                    alignment = "right",
+                },
+                f:popup_menu {
+                    value = LrView.bind("thinkingLevel"),
+                    width = 270,
+                    items = {
+                        { title = "Strict Optical Lock (minimal thinking — best for faces)", value = "minimal" },
+                        { title = "Balanced Reconstruction (medium thinking)", value = "medium" },
+                        { title = "Deep Damage Repair (high thinking)", value = "high" },
                     },
                 },
             },
@@ -166,8 +186,13 @@ function RestoreDialog.present(selectedPhotos)
             },
 
             f:checkbox {
-                title = "Copy keywords (including Person tags), star rating & active collections",
+                title = "Copy all metadata (Caption, Title, Rating, Pick flag, GPS, Keywords & active collections)",
                 value = LrView.bind("copyMetadata"),
+            },
+
+            f:checkbox {
+                title = "Hide underlying original in Published Smart Folders (set Label=\"stack\" & AGVS Stack Role)",
+                value = LrView.bind("hideOriginalInSmartFolders"),
             },
         }
 
@@ -184,17 +209,21 @@ function RestoreDialog.present(selectedPhotos)
             prefs.numCandidates = props.numCandidates
             prefs.outputFormat = props.outputFormat
             prefs.targetResolution = props.targetResolution
+            prefs.thinkingLevel = props.thinkingLevel
             prefs.stackAbove = props.stackAbove
             prefs.copyMetadata = props.copyMetadata
+            prefs.hideOriginalInSmartFolders = props.hideOriginalInSmartFolders
 
             resultOptions = {
                 operation = props.operation,
                 eraHint = props.eraHint or "",
                 numCandidates = tonumber(props.numCandidates) or 1,
                 outputFormat = props.outputFormat or "jpg",
-                targetResolution = props.targetResolution or "4K",
+                targetResolution = props.targetResolution or "match_source",
+                thinkingLevel = props.thinkingLevel or "minimal",
                 stackAbove = props.stackAbove and true or false,
                 copyMetadata = props.copyMetadata and true or false,
+                hideOriginalInSmartFolders = props.hideOriginalInSmartFolders and true or false,
             }
         end
     end)

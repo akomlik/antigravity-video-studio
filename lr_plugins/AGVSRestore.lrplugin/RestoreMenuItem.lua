@@ -12,6 +12,28 @@ local RestoreDialog = require 'RestoreDialog'
 
 local WRITE_ACCESS_TIMEOUT = { timeout = 30 }
 
+-- All IPTC / descriptive / location text fields supported by LrPhoto:setRawMetadata
+local COPYABLE_TEXT_METADATA_KEYS = {
+    "title",
+    "caption",
+    "headline",
+    "creator",
+    "copyright",
+    "rightsUsageTerms",
+    "copyrightInfoUrl",
+    "creatorUrl",
+    "location",
+    "city",
+    "stateProvince",
+    "country",
+    "isoCountryCode",
+}
+
+local ACCESSIBILITY_METADATA_KEYS = {
+    "altTextAccessibility",
+    "extDescrAccessibility",
+}
+
 local function collectActiveRegularCollections(catalog)
     local activeSources = catalog:getActiveSources() or {}
     local entries = {}
@@ -36,6 +58,35 @@ local function collectActiveRegularCollections(catalog)
         end
     end
     return entries
+end
+
+local function snapshotSourceCatalogMetadata(sourcePhoto)
+    local snap = {
+        rating = sourcePhoto:getRawMetadata("rating"),
+        pickStatus = sourcePhoto:getRawMetadata("pickStatus"),
+        labelText = sourcePhoto:getFormattedMetadata("label") or "",
+        gps = sourcePhoto:getRawMetadata("gps"),
+        gpsAltitude = sourcePhoto:getRawMetadata("gpsAltitude"),
+        keywords = sourcePhoto:getRawMetadata("keywords") or {},
+        textFields = {},
+        accessibilityFields = {},
+    }
+
+    for _, key in ipairs(COPYABLE_TEXT_METADATA_KEYS) do
+        local ok, val = pcall(function() return sourcePhoto:getFormattedMetadata(key) end)
+        if ok and type(val) == "string" and val ~= "" then
+            snap.textFields[key] = val
+        end
+    end
+
+    for _, key in ipairs(ACCESSIBILITY_METADATA_KEYS) do
+        local ok, val = pcall(function() return sourcePhoto:getRawMetadata(key) end)
+        if ok and type(val) == "string" and val ~= "" then
+            snap.accessibilityFields[key] = val
+        end
+    end
+
+    return snap
 end
 
 local function exportDevelopedIntermediate(sourcePhoto, tempDir, outputFormat)
@@ -81,22 +132,16 @@ end
 
 local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, options, activeCollectionEntries)
     local importedCount = 0
-    local rating = nil
-    local colorLabel = nil
-    local keywords = {}
-
-    if options.copyMetadata then
-        rating = sourcePhoto:getRawMetadata("rating")
-        colorLabel = sourcePhoto:getRawMetadata("colorNameForLabel")
-        keywords = sourcePhoto:getRawMetadata("keywords") or {}
-    end
+    local snap = options.copyMetadata and snapshotSourceCatalogMetadata(sourcePhoto) or nil
 
     catalog:withWriteAccessDo("AGVS Restore & Colorize", function()
         local trackingKw = catalog:createKeyword("_AGVS_Restored", {}, false, nil, true)
+        local hiddenOrigKw = catalog:createKeyword("_AGVS_Stacked_Original", {}, false, nil, true)
 
-        -- Iterate in reverse when multiple candidates exist so _v1 lands right on top of sourcePhoto
+        -- Iterate in reverse when multiple candidates exist so _v1 (idx == 1) lands at Position #1 (Top of Stack)
         for idx = #outputPaths, 1, -1 do
             local outPath = outputPaths[idx]
+            local isPrimaryTop = (idx == 1)
             if LrFileUtils.exists(outPath) == "file" then
                 local addedPhoto = catalog:findPhotoByPath(outPath)
                 if not addedPhoto then
@@ -112,26 +157,81 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
                     if trackingKw then
                         addedPhoto:addKeyword(trackingKw)
                     end
-                    if options.copyMetadata then
-                        if rating and rating > 0 then
-                            addedPhoto:setRawMetadata("rating", rating)
+
+                    if options.copyMetadata and snap then
+                        if snap.rating and snap.rating > 0 then
+                            addedPhoto:setRawMetadata("rating", snap.rating)
                         end
-                        if colorLabel and colorLabel ~= "" and colorLabel ~= "grey" then
+                        if snap.pickStatus and snap.pickStatus ~= 0 then
+                            pcall(function() addedPhoto:setRawMetadata("pickStatus", snap.pickStatus) end)
+                        end
+
+                        -- Copy real color/custom label ONLY if non-empty and not "gray"/"grey"/"stack"
+                        local cleanLbl = snap.labelText
+                        local lowerLbl = cleanLbl:lower()
+                        if isPrimaryTop and cleanLbl ~= "" and lowerLbl ~= "gray" and lowerLbl ~= "grey" and lowerLbl ~= "stack" then
+                            pcall(function() addedPhoto:setRawMetadata("label", cleanLbl) end)
+                        else
+                            pcall(function() addedPhoto:setRawMetadata("label", "") end)
+                        end
+
+                        -- Copy Caption, Title, Headline, Creator, Copyright, and IPTC Location
+                        for key, val in pairs(snap.textFields) do
+                            pcall(function() addedPhoto:setRawMetadata(key, val) end)
+                        end
+                        for key, val in pairs(snap.accessibilityFields) do
+                            pcall(function() addedPhoto:setRawMetadata(key, val) end)
+                        end
+
+                        -- Copy catalog GPS & altitude (covers Map-module geotags not yet Cmd+S saved to disk)
+                        if snap.gps and snap.gps.latitude and snap.gps.longitude then
                             pcall(function()
-                                addedPhoto:setRawMetadata("colorNameForLabel", colorLabel)
+                                addedPhoto:setRawMetadata("gps", {
+                                    latitude = snap.gps.latitude,
+                                    longitude = snap.gps.longitude,
+                                })
                             end)
                         end
-                        for _, kw in ipairs(keywords) do
+                        if snap.gpsAltitude ~= nil then
+                            pcall(function() addedPhoto:setRawMetadata("gpsAltitude", snap.gpsAltitude) end)
+                        end
+
+                        -- Copy all keywords (including Person / hierarchy tags)
+                        for _, kw in ipairs(snap.keywords) do
                             addedPhoto:addKeyword(kw)
                         end
+
+                        -- Add to active regular collections
                         for _, colEntry in ipairs(activeCollectionEntries) do
                             if sourcePhoto.localIdentifier and colEntry.memberIds[sourcePhoto.localIdentifier] then
                                 colEntry.collection:addPhotos({ addedPhoto })
                             end
                         end
                     end
+
+                    -- Smart-Folder stack visibility tagging:
+                    -- Position #1 (_v1) is Top of Stack; secondary candidates (_v2, _v3) are underneath
+                    if options.stackAbove and options.hideOriginalInSmartFolders and not isPrimaryTop then
+                        pcall(function() addedPhoto:setRawMetadata("label", "stack") end)
+                        if hiddenOrigKw then addedPhoto:addKeyword(hiddenOrigKw) end
+                        pcall(function() addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "hidden") end)
+                    else
+                        pcall(function() addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "top") end)
+                    end
                 end
             end
+        end
+
+        -- Hide superseded original B&W scan underneath stack from Published Smart Folders (Best-Pics, Last-Year, etc.)
+        if importedCount > 0 and options.stackAbove and options.hideOriginalInSmartFolders then
+            local origLbl = (sourcePhoto:getFormattedMetadata("label") or ""):lower()
+            if origLbl == "" or origLbl == "gray" or origLbl == "grey" then
+                pcall(function() sourcePhoto:setRawMetadata("label", "stack") end)
+            end
+            if hiddenOrigKw then
+                sourcePhoto:addKeyword(hiddenOrigKw)
+            end
+            pcall(function() sourcePhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "hidden") end)
         end
     end, WRITE_ACCESS_TIMEOUT)
 
@@ -205,6 +305,7 @@ LrTasks.startAsyncTask(function()
                     "--candidates", tostring(options.numCandidates),
                     "--format", options.outputFormat,
                     "--resolution", options.targetResolution,
+                    "--thinking-level", options.thinkingLevel or "minimal",
                     "--json",
                 }
                 if options.eraHint and options.eraHint ~= "" then

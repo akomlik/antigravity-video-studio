@@ -6,14 +6,20 @@ return {
     LrPluginName = "AGVS Restore & Colorize (Nano Banana 3)",
     LrPluginInfoUrl = "https://github.com/akomlik/antigravity-video-studio",
 
-    VERSION = { major = 3, minor = 0, revision = 0, build = 1 },
+    VERSION = { major = 3, minor = 0, revision = 1, build = 2 },
 
     LrPluginInfoProvider = "PluginInfoProvider.lua",
+    LrMetadataProvider = "MetadataDefinition.lua",
 
     LrExportMenuItems = {
         {
             title = "AGVS Restore & Colorize (Nano Banana 3)...",
             file = "RestoreMenuItem.lua",
+            enabledWhen = "photosAvailable",
+        },
+        {
+            title = "AGVS Sync Top-of-Stack for Smart Folders",
+            file = "SyncStackMenuItem.lua",
             enabledWhen = "photosAvailable",
         },
     },
