@@ -8,6 +8,7 @@ and Memory Dissolve Composite Engine.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import io
 import math
@@ -478,17 +479,31 @@ def copy_archival_exif_metadata(
     target_path: Path,
     *,
     software_tag: str = NB3_SOFTWARE_TAG,
+    restored_at: Optional[dt.datetime] = None,
 ) -> bool:
     """
-    Copies full archival capture, caption/title, GPS, location, rating/pick, and keyword metadata
-    from `source_meta_path` onto `target_path` via `exiftool -overwrite_original -TagsFromFile`,
-    stripping raw Camera Raw crop/grayscale tags (`-XMP-crs:All=`) so Lightroom does not double-crop.
+    Copies archival capture date (`DateTimeOriginal`), caption/title, GPS, location, rating/pick, and keywords
+    from `source_meta_path` onto `target_path` via `exiftool`, while following Adobe Photoshop's derivative convention:
+      - `XMP-xmpMM:PreservedFileName` = original source filename (populats Lightroom's "Original Filename")
+      - `IFD0:ModifyDate` ("Date Time"), `XMP-xmp:ModifyDate`, `XMP-xmp:MetadataDate` = timestamp of restoration
+      - `Software` & `XMP-xmp:CreatorTool` = `AGVS Nano Banana 3 Restore`
+      - Strips raw Camera Raw crop/grayscale tags (`-XMP-crs:All=`) so Lightroom does not double-crop.
     """
     exiftool_bin = find_binary("exiftool", required=False)
     if not exiftool_bin or not target_path.exists():
         return False
 
+    now_local = (restored_at or dt.datetime.now().astimezone())
+    if now_local.tzinfo is None:
+        now_local = now_local.astimezone()
+    exif_now = now_local.strftime("%Y:%m:%d %H:%M:%S")
+    raw_tz = now_local.strftime("%z") or "+0000"
+    tz_colon = f"{raw_tz[:3]}:{raw_tz[3:]}" if len(raw_tz) == 5 else "+00:00"
+    xmp_now = f"{exif_now}{tz_colon}"
+
     if source_meta_path is not None and Path(source_meta_path).exists():
+        src_p = Path(source_meta_path)
+        orig_filename = src_p.name
         cmd = [
             exiftool_bin,
             "-charset",
@@ -496,15 +511,16 @@ def copy_archival_exif_metadata(
             "-charset",
             "exif=UTF8",
             "-overwrite_original",
-            "-P",
             "-TagsFromFile",
-            str(source_meta_path),
+            str(src_p),
             "-CodedCharacterSet=UTF8",
             "-DateTimeOriginal",
             "-CreateDate",
-            "-ModifyDate",
             "-DateCreated",
             "-TimeCreated",
+            "-XResolution",
+            "-YResolution",
+            "-ResolutionUnit",
             "-GPS*",
             "-ImageDescription",
             "-Description",
@@ -515,9 +531,6 @@ def copy_archival_exif_metadata(
             "-Keywords",
             "-Subject",
             "-HierarchicalSubject",
-            "-Keywords-=_AGVS_Stacked_Original",
-            "-Subject-=_AGVS_Stacked_Original",
-            "-HierarchicalSubject-=_AGVS_Stacked_Original",
             "-Creator",
             "-Artist",
             "-Copyright",
@@ -537,7 +550,20 @@ def copy_archival_exif_metadata(
             "-XMP-crs:All=",
             "-Orientation=1",
             "-n",
+            f"-XMP-xmpMM:PreservedFileName={orig_filename}",
+            f"-IFD0:ModifyDate={exif_now}",
+            f"-XMP-xmp:ModifyDate={xmp_now}",
+            f"-XMP-xmp:MetadataDate={xmp_now}",
             f"-Software={software_tag}",
+            f"-XMP-xmp:CreatorTool={software_tag}",
+            str(target_path),
+            "-execute",
+            "-charset",
+            "iptc=UTF8",
+            "-overwrite_original",
+            "-Keywords-=_AGVS_Stacked_Original",
+            "-Subject-=_AGVS_Stacked_Original",
+            "-HierarchicalSubject-=_AGVS_Stacked_Original",
             str(target_path),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -547,7 +573,11 @@ def copy_archival_exif_metadata(
     fallback_cmd = [
         exiftool_bin,
         "-overwrite_original",
+        f"-IFD0:ModifyDate={exif_now}",
+        f"-XMP-xmp:ModifyDate={xmp_now}",
+        f"-XMP-xmp:MetadataDate={xmp_now}",
         f"-Software={software_tag}",
+        f"-XMP-xmp:CreatorTool={software_tag}",
         str(target_path),
     ]
     res_fb = subprocess.run(fallback_cmd, capture_output=True, text=True, check=False)

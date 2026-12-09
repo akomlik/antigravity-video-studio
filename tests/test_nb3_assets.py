@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from agvs_core import config as agvs_config
 from agvs_core.nb3_assets import (
     NB3RequestConfig,
+    copy_archival_exif_metadata,
     find_lightroom_nb3_sibling,
     generate_vintage_story_illustration,
     outpaint_still_to_16x9,
@@ -389,6 +390,53 @@ def test_non_standard_scan_aspect_padding_prevents_face_stretching() -> None:
         fid_w = bbox[2] - bbox[0]
         fid_h = bbox[3] - bbox[1]
         assert abs(fid_w - 300) <= 2 and abs(fid_h - 300) <= 2, f"Fiducial stretched: {fid_w}x{fid_h} != 300x300"
+
+
+def test_exif_preserved_filename_and_restoration_modify_date(tmp_path: Path) -> None:
+    import datetime as dt
+
+    exiftool_bin = agvs_config.find_binary("exiftool", required=False)
+    if not exiftool_bin:
+        pytest.skip("exiftool not installed")
+
+    orig = _make_sample_jpg(tmp_path / "76xx-05.jpg", size=(80, 90))
+    derived = _make_sample_jpg(tmp_path / "76xx-05_NB3_Color.jpg", size=(80, 90))
+    subprocess.run(
+        [
+            exiftool_bin,
+            "-overwrite_original",
+            "-DateTimeOriginal=1975:03:08 00:14:34",
+            "-Keywords=_AGVS_Stacked_Original",
+            "-Keywords=institute-40",
+            str(orig),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    fixed_now = dt.datetime(2026, 12, 9, 13, 21, 0, tzinfo=dt.timezone(dt.timedelta(hours=-8)))
+    assert copy_archival_exif_metadata(orig, derived, restored_at=fixed_now) is True
+
+    raw = subprocess.check_output(
+        [
+            exiftool_bin,
+            "-j",
+            "-PreservedFileName",
+            "-DateTimeOriginal",
+            "-IFD0:ModifyDate",
+            "-Keywords",
+            str(derived),
+        ],
+        text=True,
+    )
+    meta = json.loads(raw)[0]
+    assert meta.get("PreservedFileName") == "76xx-05.jpg"
+    assert meta.get("DateTimeOriginal") == "1975:03:08 00:14:34"
+    assert meta.get("ModifyDate") == "2026:12:09 13:21:00"
+    kws = meta.get("Keywords")
+    kw_list = kws if isinstance(kws, list) else ([kws] if kws else [])
+    assert "institute-40" in kw_list
+    assert "_AGVS_Stacked_Original" not in kw_list
 
 
 def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
