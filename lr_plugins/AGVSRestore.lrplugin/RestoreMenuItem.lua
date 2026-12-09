@@ -34,6 +34,12 @@ local ACCESSIBILITY_METADATA_KEYS = {
     "extDescrAccessibility",
 }
 
+-- Internal stack-management keywords that belong ONLY on superseded originals, never copied to restored outputs
+local EXCLUDED_SOURCE_KEYWORDS = {
+    ["_agvs_stacked_original"] = true,
+    ["_agvs_restored"] = true,
+}
+
 local function collectActiveRegularCollections(catalog)
     local activeSources = catalog:getActiveSources() or {}
     local entries = {}
@@ -61,13 +67,23 @@ local function collectActiveRegularCollections(catalog)
 end
 
 local function snapshotSourceCatalogMetadata(sourcePhoto)
+    local rawKeywords = sourcePhoto:getRawMetadata("keywords") or {}
+    local cleanKeywords = {}
+    for _, kw in ipairs(rawKeywords) do
+        local okName, kwName = pcall(function() return kw:getName() end)
+        local folded = (okName and type(kwName) == "string") and kwName:lower() or ""
+        if not EXCLUDED_SOURCE_KEYWORDS[folded] then
+            cleanKeywords[#cleanKeywords + 1] = kw
+        end
+    end
+
     local snap = {
         rating = sourcePhoto:getRawMetadata("rating"),
         pickStatus = sourcePhoto:getRawMetadata("pickStatus"),
         labelText = sourcePhoto:getFormattedMetadata("label") or "",
         gps = sourcePhoto:getRawMetadata("gps"),
         gpsAltitude = sourcePhoto:getRawMetadata("gpsAltitude"),
-        keywords = sourcePhoto:getRawMetadata("keywords") or {},
+        keywords = cleanKeywords,
         textFields = {},
         accessibilityFields = {},
     }
@@ -210,12 +226,16 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
                     end
 
                     -- Smart-Folder stack visibility tagging:
-                    -- Position #1 (_v1) is Top of Stack; secondary candidates (_v2, _v3) are underneath
+                    -- Position #1 (_v1) is Top of Stack and must NEVER carry _AGVS_Stacked_Original;
+                    -- secondary candidates (_v2, _v3) are underneath.
                     if options.stackAbove and options.hideOriginalInSmartFolders and not isPrimaryTop then
                         pcall(function() addedPhoto:setRawMetadata("label", "stack") end)
                         if hiddenOrigKw then addedPhoto:addKeyword(hiddenOrigKw) end
                         pcall(function() addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "hidden") end)
                     else
+                        if hiddenOrigKw then
+                            pcall(function() addedPhoto:removeKeyword(hiddenOrigKw) end)
+                        end
                         pcall(function() addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "top") end)
                     end
                 end

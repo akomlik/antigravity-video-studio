@@ -425,6 +425,10 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
         assert bad not in pyproject_txt, f"Forbidden hardcoded path {bad!r} in pyproject.toml"
     assert 'agvs-nb3 = "agvs_core.nb3_cli:main"' in pyproject_txt
 
+    restore_menu_txt = (plugin_dir / "RestoreMenuItem.lua").read_text(encoding="utf-8")
+    assert '["_agvs_stacked_original"] = true' in restore_menu_txt
+    assert "addedPhoto:removeKeyword(hiddenOrigKw)" in restore_menu_txt
+
     # Verify idempotent installer in isolated temp Modules directory
     fake_bridge = tmp_path / "lr_plugin_bridge.json"
     monkeypatch.setattr("agvs_core.nb3_cli.get_local_lr_plugin_bridge_file", lambda: fake_bridge)
