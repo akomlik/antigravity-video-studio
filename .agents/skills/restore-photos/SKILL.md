@@ -12,8 +12,10 @@ Use this skill whenever Alexander wants to:
 3. Audition 2–3 **AGVS Warm Vintage Editorial Illustrations / Cutaway Infographics** for narrated off-camera story beats (`AGVS ILLUSTRATED RECONSTRUCTION`) without burning English-only paragraphs into pixels (preserving `0.2s` lossless `universal_4k_remux`).
 4. Install, verify, or configure the native Adobe Lightroom Classic plugin (`AGVSRestore.lrplugin`) and macOS Keychain API authentication (`agvs-restore store-key`).
 
-> **Model-Agnostic Configuration (`studio.conf`):**
-> The active AI image engine is configured centrally in [`studio.conf`](../../../studio.conf) under `"models": {"image_restore": "..."}` (or `$AGVS_IMAGE_MODEL_ID`). Output derivatives use generic Photoshop-style sequential naming (`<OrigStem>-01.jpg`, `<OrigStem>-02.jpg`, or `<OrigStem>-49.jpg` if `-48` already exists) while recording `Original Filename` (`XMP-xmpMM:PreservedFileName`) and dynamic `Software="AGVS Restore (<model_id>)"`. Upgrading to future model generations requires only updating `studio.conf`.
+> **Model-Agnostic Configuration & Full Reference Guide:**
+> - Full architecture, Lightroom Classic setup, Smart-Folder stack rules, and timeline spec guide: [`docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md`](../../../docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md).
+> - Active AI image engine is configured centrally in [`studio.conf`](../../../studio.conf) under `"models": {"image_restore": "..."}` (or `$AGVS_IMAGE_MODEL_ID`).
+> - Output derivatives use generic Photoshop-style sequential naming (`<OrigStem>-01.jpg`, `<OrigStem>-02.jpg`, or `<OrigStem>-49.jpg` if `-48` already exists; 2nd-generation restores trace back to the root scan), pad/unpad non-standard darkroom crops for `0.00%` face stretch, record `XMP-xmpMM:PreservedFileName` + `Original Source File` (`EXIF and IPTC (AGVS)` Metadata panel preset) + `ModifyDate` (`Date Time`) + dynamic `Software="AGVS Restore (<model_id>)"`, and automatically hide underlying `Position 2..N` stack originals from Published Smart Folders (`Label = "stack"` + `_AGVS_Stacked_Original`; retroactive sync via `File -> Plug-in Extras -> AGVS Sync Top-of-Stack for Smart Folders`).
 
 ## Core Commands (`agvs-restore`)
 

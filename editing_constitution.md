@@ -475,6 +475,20 @@ No human editor wants to proofread hundreds of rows of numerical timecodes in a 
 - **Non-Workout & Cinema-Craft Course Videos (`style: "course"` in `agvs_core.bookends`):**
     - In filmmaking craft exercises (`Simon Horrocks — 9 Day Course`), sightseeing walks, and social/party videos, **omit all workout numbers** (`mi`/`km`, elevation gain, Strava telemetry links) and **omit `V4` GPX corner maps**—using GPX strictly behind the scenes for reverse-geocoding landmarks, paired with topic/locality-matched bookends (`03_Style_Presets/assets/simon_horrocks_9day_course_cover.jpg`).
 
+### ARTICLE XXII: ARCHIVAL PHOTO RESTORATION, MEMORY DISSOLVE, 2.5D LIVING PARALLAX, CONCEPTUAL STORY ILLUSTRATIONS & LIGHTROOM STACK HYGIENE LAW
+
+- **Model-Agnostic Restoration Engine (`studio.conf -> models.image_restore` & `agvs_core.photo_restore`):**
+    - Never hardcode specific image-model generation tags (`NB3`, `NB4`) or operation suffixes (`_Color`, `_Restored`) into output filenames, Lightroom UI strings, or `timeline_spec.json` keys. Configure the active engine centrally in `studio.conf` (`"models": {"image_restore": "..."}`) and stamp provenance dynamically into EXIF `Software` / `XMP:CreatorTool` (`"AGVS Restore (<model_id>)"`).
+- **Strict Optical Proportion & Face-Identity Lock (`0.00%` Stretch on Arbitrary Darkroom Crops):**
+    - Archival scans with non-standard aspect ratios (e.g., `855x912`, `777x1020`, `703x908`) MUST be padded via `pad_image_for_exact_aspect` onto an enclosing exact rational grid (`1:1`, `4:3`, `3:4`, `3:2`, `2:3`, `16:9`, `9:16`) prior to AI restoration and fractionally unpadded afterward (`unpad_restored_image`) so human faces are never stretched horizontally or vertically.
+    - Never invent synthetic AI lip-sync or fake photorealistic B-roll of real people; `living_parallax` clips are strictly capped at `<= 3%` subtle 2.5D depth camera drift + 35mm film grain.
+- **Photoshop-Compatible Derivative Naming, Metadata Lineage & Lightroom Smart-Folder Stack Hygiene (`AGVSRestore.lrplugin`):**
+    - Derivatives allocate sequential filenames `<OrigStem>-NN.<ext>` (`76xx-03-01.jpg`, `76xx-03-02.jpg`; 2nd-generation restores trace back to the root scan via `XMP-xmpMM:PreservedFileName`), set EXIF/XMP `ModifyDate` (`Date Time`) to the restoration timestamp, preserve `DateTimeOriginal`, UTF-8 `Caption`/`Title`, `Rating`, `Pick`, `GPS`, `Location`, and `Keywords` (excluding `_AGVS_Stacked_Original`), and populate `Original Source File` (`agvsOriginalFilename`) in the `EXIF and IPTC (AGVS)` Metadata panel view.
+    - Restored primary photos stack **above** the original (`Position #1`) with clean labels, while underlying stack members (`Position 2..N`) receive `Label = "stack"`, `_AGVS_Stacked_Original`, and `AGVS Stack Role = Underneath` so Published Smart Folders (`Label Text != "stack"`) publish only the top-of-stack master.
+- **Signature AGVS `"memory_dissolve"` & Warm Vintage Conceptual Story Illustrations (`timeline_spec.json`):**
+    - For emotional historical flashbacks (`1975+` school scans, `1977+` B&W film era, `1980–1984` university classmates), prefer `"archival_treatment": "memory_dissolve"`, holding the original B&W scan for `~30%` (`1.0s–1.3s`) before cross-dissolving (`1.0s`) into the restored `<Stem>-NN` sibling under continuous unified Ken Burns motion (reusing Lightroom-restored siblings on disk with zero extra API calls).
+    - For narrated off-camera anecdotes lacking camera footage, use `"conceptual_illustration"` in the AGVS Warm Vintage Editorial palette (`#F2ECE1` parchment, `#231F1D` espresso ink, `#B83A2A` crimson, `#2D6A4F` forest green) stamped with `AGVS ILLUSTRATED RECONSTRUCTION` and zero burned-in English paragraphs so `0.2s` lossless `universal_4k_remux` (`_RU.mp4`, `_UA.mp4`) remains universal.
+
 
 
 

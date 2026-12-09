@@ -205,7 +205,8 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | Folder / File | Location | Purpose |
 | :--- | :--- | :--- |
 | **Workspace Root & Core Package** | `./` & `./agvs_core/` | `pyproject.toml`, `studio.conf`, `agvs_core/` (schemas, ingest, GPX, audio DSP, vintage cards, bookends, timeline builder, YouTube/Flickr pub, Cockpit `services/`), and `tests/` (`< 15s` golden regression suite). |
-| **Agent Skills (Thin CLI Shims)** | `.agents/skills/` | All 9 slash-command skills (`storyboard`, `build-timeline`, `publish-youtube`, `publish-flickr`, `find-music`, `swap-music`, `ingest-media`, `interview-brain`, `relink-archive`) backed by `< 40`-line CLI shims over `agvs_core`. |
+| **Agent Skills (Thin CLI Shims)** | `.agents/skills/` | All 13 slash-command skills (`storyboard`, `build-timeline`, `publish-youtube`, `publish-flickr`, `restore-photos`, `lr-organize`, `clone-graphic-style`, `roadtrip`, `find-music`, `swap-music`, `ingest-media`, `interview-brain`, `relink-archive`) backed by `<= 40`-line CLI shims over `agvs_core`. |
+| **Native Lightroom Classic Plugin** | `lr_plugins/AGVSRestore.lrplugin/` | Native Lua plugin (`AGVS Restore & Colorize` + `AGVS Sync Top-of-Stack for Smart Folders` + `EXIF and IPTC (AGVS)` tagset), installed locally via `./.venv/bin/agvs-restore install-lr-plugin`. |
 | **Voice Cloning & Consent** | `03_Audio_Library/00_Voice_Cloning/` | Reference speech & mandatory spoken consent staging ([`README.md`](./03_Audio_Library/00_Voice_Cloning/README.md) guide for 1Password `$GEMINI_VOICE_ID` setup). |
 | **Voice Profile** | `03_Audio_Library/03_Voice_Profile/` | Reference voice audio & local cache (resolving `$GEMINI_VOICE_ID` from inherited environment). |
 | **Curated Music Pool** | `03_Audio_Library/01_Curated_BGM/` | Zero-claim royalty-free default music (`[BPM]_[Mood]_[TrackName]_[Artist].mp3`). |
@@ -228,6 +229,30 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | **`/ingest-media <path>`** | Pre-Proc | Standalone media pre-processor (`ranger-sync`, `.HEIC` $\rightarrow$ `.jpg`, `.proxies/`, GPX sync). |
 | **`/interview-brain [topic]`** | Harvest | Interactive Q&A session to enrich `my_digital_brain.md` (`1977+ B&W`, `1980–1984 University`, Mallorca/California cycling). |
 | **`/relink-archive <path>`** | Archive | Rewrites media paths in `.fcproj` & `project_manifest.json` when moving folders between `~/Movies/` and `/Volumes/Crucial-4T/Movies/`. |
+| **`/restore-photos [args]`** | Archival & LR | Restores/colorizes archival B&W scans (`<Stem>-NN.jpg`), outpaints `16:9` 4K hero frames, renders 2.5D parallax clips, auditions Warm Vintage story illustrations, and manages Lightroom Classic `AGVSRestore.lrplugin` (`agvs-restore`). |
+| **`/lr-organize`** | Catalog | Read-only SQLite audit + live `lightroom` MCP consolidation for duplicate keywords, Face-recognition person tags, and bilingual hierarchies. |
+| **`/clone-graphic-style`** | Graphics | Reverse-engineers broadcast graphic design tokens from screenshots/YouTube frames into `03_Style_Presets/*.json` for 30fps ProRes 4444 `V2` overlays. |
+| **`/roadtrip`** | Offline | Offline M5 Metal `whisper.cpp` EN/RU/UA transcription, Ollama `gemma3:12b` storyboard drafting, Esri GPX tile pre-caching, and verified YT+Flickr export cleanup. |
+
+---
+
+## 6a. Archival Photo Restoration, Warm Vintage Story Illustrations & Lightroom Classic Plugin (`agvs-restore`)
+
+Full architecture & Lightroom Classic guide: [**`docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md`**](./docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md)
+
+1. **Model-Agnostic Configuration (`studio.conf`):** Active image restoration engine is configured centrally under `"models": {"image_restore": "gemini-nano-banana-3"}` in [`studio.conf`](./studio.conf) (future-proofed so upgrading to next-gen models requires zero code or filename changes).
+2. **Zero Face Stretch on Non-Standard Scans:** Automatically pads arbitrary darkroom crops (`855x912`, `777x1020`, `703x908`) onto an exact enclosing rational grid before restoration and fractionally unpads afterward (`0.00%` horizontal/vertical distortion).
+3. **Native Lightroom Classic Plugin (`AGVSRestore.lrplugin`):**
+   ```bash
+   ./.venv/bin/agvs-restore install-lr-plugin
+   ./.venv/bin/agvs-restore store-key
+   ./.venv/bin/agvs-restore doctor
+   ```
+   - Adds **`File -> Plug-in Extras -> AGVS Restore & Colorize...`** and **`AGVS Sync Top-of-Stack for Smart Folders`**.
+   - Produces Photoshop-style sequential `<OrigStem>-01.jpg` / `-02.jpg` derivatives stacked **on top** of the original (`Position #1`), preserves UTF-8 `Caption`, `Title`, `Rating`, `Pick`, `GPS`, `Location`, `Collections`, and `Keywords` (excluding `_AGVS_Stacked_Original`), hides underlying `Position 2..N` stack members from Published Smart Folders (`Label = "stack"`), and provides the **`EXIF and IPTC (AGVS)`** Metadata panel preset displaying **`Original Source File`** right under `File Name`.
+4. **Declarative AGVS v3.0 Timeline Integration (`timeline_spec.json`):**
+   - `"archival_treatment"`: `"none"` | `"memory_dissolve"` (zero-API reuse of Lightroom `<Stem>-NN` siblings, holding B&W for `~30%` then `1.0s` cross-dissolving into color under unified Ken Burns motion) | `"restored_color"` | `"restored_bw"` | `"living_parallax"` (`4K 30fps` `<= 3%` depth drift).
+   - `"outpaint_16x9": true` and `"conceptual_illustration"` (Warm Vintage editorial cutaway cards stamped `AGVS ILLUSTRATED RECONSTRUCTION` with zero English-only paragraph text, preserving `0.2s` lossless `universal_4k_remux`).
 
 ---
 
