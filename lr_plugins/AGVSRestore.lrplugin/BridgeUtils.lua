@@ -216,8 +216,11 @@ function BridgeUtils.resolveCliBinary()
         local ok, raw = pcall(LrFileUtils.readFile, bridgeJsonPath)
         if ok and raw then
             local parsed, _ = BridgeUtils.decodeJson(raw)
-            if parsed and parsed.agvs_nb3_bin and LrFileUtils.exists(parsed.agvs_nb3_bin) == "file" then
-                return parsed.agvs_nb3_bin
+            if parsed then
+                local cand = parsed.agvs_restore_bin or parsed.agvs_nb3_bin
+                if cand and LrFileUtils.exists(cand) == "file" then
+                    return cand
+                end
             end
         end
     end
@@ -228,19 +231,25 @@ function BridgeUtils.resolveCliBinary()
         if lrPluginsDir then
             local repoRoot = LrPathUtils.parent(lrPluginsDir)
             if repoRoot then
-                local venvCli = LrPathUtils.child(LrPathUtils.child(LrPathUtils.child(repoRoot, ".venv"), "bin"), "agvs-nb3")
-                if LrFileUtils.exists(venvCli) == "file" then
-                    return venvCli
+                local venvBin = LrPathUtils.child(LrPathUtils.child(repoRoot, ".venv"), "bin")
+                for _, binName in ipairs({ "agvs-restore", "agvs-nb3" }) do
+                    local venvCli = LrPathUtils.child(venvBin, binName)
+                    if LrFileUtils.exists(venvCli) == "file" then
+                        return venvCli
+                    end
                 end
             end
         end
     end
 
-    -- 3. Check ~/.local/bin/agvs-nb3
+    -- 3. Check ~/.local/bin/agvs-restore (or agvs-nb3)
     local home = LrPathUtils.getStandardFilePath("home")
-    local localBin = LrPathUtils.child(LrPathUtils.child(LrPathUtils.child(home, ".local"), "bin"), "agvs-nb3")
-    if LrFileUtils.exists(localBin) == "file" then
-        return localBin
+    local localBinDir = LrPathUtils.child(LrPathUtils.child(home, ".local"), "bin")
+    for _, binName in ipairs({ "agvs-restore", "agvs-nb3" }) do
+        local localBin = LrPathUtils.child(localBinDir, binName)
+        if LrFileUtils.exists(localBin) == "file" then
+            return localBin
+        end
     end
 
     return nil
@@ -249,7 +258,7 @@ end
 function BridgeUtils.makeTempWorkDir()
     local baseTemp = LrPathUtils.getStandardFilePath("temp")
     local uid = LrUUID.generateUUID():gsub("-", "")
-    local dir = LrPathUtils.child(baseTemp, "agvs_nb3_" .. uid)
+    local dir = LrPathUtils.child(baseTemp, "agvs_restore_" .. uid)
     LrFileUtils.createAllDirectories(dir)
     return dir
 end
@@ -257,7 +266,7 @@ end
 function BridgeUtils.runCliJson(argsList)
     local cliBin = BridgeUtils.resolveCliBinary()
     if not cliBin then
-        return nil, "Could not locate agvs-nb3 binary. Run 'agvs-nb3 install-lr-plugin' in your studio terminal or set the CLI path in Plug-in Manager."
+        return nil, "Could not locate agvs-restore binary. Run 'agvs-restore install-lr-plugin' in your studio terminal or set the CLI path in Plug-in Manager."
     end
 
     local workDir = BridgeUtils.makeTempWorkDir()

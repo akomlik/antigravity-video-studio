@@ -154,7 +154,13 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
         local trackingKw = catalog:createKeyword("_AGVS_Restored", {}, false, nil, true)
         local hiddenOrigKw = catalog:createKeyword("_AGVS_Stacked_Original", {}, false, nil, true)
 
-        -- Iterate in reverse when multiple candidates exist so _v1 (idx == 1) lands at Position #1 (Top of Stack)
+        -- Always stack above the current top-of-stack photo so new attempts (-02, -03) land at Position #1
+        local stackAnchor = sourcePhoto
+        if options.stackAbove and sourcePhoto:getRawMetadata("isInStackInFolder") then
+            stackAnchor = sourcePhoto:getRawMetadata("topOfStackInFolderContainingPhoto") or sourcePhoto
+        end
+
+        -- Iterate in reverse when multiple candidates exist so first candidate (idx == 1) lands at Position #1 (Top of Stack)
         for idx = #outputPaths, 1, -1 do
             local outPath = outputPaths[idx]
             local isPrimaryTop = (idx == 1)
@@ -162,7 +168,10 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
                 local addedPhoto = catalog:findPhotoByPath(outPath)
                 if not addedPhoto then
                     if options.stackAbove then
-                        addedPhoto = catalog:addPhoto(outPath, sourcePhoto, "above")
+                        addedPhoto = catalog:addPhoto(outPath, stackAnchor, "above")
+                        if addedPhoto then
+                            stackAnchor = addedPhoto
+                        end
                     else
                         addedPhoto = catalog:addPhoto(outPath)
                     end
@@ -242,16 +251,24 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
             end
         end
 
-        -- Hide superseded original B&W scan underneath stack from Published Smart Folders (Best-Pics, Last-Year, etc.)
+        -- Hide ALL underlying stack members (Position 2..N: original scan + older attempts) from Published Smart Folders
         if importedCount > 0 and options.stackAbove and options.hideOriginalInSmartFolders then
-            local origLbl = (sourcePhoto:getFormattedMetadata("label") or ""):lower()
-            if origLbl == "" or origLbl == "gray" or origLbl == "grey" then
-                pcall(function() sourcePhoto:setRawMetadata("label", "stack") end)
+            local members = stackAnchor:getRawMetadata("stackInFolderMembers") or { sourcePhoto }
+            for _, member in ipairs(members) do
+                local pos = member:getRawMetadata("stackPositionInFolder") or 1
+                if pos > 1 or member.localIdentifier == sourcePhoto.localIdentifier then
+                    if member.localIdentifier ~= stackAnchor.localIdentifier then
+                        local curLbl = (member:getFormattedMetadata("label") or ""):lower()
+                        if curLbl == "" or curLbl == "gray" or curLbl == "grey" then
+                            pcall(function() member:setRawMetadata("label", "stack") end)
+                        end
+                        if hiddenOrigKw then
+                            member:addKeyword(hiddenOrigKw)
+                        end
+                        pcall(function() member:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "hidden") end)
+                    end
+                end
             end
-            if hiddenOrigKw then
-                sourcePhoto:addKeyword(hiddenOrigKw)
-            end
-            pcall(function() sourcePhoto:setPropertyForPlugin(_PLUGIN, "agvsStackRole", "hidden") end)
         end
     end, WRITE_ACCESS_TIMEOUT)
 
@@ -273,8 +290,8 @@ LrTasks.startAsyncTask(function()
     local cliBin = BridgeUtils.resolveCliBinary()
     if not cliBin then
         LrDialogs.showError(
-            "AGVS Nano Banana 3 CLI Not Found\n\n" ..
-            "Run 'agvs-nb3 install-lr-plugin' once in your Antigravity Video Studio terminal, " ..
+            "AGVS Restore CLI Not Found\n\n" ..
+            "Run 'agvs-restore install-lr-plugin' once in your Antigravity Video Studio terminal, " ..
             "or verify the CLI path in File -> Plug-in Manager."
         )
         return
@@ -293,7 +310,7 @@ LrTasks.startAsyncTask(function()
     local errors = {}
 
     local progressScope = LrProgressScope {
-        title = "AGVS Nano Banana 3 Restore",
+        title = "AGVS Archival Restore",
     }
 
     for i, sourcePhoto in ipairs(targetPhotos) do
@@ -303,7 +320,7 @@ LrTasks.startAsyncTask(function()
 
         local rawPath = sourcePhoto:getRawMetadata("path")
         local fileName = sourcePhoto:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath or "") or tostring(i)
-        progressScope:setCaption(string.format("AGVS Nano Banana 3: Restoring photo %d of %d (%s)...", i, total, fileName))
+        progressScope:setCaption(string.format("AGVS Restore: Processing photo %d of %d (%s)...", i, total, fileName))
         progressScope:setPortionComplete(i - 1, total)
 
         if not rawPath or LrFileUtils.exists(rawPath) ~= "file" then

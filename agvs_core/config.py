@@ -17,7 +17,8 @@ from typing import Any, Optional, Union
 
 _FORBIDDEN_ABS_PREFIXES = ("/" + "Users/", "/" + "Volumes/", "/private/" + "var/folders/")
 
-NB3_MODEL_ID = "gemini-nano-banana-3"
+DEFAULT_IMAGE_RESTORE_MODEL_ID = "gemini-nano-banana-3"
+NB3_MODEL_ID = DEFAULT_IMAGE_RESTORE_MODEL_ID  # Backward-compatible alias
 KEYCHAIN_GEMINI_API_KEY_SERVICE = "AGVS_GEMINI_API_KEY"
 
 
@@ -69,6 +70,9 @@ def load_config() -> dict:
             "voice_profile_dir": "03_Audio_Library/03_Voice_Profile",
             "archive_indexes_dir": "00_Archive_Indexes",
         },
+        "models": {
+            "image_restore": DEFAULT_IMAGE_RESTORE_MODEL_ID,
+        },
     }
 
     if conf_path:
@@ -78,6 +82,8 @@ def load_config() -> dict:
                 defaults["storage"].update(user_conf["storage"])
             if "catalogs" in user_conf:
                 defaults["catalogs"].update(user_conf["catalogs"])
+            if "models" in user_conf and isinstance(user_conf["models"], dict):
+                defaults["models"].update(user_conf["models"])
             if "studio_name" in user_conf:
                 defaults["studio_name"] = user_conf["studio_name"]
         except Exception as e:
@@ -89,6 +95,7 @@ def load_config() -> dict:
 _CONFIG = load_config()
 _STORAGE = _CONFIG.get("storage", {})
 _CATALOGS = _CONFIG.get("catalogs", {})
+_MODELS = _CONFIG.get("models", {})
 
 
 def get_studio_root() -> Path:
@@ -122,18 +129,39 @@ def get_map_tile_cache_dir() -> Path:
     return p
 
 
-def get_nb3_model_id() -> str:
-    """Returns the configured Nano Banana 3 model ID (overridable via AGVS_NB3_MODEL_ID)."""
-    override = os.environ.get("AGVS_NB3_MODEL_ID", "").strip()
-    return override or NB3_MODEL_ID
+def get_image_restore_model_id() -> str:
+    """
+    Returns the active image restoration/generation model ID dynamically across:
+      1. `AGVS_IMAGE_MODEL_ID` (or legacy `AGVS_NB3_MODEL_ID`) env var
+      2. `studio.conf` -> `models.image_restore`
+      3. `DEFAULT_IMAGE_RESTORE_MODEL_ID`
+    So upgrading to future models (e.g. NB4) requires zero code or filename changes.
+    """
+    env_override = (
+        os.environ.get("AGVS_IMAGE_MODEL_ID", "").strip()
+        or os.environ.get("AGVS_NB3_MODEL_ID", "").strip()
+    )
+    if env_override:
+        return env_override
+    conf_model = str(_MODELS.get("image_restore", "")).strip()
+    return conf_model or DEFAULT_IMAGE_RESTORE_MODEL_ID
 
 
-def get_nb3_cache_dir() -> Path:
-    """Persistent content-addressed disk cache for Nano Banana 3 assets outside Google Drive."""
-    override = os.environ.get("AGVS_NB3_CACHE_DIR", "").strip()
-    p = Path(override).expanduser().resolve() if override else (get_cache_dir() / "nb3_cache")
+get_nb3_model_id = get_image_restore_model_id
+
+
+def get_image_restore_cache_dir() -> Path:
+    """Persistent content-addressed disk cache for AI restored/illustrated assets outside Google Drive."""
+    override = (
+        os.environ.get("AGVS_IMAGE_CACHE_DIR", "").strip()
+        or os.environ.get("AGVS_NB3_CACHE_DIR", "").strip()
+    )
+    p = Path(override).expanduser().resolve() if override else (get_cache_dir() / "ai_restore_cache")
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+get_nb3_cache_dir = get_image_restore_cache_dir
 
 
 def get_local_lr_plugin_bridge_file() -> Path:

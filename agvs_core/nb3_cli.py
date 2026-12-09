@@ -1,8 +1,8 @@
 """
 agvs_core/nb3_cli.py
-Unified CLI entrypoint (`agvs-nb3`) for Nano Banana 3 archival photo restoration,
-Warm Vintage conceptual story illustration auditions, macOS Keychain secret storage,
-and native Adobe Lightroom Classic `AGVSRestore.lrplugin` installation.
+Unified model-agnostic CLI entrypoint (`agvs-restore`, aliased as `agvs-nb3`) for archival
+photo restoration, 16:9 outpainting, Warm Vintage conceptual story illustration auditions,
+macOS Keychain secret storage, and native Adobe Lightroom Classic `AGVSRestore.lrplugin` setup.
 """
 
 from __future__ import annotations
@@ -22,9 +22,9 @@ from agvs_core.config import (
     KEYCHAIN_GEMINI_API_KEY_SERVICE,
     find_binary,
     get_gemini_api_key,
+    get_image_restore_model_id,
     get_lightroom_modules_dir,
     get_local_lr_plugin_bridge_file,
-    get_nb3_model_id,
     get_studio_root,
     mask_secret,
     store_gemini_api_key_in_keychain,
@@ -40,7 +40,21 @@ from agvs_core.nb3_assets import (
 BATCH_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
 )
-NB3_GENERATED_SUFFIX_RE = re.compile(r"_NB3_(?:Color|Restored|16x9)(?:_v\d+)?$", re.IGNORECASE)
+LEGACY_GENERATED_SUFFIX_RE = re.compile(
+    r"(?:_(?:AGVS|NB\d+)_(?:Color|Restored|16x9|Parallax)(?:_v\d+)?|-Edit(?:-\d+)?)$",
+    re.IGNORECASE,
+)
+TRAILING_SEQ_RE = re.compile(r"^(.+)-(\d+)$")
+
+
+def _is_batch_derivative(stem: str, all_folder_stems_folded: set[str]) -> bool:
+    """Skips already-generated derivatives (`<OrigStem>-NN` when `<OrigStem>` exists in folder, or legacy tags)."""
+    if LEGACY_GENERATED_SUFFIX_RE.search(stem):
+        return True
+    m = TRAILING_SEQ_RE.match(stem)
+    if m and m.group(1).casefold() in all_folder_stems_folded:
+        return True
+    return False
 
 
 def install_lightroom_plugin(
@@ -80,12 +94,21 @@ def install_lightroom_plugin(
         subprocess.run([xattr_bin, "-cr", str(plugin_src)], check=False, capture_output=True)
         subprocess.run([xattr_bin, "-cr", str(target_plugin)], check=False, capture_output=True)
 
-    venv_cli = root / ".venv" / "bin" / "agvs-nb3"
-    active_cli = venv_cli if venv_cli.exists() else Path(sys.executable).resolve().parent / "agvs-nb3"
+    venv_bin_dir = root / ".venv" / "bin"
+    active_cli = (
+        venv_bin_dir / "agvs-restore"
+        if (venv_bin_dir / "agvs-restore").exists()
+        else (
+            venv_bin_dir / "agvs-nb3"
+            if (venv_bin_dir / "agvs-nb3").exists()
+            else Path(sys.executable).resolve().parent / "agvs-restore"
+        )
+    )
     bridge_file = get_local_lr_plugin_bridge_file()
     bridge_file.parent.mkdir(parents=True, exist_ok=True)
     bridge_payload = {
-        "agvs_nb3_bin": str(active_cli),
+        "agvs_restore_bin": str(active_cli),
+        "agvs_nb3_bin": str(active_cli),  # backward-compatible key
         "studio_root": str(root),
         "plugin_source": str(plugin_src),
         "installed_path": str(target_plugin),
@@ -102,6 +125,7 @@ def install_lightroom_plugin(
         "plugin_source": str(plugin_src),
         "installed_path": str(target_plugin),
         "bridge_config": str(bridge_file),
+        "agvs_restore_bin": str(active_cli),
         "agvs_nb3_bin": str(active_cli),
     }
 
@@ -119,7 +143,7 @@ def collect_doctor_report() -> dict[str, Any]:
     installed_plugin = get_lightroom_modules_dir() / "AGVSRestore.lrplugin"
     return {
         "status": "ok",
-        "model_id": get_nb3_model_id(),
+        "model_id": get_image_restore_model_id(),
         "google_genai_version": genai_ver,
         "api_key_found": bool(api_key),
         "masked_key": mask_secret(api_key) if api_key else None,
@@ -143,13 +167,13 @@ def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]
         raise FileNotFoundError(f"Input path does not exist: {in_path}")
 
     if in_path.is_dir():
-        targets = [
+        raw_imgs = [
             p
             for p in sorted(in_path.iterdir())
-            if p.is_file()
-            and p.suffix.lower() in BATCH_IMAGE_EXTENSIONS
-            and not NB3_GENERATED_SUFFIX_RE.search(p.stem)
+            if p.is_file() and p.suffix.lower() in BATCH_IMAGE_EXTENSIONS
         ]
+        all_stems = {p.stem.casefold() for p in raw_imgs}
+        targets = [p for p in raw_imgs if not _is_batch_derivative(p.stem, all_stems)]
     else:
         targets = [in_path]
 
@@ -179,7 +203,7 @@ def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]
             )
             paths = [res] if isinstance(res, Path) else list(res)
         elif args.mode == "living_parallax":
-            out_mp4 = out_dir / f"{orig_meta.stem}_NB3_Parallax.mp4"
+            out_mp4 = out_dir / f"{orig_meta.stem}-parallax.mp4"
             mp4_path = render_living_parallax_clip(
                 src_file,
                 out_mp4,
@@ -209,6 +233,7 @@ def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]
 
     return {
         "status": "ok",
+        "model_id": get_image_restore_model_id(),
         "mode": args.mode,
         "input_count": len(targets),
         "count": len(all_outputs),
@@ -221,17 +246,16 @@ def _cmd_illustrate(args: argparse.Namespace, client: Any = None) -> dict[str, A
     if args.output_dir:
         out_dir = Path(args.output_dir).expanduser().resolve()
     elif args.project_dir:
-        out_dir = Path(args.project_dir).expanduser().resolve() / ".proxies" / "nb3_candidates"
+        out_dir = Path(args.project_dir).expanduser().resolve() / ".proxies" / "ai_candidates"
     else:
-        out_dir = Path.cwd() / ".proxies" / "nb3_candidates"
+        out_dir = Path.cwd() / ".proxies" / "ai_candidates"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     slug = args.slug or _slugify(args.prompt)
     num_cands = max(1, min(3, int(args.candidates)))
     outputs: list[str] = []
     for idx in range(num_cands):
-        suffix = f"_v{idx + 1}" if num_cands > 1 else ""
-        out_file = out_dir / f"nb3_illust_{slug}{suffix}.jpg"
+        out_file = out_dir / f"illust_{slug}-{idx + 1:02d}.jpg"
         saved = generate_vintage_story_illustration(
             prompt=args.prompt,
             output_path=out_file,
@@ -247,6 +271,7 @@ def _cmd_illustrate(args: argparse.Namespace, client: Any = None) -> dict[str, A
 
     return {
         "status": "ok",
+        "model_id": get_image_restore_model_id(),
         "prompt": args.prompt,
         "output_dir": str(out_dir),
         "count": len(outputs),
@@ -269,8 +294,8 @@ def _cmd_store_key(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="agvs-nb3",
-        description="AGVS Nano Banana 3 Archival Photo Restoration, Story Illustrations & Lightroom Classic Bridge",
+        prog="agvs-restore",
+        description="AGVS Archival Photo Restoration, Story Illustrations & Lightroom Classic Bridge",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -283,18 +308,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="restore_and_colorize",
         choices=["restore_and_colorize", "restore_only", "colorize_only", "outpaint_16x9", "living_parallax"],
     )
-    p_res.add_argument("--era-hint", help="Optional era/subject context (e.g. '1987 Soviet university students')")
+    p_res.add_argument("--era-hint", help="Optional era/subject context (e.g. '1983 university students')")
     p_res.add_argument("--candidates", type=int, default=1, choices=[1, 2, 3])
     p_res.add_argument("--format", default="jpg", choices=["jpg", "tif"])
-    p_res.add_argument("--resolution", default="4K", choices=["match_source", "2K", "4K"])
-    p_res.add_argument("--thinking-level", default="medium")
+    p_res.add_argument("--resolution", default="match_source", choices=["match_source", "2K", "4K"])
+    p_res.add_argument("--thinking-level", default="minimal")
     p_res.add_argument("--duration", type=float, default=4.5, help="Duration in seconds for living_parallax")
     p_res.add_argument("--archive-badge", action="store_true", help="Composite subtle ARCHIVE · COLORIZED badge")
     p_res.add_argument("--json", action="store_true", help="Emit structured JSON status output")
 
-    p_ill = sub.add_parser("illustrate", help="Audition Warm Vintage conceptual story cards into .proxies/nb3_candidates/")
+    p_ill = sub.add_parser("illustrate", help="Audition Warm Vintage conceptual story cards into .proxies/ai_candidates/")
     p_ill.add_argument("--prompt", required=True, help="Off-camera story beat to illustrate")
-    p_ill.add_argument("--project-dir", help="Target project folder (saves to <project>/.proxies/nb3_candidates/)")
+    p_ill.add_argument("--project-dir", help="Target project folder (saves to <project>/.proxies/ai_candidates/)")
     p_ill.add_argument("--output-dir", help="Explicit output directory override")
     p_ill.add_argument("--candidates", type=int, default=2, choices=[1, 2, 3])
     p_ill.add_argument("--era-or-style", help="Optional era or cutaway infographic sub-style hint")
@@ -313,7 +338,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_key.add_argument("--service", default=KEYCHAIN_GEMINI_API_KEY_SERVICE)
     p_key.add_argument("--json", action="store_true", help="Emit structured JSON status output")
 
-    p_doc = sub.add_parser("doctor", help="Check Nano Banana 3 API key, SDK, exiftool, ffmpeg, and LR plugin")
+    p_doc = sub.add_parser("doctor", help="Check active image model, API key, SDK, exiftool, ffmpeg, and LR plugin")
     p_doc.add_argument("--json", action="store_true", help="Emit structured JSON status output")
 
     return parser

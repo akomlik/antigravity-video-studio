@@ -3,17 +3,17 @@ return {
     LrSdkMinimumVersion = 6.0,
 
     LrToolkitIdentifier = "com.akomlik.agvs.nb3restore",
-    LrPluginName = "AGVS Restore & Colorize (Nano Banana 3)",
+    LrPluginName = "AGVS Restore & Colorize",
     LrPluginInfoUrl = "https://github.com/akomlik/antigravity-video-studio",
 
-    VERSION = { major = 3, minor = 0, revision = 1, build = 2 },
+    VERSION = { major = 3, minor = 1, revision = 0, build = 1 },
 
     LrPluginInfoProvider = "PluginInfoProvider.lua",
     LrMetadataProvider = "MetadataDefinition.lua",
 
     LrExportMenuItems = {
         {
-            title = "AGVS Restore & Colorize (Nano Banana 3)...",
+            title = "AGVS Restore & Colorize...",
             file = "RestoreMenuItem.lua",
             enabledWhen = "photosAvailable",
         },

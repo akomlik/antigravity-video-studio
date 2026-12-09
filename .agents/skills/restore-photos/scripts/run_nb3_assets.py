@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI shim over `agvs_core.nb3_cli`."""
+"""Thin CLI shim over `agvs_core.restore_cli` (`agvs-restore`)."""
 
 import sys
 from pathlib import Path
@@ -8,8 +8,8 @@ _STUDIO_ROOT = Path(__file__).resolve().parents[4]
 if str(_STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(_STUDIO_ROOT))
 
-from agvs_core.nb3_assets import *  # noqa: E402,F401,F403
-from agvs_core.nb3_cli import main  # noqa: E402
+from agvs_core.photo_restore import *  # noqa: E402,F401,F403
+from agvs_core.restore_cli import main  # noqa: E402
 
 if __name__ == "__main__":
     sys.exit(main())

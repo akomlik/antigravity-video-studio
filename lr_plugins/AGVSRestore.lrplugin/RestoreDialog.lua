@@ -197,7 +197,7 @@ function RestoreDialog.present(selectedPhotos)
         }
 
         local action = LrDialogs.presentModalDialog {
-            title = "AGVS Restore & Colorize (Nano Banana 3)",
+            title = "AGVS Restore & Colorize",
             contents = contents,
             actionVerb = (count > 1) and string.format("Restore %d Photos", count) or "Restore Photo",
             cancelVerb = "Cancel",

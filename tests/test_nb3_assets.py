@@ -18,10 +18,12 @@ from PIL import Image
 from pydantic import ValidationError
 
 from agvs_core import config as agvs_config
-from agvs_core.nb3_assets import (
+from agvs_core.photo_restore import (
     NB3RequestConfig,
+    allocate_derivative_output_paths,
+    compute_restore_cache_key,
     copy_archival_exif_metadata,
-    find_lightroom_nb3_sibling,
+    find_lightroom_restored_sibling,
     generate_vintage_story_illustration,
     outpaint_still_to_16x9,
     pad_image_for_exact_aspect,
@@ -119,7 +121,7 @@ def test_sha256_content_addressed_cache_prevents_redundant_gemini_calls(
         cache_dir=cache_dir,
     )
     assert len(res1) == 1
-    assert res1[0].name == "P1983_07_NB3_Color.jpg"
+    assert res1[0].name == "P1983_07-01.jpg"
     assert res1[0].exists()
     assert mock_client.call_count == 1
     assert mock_client.interactions.calls[0]["generation_config"] == {"thinking_level": "medium"}
@@ -135,10 +137,11 @@ def test_sha256_content_addressed_cache_prevents_redundant_gemini_calls(
         client=_NeverCallClient(),
         cache_dir=cache_dir,
     )
+    assert res2[0].name == "P1983_07-01.jpg"
     assert res2[0].exists()
     assert mock_client.call_count == 1
 
-    # Multi-candidate naming appends _v1, _v2
+    # Multi-candidate naming increments sequentially (-02, -03) in out_dir_1 without model/mode coupling
     cands = restore_archival_photo(
         scan,
         output_dir=out_dir_1,
@@ -148,7 +151,33 @@ def test_sha256_content_addressed_cache_prevents_redundant_gemini_calls(
         client=mock_client,
         cache_dir=cache_dir,
     )
-    assert [p.name for p in cands] == ["P1983_07_NB3_Restored_v1.jpg", "P1983_07_NB3_Restored_v2.jpg"]
+    assert [p.name for p in cands] == ["P1983_07-02.jpg", "P1983_07-03.jpg"]
+
+    # If a folder already has Photoshop derivative 76xx-05-48.jpg, next allocated slot is 76xx-05-49.jpg
+    ps_dir = tmp_path / "ps_folder"
+    _make_sample_jpg(ps_dir / "76xx-05.jpg")
+    _make_sample_jpg(ps_dir / "76xx-05-48.jpg")
+    next_paths = allocate_derivative_output_paths(ps_dir, "76xx-05", ext="jpg", count=1)
+    assert [p.name for p in next_paths] == ["76xx-05-49.jpg"]
+
+    # Model-ID separation in cache key: switching studio.conf from NB3 to NB4 produces a distinct cache key
+    k_nb3 = compute_restore_cache_key(
+        source_file_sha256="abc",
+        mode="restore_only",
+        prompt="p",
+        aspect_ratio="1:1",
+        resolution="match_source",
+        model_id="gemini-nano-banana-3",
+    )
+    k_nb4 = compute_restore_cache_key(
+        source_file_sha256="abc",
+        mode="restore_only",
+        prompt="p",
+        aspect_ratio="1:1",
+        resolution="match_source",
+        model_id="gemini-nano-banana-4",
+    )
+    assert k_nb3 != k_nb4
 
 
 def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline(tmp_path: Path) -> None:
@@ -159,13 +188,14 @@ def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline
         d.mkdir(parents=True)
 
     bw_orig = _make_sample_jpg(raw_dir / "IMG_0042.jpg", gray=110)
-    lr_color_sibling = _make_sample_jpg(raw_dir / "IMG_0042_NB3_Color.jpg", gray=180)
+    _make_sample_jpg(raw_dir / "IMG_0042-01.jpg", gray=160)
+    lr_latest_sibling = _make_sample_jpg(raw_dir / "IMG_0042-02.jpg", gray=185)
     (raw_dir / "clip_before.mp4").write_bytes(b"\x00" * 1024)
     (raw_dir / "clip_after.mp4").write_bytes(b"\x00" * 1024)
     (raw_dir / "bgm.mp3").write_bytes(b"\x00" * 1024)
 
-    discovered = find_lightroom_nb3_sibling(bw_orig, kind="color")
-    assert discovered == lr_color_sibling
+    discovered = find_lightroom_restored_sibling(bw_orig, kind="color")
+    assert discovered == lr_latest_sibling
 
     raw_cuts = [
         {"cut_num": 1, "source": "clip_before.mp4", "is_still": False, "src_in": 0.0, "dur": 3.5},
@@ -175,7 +205,7 @@ def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline
             "is_still": True,
             "dur": 4.2,
             "archival_treatment": "memory_dissolve",
-            "nb3_era_hint": "October 1983 university dorm",
+            "era_hint": "October 1983 university dorm",
         },
         {"cut_num": 3, "source": "clip_after.mp4", "is_still": False, "src_in": 1.0, "dur": 4.0},
     ]
@@ -190,9 +220,9 @@ def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline
         cache_dir=tmp_path / "cache",
     )
     dissolve_cut = prepared[1]
-    plan = dissolve_cut["_nb3_memory_dissolve_plan"]
+    plan = dissolve_cut["_memory_dissolve_plan"]
     assert plan["used_lightroom_sibling"] is True
-    assert Path(plan["color_path"]) == lr_color_sibling.resolve()
+    assert Path(plan["color_path"]) == lr_latest_sibling.resolve()
     assert 1.0 <= plan["hold_bw_s"] <= 1.3
     assert plan["xfade_dur_s"] == pytest.approx(1.0)
     assert plan["total_frames"] == int(round(4.2 * 30))
@@ -354,7 +384,7 @@ def test_macos_gui_key_resolution_and_cli_json_contract(
     assert rc == 0
     payload = json.loads(capsys_buf.getvalue().strip())
     assert payload["status"] == "ok"
-    assert payload["outputs"] == [str(orig_raw.parent / "SCAN_1981_04_NB3_Color.jpg")]
+    assert payload["outputs"] == [str(orig_raw.parent / "SCAN_1981_04-01.jpg")]
     assert Path(payload["outputs"][0]).exists()
 
 
@@ -458,12 +488,12 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
         assert (plugin_dir / fname).is_file(), f"Missing {fname} in AGVSRestore.lrplugin"
 
     luac_bin = agvs_config.find_binary("luac", required=False)
-    forbidden_tokens = ("/" + "Users/", "/" + "Volumes/", "/opt/" + "homebrew", "AIzaSy")
+    forbidden_tokens = ("/" + "Users/", "/" + "Volumes/", "/opt/" + "homebrew", "AIzaSy", "Nano Banana 3")
 
     for lua_file in sorted(plugin_dir.glob("*.lua")):
         txt = lua_file.read_text(encoding="utf-8")
         for bad in forbidden_tokens:
-            assert bad not in txt, f"Forbidden hardcoded path/secret token {bad!r} in {lua_file.name}"
+            assert bad not in txt, f"Forbidden hardcoded path/secret/model token {bad!r} in {lua_file.name}"
         if luac_bin:
             res = subprocess.run([luac_bin, "-p", str(lua_file)], capture_output=True, text=True, check=False)
             assert res.returncode == 0, f"luac syntax check failed on {lua_file.name}: {res.stderr}"
@@ -471,7 +501,7 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
     pyproject_txt = (root / "pyproject.toml").read_text(encoding="utf-8")
     for bad in ("/" + "Users/", "/" + "Volumes/"):
         assert bad not in pyproject_txt, f"Forbidden hardcoded path {bad!r} in pyproject.toml"
-    assert 'agvs-nb3 = "agvs_core.nb3_cli:main"' in pyproject_txt
+    assert 'agvs-restore = "agvs_core.nb3_cli:main"' in pyproject_txt
 
     restore_menu_txt = (plugin_dir / "RestoreMenuItem.lua").read_text(encoding="utf-8")
     assert '["_agvs_stacked_original"] = true' in restore_menu_txt

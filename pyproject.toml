@@ -25,6 +25,7 @@ dependencies = [
 ]
 
 [project.scripts]
+agvs-restore = "agvs_core.nb3_cli:main"
 agvs-nb3 = "agvs_core.nb3_cli:main"
 
 [project.optional-dependencies]

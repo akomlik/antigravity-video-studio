@@ -712,9 +712,10 @@ def resolve_cut_media_path(
     overlays_dir: Path,
     raw_dir: Path,
 ) -> Path:
-    """Resolves a cut source filename across generated NB3 assets, overlays, raw media, and archival folders."""
+    """Resolves a cut source filename across generated AI restore assets, overlays, raw media, and archival folders."""
     candidates = (
         proj_dir / src,
+        proj_dir / "generated" / "ai_restore" / src,
         proj_dir / "generated" / "nb3" / src,
         overlays_dir / src,
         raw_dir / src,
@@ -727,7 +728,7 @@ def resolve_cut_media_path(
     return raw_dir / src
 
 
-def prepare_nb3_timeline_cuts(
+def prepare_timeline_restore_cuts(
     cuts_spec: list[dict[str, Any]],
     *,
     proj_dir: Path,
@@ -739,25 +740,25 @@ def prepare_nb3_timeline_cuts(
     cache_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Resolves declarative Nano Banana 3 fields on `cuts_spec`:
+    Resolves declarative archival restoration & story-illustration fields on `cuts_spec`:
       - `archival_treatment`: `"none" | "memory_dissolve" | "restored_color" | "restored_bw" | "living_parallax"`
       - `outpaint_16x9`: `bool` (upgrades still cuts to full-bleed `3840x2160` instead of 62% `blur_pillarbox`)
-      - `nb3_era_hint`: `str | None`
+      - `era_hint` (or legacy `nb3_era_hint`): `str | None`
       - `conceptual_illustration`: `{prompt, era_or_style, stamp_label}`
-    Automatically discovers human-approved Lightroom siblings (`<stem>_NB3_Color.jpg`/`.tif`, `_NB3_Restored`,
-    `_NB3_16x9`) in the same folder or `archival/` with zero redundant Gemini API calls.
+    Automatically discovers human-approved Lightroom/Photoshop siblings (`<stem>-NN.jpg`/`.tif`, `-Edit`, etc.)
+    in the same folder or `archival/` with zero redundant API calls.
     """
-    has_nb3_work = any(
+    has_restore_work = any(
         (str(c.get("archival_treatment") or "none").strip().lower() != "none")
         or bool(c.get("outpaint_16x9", False))
         or bool(c.get("conceptual_illustration"))
         for c in cuts_spec
     )
-    if not has_nb3_work:
+    if not has_restore_work:
         return [dict(c) for c in cuts_spec]
 
-    from agvs_core.nb3_assets import (
-        find_lightroom_nb3_sibling,
+    from agvs_core.photo_restore import (
+        find_lightroom_restored_sibling,
         generate_vintage_story_illustration,
         outpaint_still_to_16x9,
         render_living_parallax_clip,
@@ -765,7 +766,7 @@ def prepare_nb3_timeline_cuts(
         restore_archival_photo,
     )
 
-    gen_dir = proj_dir / "generated" / "nb3"
+    gen_dir = proj_dir / "generated" / "ai_restore"
     gen_dir.mkdir(parents=True, exist_ok=True)
     extra_dirs = (raw_dir, raw_dir / "archival", proj_dir, proj_dir / "archival", gen_dir)
 
@@ -775,12 +776,12 @@ def prepare_nb3_timeline_cuts(
         src = str(c.get("source", ""))
         treatment = str(c.get("archival_treatment") or "none").strip().lower()
         wants_outpaint = bool(c.get("outpaint_16x9", False))
-        era_hint = c.get("nb3_era_hint")
+        era_hint = c.get("era_hint") or c.get("nb3_era_hint")
         ci_spec = c.get("conceptual_illustration")
 
         if ci_spec:
             ci_dict = ci_spec if isinstance(ci_spec, dict) else ci_spec.model_dump()
-            out_illust = gen_dir / f"{Path(src).stem}_nb3_illustration.jpg"
+            out_illust = gen_dir / f"{Path(src).stem}_illustration.jpg"
             if not (skip_render and out_illust.exists()):
                 generate_vintage_story_illustration(
                     prompt=str(ci_dict["prompt"]),
@@ -819,12 +820,14 @@ def prepare_nb3_timeline_cuts(
                 client=client,
                 cache_dir=cache_dir,
             )
-            c["_nb3_memory_dissolve_plan"] = {
+            plan_payload = {
                 **plan,
                 "original_path": str(plan["original_path"]),
                 "color_path": str(plan["color_path"]),
                 "output_mp4": str(plan["output_mp4"]),
             }
+            c["_memory_dissolve_plan"] = plan_payload
+            c["_nb3_memory_dissolve_plan"] = plan_payload
             c["source"] = out_mp4.name
             c["is_still"] = False
             c["src_in"] = 0.0
@@ -835,7 +838,7 @@ def prepare_nb3_timeline_cuts(
             continue
 
         if treatment == "living_parallax":
-            base_still = find_lightroom_nb3_sibling(src_path, kind="color", extra_search_dirs=extra_dirs) or src_path
+            base_still = find_lightroom_restored_sibling(src_path, kind="color", extra_search_dirs=extra_dirs) or src_path
             out_mp4 = gen_dir / f"{src_path.stem}_living_parallax_{dur_tag:05d}.mp4"
             if not (skip_render or skip_video_encode):
                 render_living_parallax_clip(
@@ -860,10 +863,10 @@ def prepare_nb3_timeline_cuts(
         active_still = src_path
         if treatment in ("restored_color", "restored_bw"):
             sib_kind = "color" if treatment == "restored_color" else "restored_bw"
-            sibling = find_lightroom_nb3_sibling(src_path, kind=sib_kind, extra_search_dirs=extra_dirs)
+            sibling = find_lightroom_restored_sibling(src_path, kind=sib_kind, extra_search_dirs=extra_dirs)
             if sibling is not None:
                 active_still = sibling
-                c["_nb3_used_lightroom_sibling"] = True
+                c["_used_lightroom_sibling"] = True
             else:
                 mode = "restore_and_colorize" if treatment == "restored_color" else "restore_only"
                 active_still = restore_archival_photo(
@@ -871,20 +874,21 @@ def prepare_nb3_timeline_cuts(
                     output_dir=gen_dir,
                     mode=mode,  # type: ignore[arg-type]
                     era_hint=era_hint,
+                    reuse_existing_slot=True,
                     client=client,
                     cache_dir=cache_dir,
                 )[0]
-                c["_nb3_used_lightroom_sibling"] = False
+                c["_used_lightroom_sibling"] = False
 
         if wants_outpaint:
             sib_16x9 = (
-                find_lightroom_nb3_sibling(active_still, kind="16x9", extra_search_dirs=extra_dirs)
-                or find_lightroom_nb3_sibling(src_path, kind="16x9", extra_search_dirs=extra_dirs)
+                find_lightroom_restored_sibling(active_still, kind="16x9", extra_search_dirs=extra_dirs)
+                or find_lightroom_restored_sibling(src_path, kind="16x9", extra_search_dirs=extra_dirs)
             )
             if sib_16x9 is not None:
                 active_still = sib_16x9
             else:
-                out_16x9 = gen_dir / f"{active_still.stem}_NB3_16x9.jpg"
+                out_16x9 = gen_dir / f"{active_still.stem}_16x9.jpg"
                 res_16x9 = outpaint_still_to_16x9(
                     active_still,
                     output_path=out_16x9,
@@ -902,6 +906,9 @@ def prepare_nb3_timeline_cuts(
         prepared.append(c)
 
     return prepared
+
+
+prepare_nb3_timeline_cuts = prepare_timeline_restore_cuts
 
 
 def build_fcproj_document(
@@ -2429,13 +2436,13 @@ def build_project_timeline(
             "overlays": spec.get("overlays"),
             "live_subtitles": spec.get("live_subtitles"),
             "vo_cues": spec.get("vo_cues"),
-            "cuts_nb3": [
+            "cuts_ai_restore": [
                 {
-                    "nb3_era_hint": c.get("nb3_era_hint"),
+                    "era_hint": c.get("era_hint") or c.get("nb3_era_hint"),
                     "conceptual_illustration": c.get("conceptual_illustration"),
                 }
                 for c in (spec.get("cuts") or [])
-                if c.get("nb3_era_hint") or c.get("conceptual_illustration")
+                if c.get("era_hint") or c.get("nb3_era_hint") or c.get("conceptual_illustration")
             ],
         },
         context_label=f"{proj_dir.name}/timeline_spec.json",

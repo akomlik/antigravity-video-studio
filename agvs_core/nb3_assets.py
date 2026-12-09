@@ -13,6 +13,7 @@ import hashlib
 import io
 import math
 import mimetypes
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,8 @@ from agvs_core.config import (
     assert_no_private_residence_pii,
     find_binary,
     get_gemini_api_key,
+    get_image_restore_cache_dir,
+    get_image_restore_model_id,
     get_nb3_cache_dir,
     get_nb3_model_id,
 )
@@ -44,7 +47,15 @@ TargetResolution = Literal["match_source", "2K", "4K"]
 OutputFormat = Literal["jpg", "tif"]
 
 NB3_MIN_TIMEOUT_MS = 300_000
-NB3_SOFTWARE_TAG = "AGVS Nano Banana 3 Restore"
+
+
+def get_restore_software_tag(model_id: Optional[str] = None) -> str:
+    """Returns dynamic model-aware EXIF Software / XMP CreatorTool string (never hardcoded to a past model)."""
+    active_model = (model_id or "").strip() or get_image_restore_model_id()
+    return f"AGVS Restore ({active_model})"
+
+
+NB3_SOFTWARE_TAG = get_restore_software_tag()
 
 SUPPORTED_ASPECT_RATIOS: tuple[tuple[str, float], ...] = (
     ("1:1", 1.0),
@@ -122,21 +133,27 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def compute_nb3_cache_key(
+def compute_restore_cache_key(
     *,
     source_file_sha256: str,
     mode: str,
     prompt: str,
     aspect_ratio: str,
     resolution: str,
+    model_id: Optional[str] = None,
 ) -> str:
     """
-    Deterministic content-addressed cache key:
-      `sha256(source_file_sha256 + mode + normalized_prompt + aspect_ratio + resolution)`
+    Deterministic model-aware content-addressed cache key:
+      `sha256(model_id + source_file_sha256 + mode + normalized_prompt + aspect_ratio + resolution)`
+    Upgrading `models.image_restore` in `studio.conf` (e.g. to NB4) automatically namespaces cache hits cleanly.
     """
+    eff_model = (model_id or "").strip() or get_image_restore_model_id()
     norm_prompt = normalize_nb3_prompt(prompt)
-    payload = f"{source_file_sha256}{mode}{norm_prompt}{aspect_ratio}{resolution}"
+    payload = f"{eff_model}|{source_file_sha256}|{mode}|{norm_prompt}|{aspect_ratio}|{resolution}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+compute_nb3_cache_key = compute_restore_cache_key
 
 
 def closest_aspect_ratio_label(width: int, height: int) -> str:
@@ -465,7 +482,7 @@ def _save_formatted_output(
             work = work.resize(target_dims, Image.Resampling.LANCZOS)
 
     exif_obj = Image.Exif()
-    exif_obj[0x0131] = NB3_SOFTWARE_TAG  # EXIF Software tag fallback when exiftool is absent
+    exif_obj[0x0131] = get_restore_software_tag()  # EXIF Software tag fallback when exiftool is absent
 
     if output_format == "tif" or out_path.suffix.lower() in (".tif", ".tiff"):
         work.convert("RGB").save(out_path, "TIFF", compression="tiff_lzw", exif=exif_obj.tobytes())
@@ -478,7 +495,7 @@ def copy_archival_exif_metadata(
     source_meta_path: Optional[Path],
     target_path: Path,
     *,
-    software_tag: str = NB3_SOFTWARE_TAG,
+    software_tag: Optional[str] = None,
     restored_at: Optional[dt.datetime] = None,
 ) -> bool:
     """
@@ -486,9 +503,10 @@ def copy_archival_exif_metadata(
     from `source_meta_path` onto `target_path` via `exiftool`, while following Adobe Photoshop's derivative convention:
       - `XMP-xmpMM:PreservedFileName` = original source filename (populats Lightroom's "Original Filename")
       - `IFD0:ModifyDate` ("Date Time"), `XMP-xmp:ModifyDate`, `XMP-xmp:MetadataDate` = timestamp of restoration
-      - `Software` & `XMP-xmp:CreatorTool` = `AGVS Nano Banana 3 Restore`
+      - `Software` & `XMP-xmp:CreatorTool` = dynamic `AGVS Restore (<active_model_id>)`
       - Strips raw Camera Raw crop/grayscale tags (`-XMP-crs:All=`) so Lightroom does not double-crop.
     """
+    eff_software_tag = (software_tag or "").strip() or get_restore_software_tag()
     exiftool_bin = find_binary("exiftool", required=False)
     if not exiftool_bin or not target_path.exists():
         return False
@@ -554,8 +572,8 @@ def copy_archival_exif_metadata(
             f"-IFD0:ModifyDate={exif_now}",
             f"-XMP-xmp:ModifyDate={xmp_now}",
             f"-XMP-xmp:MetadataDate={xmp_now}",
-            f"-Software={software_tag}",
-            f"-XMP-xmp:CreatorTool={software_tag}",
+            f"-Software={eff_software_tag}",
+            f"-XMP-xmp:CreatorTool={eff_software_tag}",
             str(target_path),
             "-execute",
             "-charset",
@@ -576,8 +594,8 @@ def copy_archival_exif_metadata(
         f"-IFD0:ModifyDate={exif_now}",
         f"-XMP-xmp:ModifyDate={xmp_now}",
         f"-XMP-xmp:MetadataDate={xmp_now}",
-        f"-Software={software_tag}",
-        f"-XMP-xmp:CreatorTool={software_tag}",
+        f"-Software={eff_software_tag}",
+        f"-XMP-xmp:CreatorTool={eff_software_tag}",
         str(target_path),
     ]
     res_fb = subprocess.run(fallback_cmd, capture_output=True, text=True, check=False)
@@ -648,14 +666,36 @@ def build_restoration_prompt(
     raise ValueError(f"Unsupported restoration mode: {mode!r}")
 
 
-def naming_suffix_for_operation(operation: str) -> str:
-    """Returns canonical Lightroom/AGVS sibling filename tag (`_NB3_Color`, `_NB3_Restored`, `_NB3_16x9`)."""
-    op = (operation or "restore_and_colorize").strip().lower()
-    if op == "restore_only":
-        return "_NB3_Restored"
-    if op in ("outpaint_16x9", "outpaint"):
-        return "_NB3_16x9"
-    return "_NB3_Color"
+def allocate_derivative_output_paths(
+    dest_dir: Path,
+    orig_stem: str,
+    ext: str = "jpg",
+    count: int = 1,
+    *,
+    reuse_first_if_present: bool = False,
+) -> list[Path]:
+    """
+    Allocates generic, model- and mode-agnostic Photoshop-style derivative filenames (`<OrigStem>-01.<ext>`,
+    `<OrigStem>-02.<ext>`, or `<OrigStem>-49.<ext>` if `-48` already exists in `dest_dir`).
+    Avoids hardcoding model names (`NB3`) or operation suffixes (`_Color`) and prevents Lightroom
+    metadata conflict errors caused by overwriting already-imported catalog files in place.
+    """
+    clean_ext = ext.lstrip(".").lower() or "jpg"
+    num = max(1, int(count))
+    if reuse_first_if_present and num == 1:
+        return [dest_dir / f"{orig_stem}-01.{clean_ext}"]
+
+    seq_re = re.compile(rf"^{re.escape(orig_stem)}-(\d+)$", re.IGNORECASE)
+    existing_seqs: list[int] = []
+    if dest_dir.exists() and dest_dir.is_dir():
+        for entry in dest_dir.iterdir():
+            if entry.is_file():
+                m = seq_re.match(entry.stem)
+                if m:
+                    existing_seqs.append(int(m.group(1)))
+
+    start_seq = (max(existing_seqs) + 1) if existing_seqs else 1
+    return [dest_dir / f"{orig_stem}-{start_seq + idx:02d}.{clean_ext}" for idx in range(num)]
 
 
 # ---------------------------------------------------------------------------
@@ -674,11 +714,12 @@ def restore_archival_photo(
     original_metadata_source: Optional[Path | str] = None,
     apply_archive_badge: bool = False,
     archive_badge_label: str = "ARCHIVE · COLORIZED",
+    reuse_existing_slot: bool = False,
     client: Optional[Any] = None,
     cache_dir: Optional[Path] = None,
 ) -> list[Path]:
     """
-    Restores and/or colorizes an archival scan using Nano Banana 3 (`gemini-nano-banana-3`),
+    Restores and/or colorizes an archival scan using the configured image restoration model,
     caches deterministically by SHA-256 on disk, and preserves EXIF/IPTC metadata via `exiftool`.
     """
     cfg = NB3RequestConfig(
@@ -707,10 +748,16 @@ def restore_archival_photo(
     res_token = f"{cfg.target_resolution}:{out_dims[0]}x{out_dims[1]}:pad{pad_dims[0]}x{pad_dims[1]}"
     src_sha = sha256_file(src)
     ext = "tif" if cfg.output_format == "tif" else "jpg"
-    name_tag = naming_suffix_for_operation(mode)
+    allocated_paths = allocate_derivative_output_paths(
+        dest_dir,
+        orig_stem,
+        ext=ext,
+        count=cfg.num_candidates,
+        reuse_first_if_present=reuse_existing_slot,
+    )
 
     outputs: list[Path] = []
-    with tempfile.TemporaryDirectory(prefix="agvs_nb3_pad_") as tmp_pad_dir:
+    with tempfile.TemporaryDirectory(prefix="agvs_restore_pad_") as tmp_pad_dir:
         api_input_path = src
         if has_padding:
             api_input_path = Path(tmp_pad_dir) / f"{src.stem}_padded.png"
@@ -724,7 +771,7 @@ def restore_archival_photo(
                 has_aspect_padding=has_padding,
             )
             mode_token = f"{mode}_v2pad" if idx == 0 else f"{mode}_v2pad#v{idx + 1}"
-            cache_key = compute_nb3_cache_key(
+            cache_key = compute_restore_cache_key(
                 source_file_sha256=src_sha,
                 mode=mode_token,
                 prompt=prompt,
@@ -743,8 +790,7 @@ def restore_archival_photo(
             )
 
             restored_exact = unpad_restored_image(gen_im, pad_dims, crop_fracs, out_dims)
-            cand_suffix = f"_v{idx + 1}" if cfg.num_candidates > 1 else ""
-            out_file = dest_dir / f"{orig_stem}{name_tag}{cand_suffix}.{ext}"
+            out_file = allocated_paths[idx]
             if apply_archive_badge and mode in ("restore_and_colorize", "colorize_only"):
                 stamped = composite_vintage_corner_stamp(
                     restored_exact,
@@ -812,10 +858,16 @@ def outpaint_still_to_16x9(
     src_sha = sha256_file(src)
     ext = "tif" if cfg.output_format == "tif" else "jpg"
     dest_dir = Path(output_dir).expanduser().resolve() if output_dir else meta_src.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    allocated_paths = (
+        [Path(output_path).expanduser().resolve()]
+        if (output_path is not None and cfg.num_candidates == 1)
+        else allocate_derivative_output_paths(dest_dir, orig_stem, ext=ext, count=cfg.num_candidates)
+    )
 
     era_clause = ""
     if era_hint and era_hint.strip():
-        assert_no_private_residence_pii(era_hint, context_label="nb3_era_hint")
+        assert_no_private_residence_pii(era_hint, context_label="era_hint")
         era_clause = f" Period & environment context: {era_hint.strip()}."
 
     results: list[Path] = []
@@ -830,7 +882,7 @@ def outpaint_still_to_16x9(
             f"{era_clause}{var_clause}"
         )
         mode_token = "outpaint_16x9" if idx == 0 else f"outpaint_16x9#v{idx + 1}"
-        cache_key = compute_nb3_cache_key(
+        cache_key = compute_restore_cache_key(
             source_file_sha256=src_sha,
             mode=mode_token,
             prompt=prompt,
@@ -848,12 +900,7 @@ def outpaint_still_to_16x9(
             thinking_level=cfg.thinking_level,
         )
 
-        if output_path is not None and cfg.num_candidates == 1:
-            out_file = Path(output_path).expanduser().resolve()
-        else:
-            cand_suffix = f"_v{idx + 1}" if cfg.num_candidates > 1 else ""
-            out_file = dest_dir / f"{orig_stem}_NB3_16x9{cand_suffix}.{ext}"
-
+        out_file = allocated_paths[idx]
         _save_formatted_output(gen_im, out_file, target_dims=(3840, 2160), output_format=cfg.output_format)
         copy_archival_exif_metadata(meta_src, out_file)
         results.append(out_file)
@@ -1187,26 +1234,42 @@ def generate_vintage_story_illustration(
 # ---------------------------------------------------------------------------
 # Lightroom Sibling Auto-Discovery & "Memory Dissolve" Composite Clip Builder
 # ---------------------------------------------------------------------------
-def find_lightroom_nb3_sibling(
+def _matches_16x9_aspect(path: Path) -> bool:
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+            return h > 0 and abs((w / float(h)) - (16.0 / 9.0)) <= 0.10
+    except Exception:
+        return False
+
+
+def find_lightroom_restored_sibling(
     source_path: Path | str,
     *,
     kind: Literal["color", "restored_bw", "16x9"] = "color",
     extra_search_dirs: Sequence[Path] = (),
 ) -> Optional[Path]:
     """
-    Checks if a human-approved Lightroom `AGVSRestore.lrplugin` output already exists for `source_path`
-    (e.g. `IMG_0042.jpg` -> `IMG_0042_NB3_Color.jpg` / `.tif` in the same folder or `archival/`),
-    bypassing redundant Gemini API calls during `/build-timeline`.
+    Discovers an existing Lightroom/Photoshop/AGVS restored derivative for `source_path`
+    (e.g. `76xx-05.jpg` -> `76xx-05-48.jpg` / `76xx-05-01.jpg`, `IMG_0042-Edit.jpg`, or legacy
+    `IMG_0042_NB3_Color.jpg`), picking the highest `-NN` derivative so `/build-timeline` makes
+    zero redundant API calls.
     """
     src = Path(source_path)
     stem = src.stem
-    tag = {
-        "color": "_NB3_Color",
-        "restored_bw": "_NB3_Restored",
-        "16x9": "_NB3_16x9",
-    }[kind]
-    candidate_stems = (f"{stem}{tag}", f"{stem}{tag}_v1")
     allowed_exts = {".jpg", ".jpeg", ".tif", ".tiff"}
+    seq_re = re.compile(rf"^{re.escape(stem)}-(\d+)$", re.IGNORECASE)
+
+    legacy_tag = {
+        "color": ("_AGVS_Color", "_NB3_Color", "-Edit"),
+        "restored_bw": ("_AGVS_Restored", "_NB3_Restored", "-Edit"),
+        "16x9": ("_AGVS_16x9", "_NB3_16x9", "_16x9"),
+    }[kind]
+    legacy_stems = tuple(
+        s.casefold()
+        for t in legacy_tag
+        for s in (f"{stem}{t}", f"{stem}{t}_v1")
+    )
 
     search_dirs: list[Path] = []
     for d in (src.parent, src.parent / "archival", *extra_search_dirs):
@@ -1216,16 +1279,32 @@ def find_lightroom_nb3_sibling(
     for folder in search_dirs:
         if not folder.exists() or not folder.is_dir():
             continue
-        entries = list(folder.iterdir())
-        for c_stem in candidate_stems:
-            for entry in sorted(entries):
-                if (
-                    entry.is_file()
-                    and entry.suffix.lower() in allowed_exts
-                    and entry.stem.casefold() == c_stem.casefold()
-                ):
+        entries = [
+            e
+            for e in sorted(folder.iterdir())
+            if e.is_file() and e.suffix.lower() in allowed_exts and e.resolve() != src.resolve()
+        ]
+        # 1. Prefer highest numbered `<OrigStem>-NN.<ext>` derivative (e.g. 76xx-05-48.jpg, IMG_0042-02.jpg)
+        numbered_hits: list[tuple[int, Path]] = []
+        for entry in entries:
+            m = seq_re.match(entry.stem)
+            if m:
+                if kind == "16x9" and not _matches_16x9_aspect(entry):
+                    continue
+                numbered_hits.append((int(m.group(1)), entry))
+        if numbered_hits:
+            numbered_hits.sort(key=lambda pair: pair[0], reverse=True)
+            return numbered_hits[0][1]
+
+        # 2. Backward-compatible check for explicit suffix tags (`-Edit`, `_AGVS_*`, `_NB3_*`)
+        for c_stem in legacy_stems:
+            for entry in entries:
+                if entry.stem.casefold() == c_stem:
                     return entry
     return None
+
+
+find_lightroom_nb3_sibling = find_lightroom_restored_sibling
 
 
 def build_memory_dissolve_plan(
@@ -1336,6 +1415,7 @@ def render_memory_dissolve_clip(
                 target_resolution="4K",
                 output_format="jpg",
                 thinking_level=thinking_level,
+                reuse_existing_slot=True,
                 client=client,
                 cache_dir=cache_dir,
             )

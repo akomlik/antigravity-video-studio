@@ -155,14 +155,22 @@ class CutSpec(BaseModel):
     ken_burns: Optional[dict[str, Any]] = None
     archival_treatment: ArchivalTreatment = "none"
     outpaint_16x9: bool = False
-    nb3_era_hint: Optional[str] = None
+    era_hint: Optional[str] = None
+    nb3_era_hint: Optional[str] = None  # backward-compatible alias normalized to era_hint
     conceptual_illustration: Optional[ConceptualIllustrationSpec] = None
 
-    @field_validator("nb3_era_hint")
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_era_hint(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("nb3_era_hint") and not data.get("era_hint"):
+            data = dict(data, era_hint=data["nb3_era_hint"])
+        return data
+
+    @field_validator("era_hint", "nb3_era_hint")
     @classmethod
     def _val_era_hint(cls, v: Optional[str]) -> Optional[str]:
         if v is not None:
-            assert_no_private_residence_pii(v, context_label="cut.nb3_era_hint")
+            assert_no_private_residence_pii(v, context_label="cut.era_hint")
         return v
 
     @field_validator("source")

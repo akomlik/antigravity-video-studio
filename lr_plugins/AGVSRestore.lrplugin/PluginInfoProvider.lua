@@ -12,31 +12,31 @@ function PluginInfoProvider.sectionsForTopOfDialog(f, propertyTable)
     local resolvedCli = BridgeUtils.resolveCliBinary()
 
     propertyTable.customCliPath = prefs.customCliPath or ""
-    propertyTable.resolvedCliStatus = resolvedCli or "(Not found — run 'agvs-nb3 install-lr-plugin' in Terminal)"
+    propertyTable.resolvedCliStatus = resolvedCli or "(Not found — run 'agvs-restore install-lr-plugin' in Terminal)"
     propertyTable.lastRunSummary = prefs.lastRunSummary or "No restoration batches executed yet in this session."
     propertyTable.lastRunError = prefs.lastRunError or ""
-    propertyTable.healthReport = "Click 'Verify API Key & Engine Health' to test GEMINI_API_KEY, google-genai, exiftool & ffmpeg."
+    propertyTable.healthReport = "Click 'Verify Active Model & API Key' to check studio.conf model, GEMINI_API_KEY, exiftool & ffmpeg."
 
     propertyTable:addObserver("customCliPath", function(_, _, val)
         prefs.customCliPath = val
         local updated = BridgeUtils.resolveCliBinary()
-        propertyTable.resolvedCliStatus = updated or "(Not found — check custom path or run 'agvs-nb3 install-lr-plugin')"
+        propertyTable.resolvedCliStatus = updated or "(Not found — check custom path or run 'agvs-restore install-lr-plugin')"
     end)
 
     local sections = {
         {
-            title = "AGVS Nano Banana 3 — Engine & Keychain Status",
+            title = "AGVS Restore & Colorize — Engine & Keychain Status",
 
             f:static_text {
-                title = "Restores B&W/color archival scans, removes scratches/dust, outpaints 16:9 4K hero frames, and stacks non-destructively above originals inside Lightroom Classic.",
+                title = "Restores B&W/color archival scans, removes scratches/dust, outpaints 16:9 4K hero frames, and stacks <Stem>-NN derivatives non-destructively above originals inside Lightroom Classic. Active AI model is configured centrally in studio.conf (models.image_restore).",
                 fill_horizontal = 1,
                 width_in_chars = 72,
-                height_in_lines = 2,
+                height_in_lines = 3,
             },
 
             f:row {
                 f:static_text {
-                    title = "Active agvs-nb3 CLI:",
+                    title = "Active AGVS CLI:",
                     width = 145,
                     alignment = "right",
                 },
@@ -61,21 +61,21 @@ function PluginInfoProvider.sectionsForTopOfDialog(f, propertyTable)
 
             f:row {
                 f:push_button {
-                    title = "Verify API Key & Engine Health",
+                    title = "Verify Active Model & API Key",
                     action = function()
                         LrTasks.startAsyncTask(function()
-                            propertyTable.healthReport = "Running agvs-nb3 doctor..."
+                            propertyTable.healthReport = "Running agvs-restore doctor..."
                             local res, err = BridgeUtils.runCliJson({ "doctor", "--json" })
                             if not res then
                                 propertyTable.healthReport = "Health check failed: " .. tostring(err) ..
-                                    "\nAction: Run 'agvs-nb3 install-lr-plugin' and 'agvs-nb3 store-key' in Terminal."
+                                    "\nAction: Run 'agvs-restore install-lr-plugin' and 'agvs-restore store-key' in Terminal."
                             else
                                 local keyStatus = res.api_key_found
                                     and ("Authenticated (" .. tostring(res.masked_key or "***") .. ")")
-                                    or "MISSING — run 'agvs-nb3 store-key' in Terminal to save to macOS Keychain"
+                                    or "MISSING — run 'agvs-restore store-key' in Terminal to save to macOS Keychain"
                                 propertyTable.healthReport = string.format(
-                                    "Model: %s | SDK: google-genai %s\nGEMINI_API_KEY: %s\nexiftool: %s | ffmpeg: %s",
-                                    tostring(res.model_id or "gemini-nano-banana-3"),
+                                    "Active Model (studio.conf): %s | SDK: google-genai %s\nGEMINI_API_KEY: %s\nexiftool: %s | ffmpeg: %s",
+                                    tostring(res.model_id or "configured"),
                                     tostring(res.google_genai_version or "installed"),
                                     keyStatus,
                                     tostring(res.exiftool or "missing"),
@@ -85,7 +85,7 @@ function PluginInfoProvider.sectionsForTopOfDialog(f, propertyTable)
                                     LrDialogs.message(
                                         "GEMINI_API_KEY Setup Required",
                                         "Finder-launched Lightroom Classic does not inherit shell .zshrc variables.\n\n" ..
-                                        "Run this one-time command in Terminal:\n  agvs-nb3 store-key\n\n" ..
+                                        "Run this one-time command in Terminal:\n  agvs-restore store-key\n\n" ..
                                         "That securely stores GEMINI_API_KEY in macOS Keychain ('AGVS_GEMINI_API_KEY').",
                                         "warning"
                                     )
