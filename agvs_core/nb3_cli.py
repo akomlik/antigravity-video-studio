@@ -60,12 +60,14 @@ def _is_batch_derivative(stem: str, all_folder_stems_folded: set[str]) -> bool:
 def install_lightroom_plugin(
     *,
     modules_dir: Optional[Path] = None,
-    copy_files: bool = False,
+    copy_files: bool = True,
     studio_root: Optional[Path] = None,
 ) -> dict[str, Any]:
     """
     Idempotently installs `lr_plugins/AGVSRestore.lrplugin` into
-    `~/Library/Application Support/Adobe/Lightroom/Modules/AGVSRestore.lrplugin`,
+    `~/Library/Application Support/Adobe/Lightroom/Modules/AGVSRestore.lrplugin`
+    (defaulting to a real local APFS directory copy so macOS Google Drive FileProvider
+    symlinks never interfere with Lightroom's C++ `AgToolkit` resource cache),
     clears quarantine xattrs, and writes `~/.config/antigravity_studio/lr_plugin_bridge.json` (0o600).
     """
     root = (studio_root or get_studio_root()).resolve()
@@ -330,7 +332,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_inst = sub.add_parser("install-lr-plugin", help="Install AGVSRestore.lrplugin into Lightroom Classic Modules")
     p_inst.add_argument("--target-dir", help="Custom Lightroom Modules folder override")
-    p_inst.add_argument("--copy", action="store_true", help="Copy files instead of creating a symlink")
+    p_inst.add_argument("--copy", action="store_true", help="Copy files into Modules (default)")
+    p_inst.add_argument("--symlink", action="store_true", help="Symlink instead of copying local bundle files")
     p_inst.add_argument("--json", action="store_true", help="Emit structured JSON status output")
 
     p_key = sub.add_parser("store-key", help="Safely store GEMINI_API_KEY in macOS Keychain for Finder-launched Lightroom")
@@ -356,7 +359,7 @@ def main(argv: Optional[list[str]] = None, *, client: Any = None) -> int:
             payload = _cmd_illustrate(args, client=client)
         elif args.command == "install-lr-plugin":
             target_dir = Path(args.target_dir).expanduser().resolve() if args.target_dir else None
-            payload = install_lightroom_plugin(modules_dir=target_dir, copy_files=args.copy)
+            payload = install_lightroom_plugin(modules_dir=target_dir, copy_files=not bool(args.symlink))
             if not want_json:
                 print(
                     f"Installed AGVSRestore.lrplugin ({payload['install_method']}) -> {payload['installed_path']}\n"

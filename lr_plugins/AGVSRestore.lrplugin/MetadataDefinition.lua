@@ -1,5 +1,8 @@
 return {
-    schemaVersion = 2,
+    schemaVersion = 1,
+    updateFromEarlierSchemaVersion = function(catalog, previousSchemaVersion)
+        -- Schema v1 initial definition
+    end,
     metadataFieldsForPhotos = {
         {
             id = "agvsOriginalFilename",

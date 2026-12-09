@@ -522,11 +522,16 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
     assert '["_agvs_stacked_original"] = true' in restore_menu_txt
     assert "addedPhoto:removeKeyword(hiddenOrigKw)" in restore_menu_txt
 
-    # Verify idempotent installer in isolated temp Modules directory
+    # Verify idempotent installer in isolated temp Modules directory (defaults to real local directory copy)
     fake_bridge = tmp_path / "lr_plugin_bridge.json"
     monkeypatch.setattr("agvs_core.nb3_cli.get_local_lr_plugin_bridge_file", lambda: fake_bridge)
     inst_info = install_lightroom_plugin(modules_dir=tmp_path / "Modules")
     installed_path = Path(inst_info["installed_path"])
-    assert installed_path.is_symlink()
+    assert installed_path.is_dir() and not installed_path.is_symlink()
     assert (installed_path / "Info.lua").exists()
+    assert (installed_path / "MetadataDefinition.lua").exists()
+    assert (installed_path / "Tagset.lua").exists()
     assert fake_bridge.exists()
+
+    inst_sym = install_lightroom_plugin(modules_dir=tmp_path / "ModulesSym", copy_files=False)
+    assert Path(inst_sym["installed_path"]).is_symlink()
