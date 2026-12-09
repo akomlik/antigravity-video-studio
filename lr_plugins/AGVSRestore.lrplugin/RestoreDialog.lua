@@ -6,8 +6,11 @@ local LrView = import 'LrView'
 
 local RestoreDialog = {}
 
-function RestoreDialog.present(selectedPhotos)
+function RestoreDialog.present(selectedPhotos, batchStats)
     local count = selectedPhotos and #selectedPhotos or 0
+    local stats = batchStats or {}
+    local unprocessedCount = tonumber(stats.unprocessedCount) or count
+    local alreadyProcessedCount = tonumber(stats.alreadyProcessedCount) or 0
     local resultOptions = nil
 
     LrFunctionContext.callWithContext("AGVSRestoreModalDialog", function(context)
@@ -23,16 +26,22 @@ function RestoreDialog.present(selectedPhotos)
         props.stackAbove = (prefs.stackAbove == nil) and true or prefs.stackAbove
         props.copyMetadata = (prefs.copyMetadata == nil) and true or prefs.copyMetadata
         props.hideOriginalInSmartFolders = (prefs.hideOriginalInSmartFolders == nil) and true or prefs.hideOriginalInSmartFolders
+        local defaultSkip = (count > 1) and ((prefs.skipAlreadyProcessed == nil) and true or prefs.skipAlreadyProcessed) or false
+        props.skipAlreadyProcessed = defaultSkip
 
         local f = LrView.osFactory()
         local selectionSummary
         if count == 1 then
             local name = selectedPhotos[1]:getFormattedMetadata("fileName") or "1 selected photo"
-            selectionSummary = "Selected Photo: " .. name .. " (1:1 aspect-padded, Develop adjustments & crop applied)"
+            local cloneNote = (alreadyProcessedCount > 0) and " [already has clone — will create next -NN]" or ""
+            selectionSummary = "Selected Photo: " .. name .. cloneNote
         else
             selectionSummary = string.format(
-                "Batch Selection: %d photos selected (1:1 aspect-padded, Develop adjustments & crops applied)",
-                count
+                "Batch Selection: %d selected — %d unprocessed original%s, %d already have restored/PS clones",
+                count,
+                unprocessedCount,
+                (unprocessedCount == 1) and "" or "s",
+                alreadyProcessedCount
             )
         end
 
@@ -194,16 +203,44 @@ function RestoreDialog.present(selectedPhotos)
                 title = "Hide underlying original in Published Smart Folders (set Label=\"stack\" & AGVS Stack Role)",
                 value = LrView.bind("hideOriginalInSmartFolders"),
             },
+
+            f:checkbox {
+                title = string.format(
+                    "Skip photos that already have a restored or Photoshop clone (%d unprocessed of %d selected)",
+                    unprocessedCount,
+                    count
+                ),
+                value = LrView.bind("skipAlreadyProcessed"),
+                enabled = (count > 1 and alreadyProcessedCount > 0),
+            },
         }
 
-        local action = LrDialogs.presentModalDialog {
+        local runLabel = "Restore Photo"
+        if count > 1 then
+            if unprocessedCount > 0 and alreadyProcessedCount > 0 then
+                runLabel = string.format("Restore Photos (%d new)", unprocessedCount)
+            else
+                runLabel = string.format("Restore %d Photos", count)
+            end
+        end
+
+        local dialogArgs = {
             title = "AGVS Restore & Colorize",
             contents = contents,
-            actionVerb = (count > 1) and string.format("Restore %d Photos", count) or "Restore Photo",
+            actionVerb = runLabel,
             cancelVerb = "Cancel",
         }
+        if count > 1 and unprocessedCount > 0 and alreadyProcessedCount > 0 then
+            dialogArgs.otherVerb = string.format("Select %d Unprocessed in Grid", unprocessedCount)
+        end
 
-        if action == "ok" then
+        local action = LrDialogs.presentModalDialog(dialogArgs)
+
+        if action == "other" then
+            resultOptions = {
+                selectUnprocessedOnly = true,
+            }
+        elseif action == "ok" then
             prefs.operation = props.operation
             prefs.eraHint = props.eraHint or ""
             prefs.numCandidates = props.numCandidates
@@ -213,6 +250,9 @@ function RestoreDialog.present(selectedPhotos)
             prefs.stackAbove = props.stackAbove
             prefs.copyMetadata = props.copyMetadata
             prefs.hideOriginalInSmartFolders = props.hideOriginalInSmartFolders
+            if count > 1 then
+                prefs.skipAlreadyProcessed = props.skipAlreadyProcessed
+            end
 
             resultOptions = {
                 operation = props.operation,
@@ -224,6 +264,7 @@ function RestoreDialog.present(selectedPhotos)
                 stackAbove = props.stackAbove and true or false,
                 copyMetadata = props.copyMetadata and true or false,
                 hideOriginalInSmartFolders = props.hideOriginalInSmartFolders and true or false,
+                skipAlreadyProcessed = (count > 1 and props.skipAlreadyProcessed) and true or false,
             }
         end
     end)

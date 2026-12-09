@@ -311,6 +311,150 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
     return importedCount
 end
 
+local IMAGE_EXT_SET = {
+    jpg = true,
+    jpeg = true,
+    tif = true,
+    tiff = true,
+    png = true,
+    dng = true,
+    psd = true,
+    psb = true,
+    webp = true,
+    heic = true,
+}
+
+local function getFolderImageStems(folderPath, folderCache)
+    if not folderPath or folderPath == "" then
+        return {}
+    end
+    if folderCache[folderPath] then
+        return folderCache[folderPath]
+    end
+    local stems = {}
+    pcall(function()
+        if LrFileUtils.exists(folderPath) == "directory" then
+            for entryPath in LrFileUtils.files(folderPath) do
+                local ext = (LrPathUtils.extension(entryPath) or ""):lower()
+                if IMAGE_EXT_SET[ext] then
+                    local leaf = LrPathUtils.leafName(entryPath) or ""
+                    local stem = (LrPathUtils.removeExtension(leaf) or ""):lower()
+                    if stem ~= "" then
+                        stems[stem] = true
+                    end
+                end
+            end
+        end
+    end)
+    folderCache[folderPath] = stems
+    return stems
+end
+
+local function isDerivativePhoto(photo, folderStems)
+    local rawKws = photo:getRawMetadata("keywords") or {}
+    for _, kw in ipairs(rawKws) do
+        local okN, kwName = pcall(function() return kw:getName() end)
+        local folded = (okN and type(kwName) == "string") and kwName:lower() or ""
+        if folded == "_agvs_restored" or folded == "_agvs_stacked_original" then
+            return true
+        end
+    end
+
+    local lbl = (photo:getFormattedMetadata("label") or ""):lower()
+    if lbl == "stack" then
+        return true
+    end
+
+    local okOrigProp, origProp = pcall(function()
+        return photo:getPropertyForPlugin(_PLUGIN, "agvsOriginalFilename")
+    end)
+    if okOrigProp and type(origProp) == "string" and origProp ~= "" then
+        return true
+    end
+
+    local fileName = photo:getFormattedMetadata("fileName") or LrPathUtils.leafName(photo:getRawMetadata("path") or "") or ""
+    local lowerFile = fileName:lower()
+    local okPres, preserved = pcall(function()
+        return photo:getFormattedMetadata("preservedFileName")
+    end)
+    if okPres and type(preserved) == "string" and preserved ~= "" and preserved:lower() ~= lowerFile then
+        return true
+    end
+
+    local stem = (LrPathUtils.removeExtension(fileName) or ""):lower()
+    if stem:match("%-edit$") or stem:match("%-edit%-%d+$") or stem:find("_agvs_", 1, true) or stem:match("_nb%d+_") then
+        return true
+    end
+
+    local prefix = stem:match("^(.+)%-%d+$")
+    if prefix and folderStems[prefix] then
+        return true
+    end
+
+    return false
+end
+
+local function photoAlreadyHasProcessedClone(photo, folderCache)
+    local rawPath = photo:getRawMetadata("path") or ""
+    local folderPath = (rawPath ~= "") and LrPathUtils.parent(rawPath) or ""
+    local folderStems = getFolderImageStems(folderPath, folderCache)
+
+    if isDerivativePhoto(photo, folderStems) then
+        return true
+    end
+
+    if photo:getRawMetadata("isInStackInFolder") then
+        local members = photo:getRawMetadata("stackInFolderMembers") or {}
+        for _, member in ipairs(members) do
+            if isDerivativePhoto(member, folderStems) then
+                return true
+            end
+        end
+    end
+
+    local fileName = photo:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath) or ""
+    local stem = (LrPathUtils.removeExtension(fileName) or ""):lower()
+    if stem ~= "" then
+        local seqPrefix = stem .. "-"
+        local editExact = stem .. "-edit"
+        for otherStem, _ in pairs(folderStems) do
+            if otherStem == editExact then
+                return true
+            elseif otherStem:sub(1, #seqPrefix) == seqPrefix then
+                local tail = otherStem:sub(#seqPrefix + 1)
+                if tail:match("^%d+$") or tail:match("^edit%-%d+$") then
+                    return true
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+local function partitionUnprocessedPhotos(photos)
+    local folderCache = {}
+    local unprocessed = {}
+    local processedCount = 0
+    local seenIds = {}
+
+    for _, photo in ipairs(photos) do
+        local id = photo and photo.localIdentifier
+        if not id or not seenIds[id] then
+            if id then
+                seenIds[id] = true
+            end
+            if photoAlreadyHasProcessedClone(photo, folderCache) then
+                processedCount = processedCount + 1
+            else
+                unprocessed[#unprocessed + 1] = photo
+            end
+        end
+    end
+
+    return unprocessed, processedCount
+end
+
 LrTasks.startAsyncTask(function()
     local catalog = LrApplication.activeCatalog()
     local targetPhotos = catalog:getTargetPhotos() or {}
@@ -333,14 +477,64 @@ LrTasks.startAsyncTask(function()
         return
     end
 
-    local options = RestoreDialog.present(targetPhotos)
+    local unprocessedPhotos, alreadyProcessedCount = partitionUnprocessedPhotos(targetPhotos)
+    local options = RestoreDialog.present(targetPhotos, {
+        totalCount = #targetPhotos,
+        unprocessedCount = #unprocessedPhotos,
+        alreadyProcessedCount = alreadyProcessedCount,
+    })
     if not options then
+        return
+    end
+
+    if options.selectUnprocessedOnly then
+        if #unprocessedPhotos == 0 then
+            LrDialogs.message(
+                "AGVS Select Unprocessed Originals",
+                "Every selected photo already has a restored or Photoshop derivative.",
+                "info"
+            )
+        else
+            local okSel, selErr = pcall(function()
+                catalog:setSelectedPhotos(unprocessedPhotos[1], unprocessedPhotos)
+            end)
+            if okSel then
+                LrDialogs.message(
+                    "AGVS Unprocessed Originals Selected",
+                    string.format(
+                        "Highlighted %d unprocessed original photo%s in Library Grid (skipped %d already-processed photo%s).",
+                        #unprocessedPhotos,
+                        (#unprocessedPhotos == 1) and "" or "s",
+                        alreadyProcessedCount,
+                        (alreadyProcessedCount == 1) and "" or "s"
+                    ),
+                    "info"
+                )
+            else
+                LrDialogs.showError("Switch to Library Grid view ('G') first to highlight unprocessed photos.\n\n" .. tostring(selErr))
+            end
+        end
+        return
+    end
+
+    local photosToProcess = options.skipAlreadyProcessed and unprocessedPhotos or targetPhotos
+    if #photosToProcess == 0 then
+        LrDialogs.message(
+            "AGVS Restore & Colorize",
+            string.format(
+                "All %d selected photo%s already have a restored or Photoshop clone.\n\n" ..
+                "Uncheck 'Skip photos that already have a restored or Photoshop clone' if you want to generate additional -NN versions.",
+                #targetPhotos,
+                (#targetPhotos == 1) and "" or "s"
+            ),
+            "info"
+        )
         return
     end
 
     local prefs = LrPrefs.prefsForPlugin()
     local activeCollectionEntries = collectActiveRegularCollections(catalog)
-    local total = #targetPhotos
+    local total = #photosToProcess
     local restoredPhotos = 0
     local importedFiles = 0
     local errors = {}
@@ -349,7 +543,7 @@ LrTasks.startAsyncTask(function()
         title = "AGVS Archival Restore",
     }
 
-    for i, sourcePhoto in ipairs(targetPhotos) do
+    for i, sourcePhoto in ipairs(photosToProcess) do
         if progressScope:isCanceled() then
             break
         end

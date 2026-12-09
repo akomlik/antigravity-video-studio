@@ -117,6 +117,16 @@ Because Lightroom Classic is normally launched from Finder/Dock (which does not 
      - `Hide original from Smart Folders (Label="stack" + _AGVS_Stacked_Original)` (enabled by default)
 4. Switch the right-hand Metadata panel `Preset` dropdown once to **`EXIF and IPTC (AGVS)`** to see **`Original Source File`** right under `File Name`.
 
+### 5.2b Batch-Processing an Entire Year (`1975`, `1976`, `1980`..`1985`) — Skipping Existing Clones
+Lightroom's built-in Library Filter has no native *"Unstacked / No Photoshop Clone"* rule, so `AGVSRestore.lrplugin` builds smart unprocessed-original detection right into **`AGVS Restore & Colorize...`**:
+
+1. Click a parent year folder in the Folders panel (e.g. **`1975`**, with `Library -> Show Photos in Subfolders` enabled) and press **`Cmd+A`** in Grid view (`G`).
+2. Open **`File -> Plug-in Extras -> AGVS Restore & Colorize...`**:
+   - The dialog automatically scans all selected photos, their folder stacks, `XMP:PreservedFileName`, `_AGVS_Restored` / `_AGVS_Stacked_Original`, `Label="stack"`, and sibling `<Stem>-NN` / `-Edit` files on disk, showing:
+     `Batch Selection: 46 selected — 21 unprocessed originals, 25 already have restored/PS clones`.
+   - **Direct Batch Run:** Leave **`[x] Skip photos that already have a restored or Photoshop clone`** checked and click **`Restore Photos (21 new)`** to process *only* the untouched scans (skipping both AGVS stacks and legacy Photoshop `-NN` / `-Edit` clones).
+   - **Visual Grid Preview First:** Click **`Select 21 Unprocessed in Grid`** (bottom-left button) to close the dialog and highlight *only* the unprocessed originals directly in Lightroom's Library Grid — handy if you want to `Cmd+Click` to deselect any test/throwaway frames before running the batch.
+
 ### 5.3 Published Smart Folders & Top-of-Stack Hygiene
 Lightroom Classic's Smart Collection / Published Smart Folder engine has **no native `Stack Position == 1` rule**. To ensure only the best top-of-stack restored version publishes to `Best-Pics`, `Last-Year`, or event Smart Folders (while keeping raw scans safely stacked underneath in the folder):
 
