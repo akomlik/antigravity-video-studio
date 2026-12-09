@@ -6,10 +6,11 @@ return {
     LrPluginName = "AGVS Restore & Colorize",
     LrPluginInfoUrl = "https://github.com/akomlik/antigravity-video-studio",
 
-    VERSION = { major = 3, minor = 1, revision = 0, build = 1 },
+    VERSION = { major = 3, minor = 1, revision = 0, build = 2 },
 
     LrPluginInfoProvider = "PluginInfoProvider.lua",
     LrMetadataProvider = "MetadataDefinition.lua",
+    LrMetadataTagsetFactory = "Tagset.lua",
 
     LrExportMenuItems = {
         {

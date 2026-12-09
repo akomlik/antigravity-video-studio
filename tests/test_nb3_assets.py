@@ -468,6 +468,20 @@ def test_exif_preserved_filename_and_restoration_modify_date(tmp_path: Path) -> 
     assert "institute-40" in kw_list
     assert "_AGVS_Stacked_Original" not in kw_list
 
+    # Second-generation restore from 76xx-05-01.jpg must trace back to root 76xx-05.jpg (not 76xx-05-01.jpg)
+    from agvs_core.photo_restore import resolve_root_original_source
+
+    derived_seq1 = tmp_path / "76xx-05-01.jpg"
+    derived.rename(derived_seq1)
+    assert resolve_root_original_source(derived_seq1, tmp_path) == ("76xx-05.jpg", "76xx-05")
+    derived_seq2 = _make_sample_jpg(tmp_path / "76xx-05-02.jpg", size=(80, 90))
+    assert copy_archival_exif_metadata(derived_seq1, derived_seq2, restored_at=fixed_now) is True
+    raw2 = subprocess.check_output(
+        [exiftool_bin, "-j", "-PreservedFileName", str(derived_seq2)],
+        text=True,
+    )
+    assert json.loads(raw2)[0].get("PreservedFileName") == "76xx-05.jpg"
+
 
 def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
     tmp_path: Path,
@@ -479,6 +493,7 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
         "Info.lua",
         "BridgeUtils.lua",
         "MetadataDefinition.lua",
+        "Tagset.lua",
         "RestoreDialog.lua",
         "RestoreMenuItem.lua",
         "SyncStackMenuItem.lua",

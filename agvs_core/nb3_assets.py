@@ -491,6 +491,37 @@ def _save_formatted_output(
     return out_path
 
 
+def resolve_root_original_source(meta_src: Path, dest_dir: Optional[Path] = None) -> tuple[str, str]:
+    """
+    Resolves `(original_filename, original_stem)` back to the root archival scan even when
+    re-restoring an existing `<OrigStem>-NN.<ext>` derivative (e.g. `76xx-03-01.jpg` -> `("76xx-03.jpg", "76xx-03")`).
+    """
+    src_p = Path(meta_src)
+    exiftool_bin = find_binary("exiftool", required=False)
+    if exiftool_bin and src_p.exists():
+        res = subprocess.run(
+            [exiftool_bin, "-s3", "-XMP-xmpMM:PreservedFileName", str(src_p)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        preserved = (res.stdout or "").strip()
+        if res.returncode == 0 and preserved:
+            preserved_name = Path(preserved).name
+            return preserved_name, Path(preserved_name).stem
+
+    check_dir = Path(dest_dir) if dest_dir is not None else src_p.parent
+    m = re.match(r"^(.+)-(\d+)$", src_p.stem)
+    if m and check_dir.exists() and check_dir.is_dir():
+        candidate_stem = m.group(1)
+        for ext in (src_p.suffix, ".jpg", ".JPG", ".jpeg", ".tif", ".tiff", ".png"):
+            if ext and (check_dir / f"{candidate_stem}{ext}").is_file():
+                root_file = check_dir / f"{candidate_stem}{ext}"
+                return root_file.name, candidate_stem
+
+    return src_p.name, src_p.stem
+
+
 def copy_archival_exif_metadata(
     source_meta_path: Optional[Path],
     target_path: Path,
@@ -501,7 +532,7 @@ def copy_archival_exif_metadata(
     """
     Copies archival capture date (`DateTimeOriginal`), caption/title, GPS, location, rating/pick, and keywords
     from `source_meta_path` onto `target_path` via `exiftool`, while following Adobe Photoshop's derivative convention:
-      - `XMP-xmpMM:PreservedFileName` = original source filename (populats Lightroom's "Original Filename")
+      - `XMP-xmpMM:PreservedFileName` = root original source filename
       - `IFD0:ModifyDate` ("Date Time"), `XMP-xmp:ModifyDate`, `XMP-xmp:MetadataDate` = timestamp of restoration
       - `Software` & `XMP-xmp:CreatorTool` = dynamic `AGVS Restore (<active_model_id>)`
       - Strips raw Camera Raw crop/grayscale tags (`-XMP-crs:All=`) so Lightroom does not double-crop.
@@ -521,7 +552,7 @@ def copy_archival_exif_metadata(
 
     if source_meta_path is not None and Path(source_meta_path).exists():
         src_p = Path(source_meta_path)
-        orig_filename = src_p.name
+        orig_filename, _ = resolve_root_original_source(src_p, target_path.parent)
         cmd = [
             exiftool_bin,
             "-charset",
@@ -733,9 +764,9 @@ def restore_archival_photo(
         raise FileNotFoundError(f"Source archival photo not found: {src}")
 
     meta_src = Path(original_metadata_source).expanduser().resolve() if original_metadata_source else src
-    orig_stem = meta_src.stem
     dest_dir = Path(output_dir).expanduser().resolve() if output_dir else meta_src.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
+    _, orig_stem = resolve_root_original_source(meta_src, dest_dir)
 
     with Image.open(src) as raw_im:
         upright = ImageOps.exif_transpose(raw_im).convert("RGB")
@@ -854,11 +885,11 @@ def outpaint_still_to_16x9(
         raise FileNotFoundError(f"Source still not found for 16:9 outpainting: {src}")
 
     meta_src = Path(original_metadata_source).expanduser().resolve() if original_metadata_source else src
-    orig_stem = meta_src.stem
     src_sha = sha256_file(src)
     ext = "tif" if cfg.output_format == "tif" else "jpg"
     dest_dir = Path(output_dir).expanduser().resolve() if output_dir else meta_src.parent
     dest_dir.mkdir(parents=True, exist_ok=True)
+    _, orig_stem = resolve_root_original_source(meta_src, dest_dir)
     allocated_paths = (
         [Path(output_path).expanduser().resolve()]
         if (output_path is not None and cfg.num_candidates == 1)

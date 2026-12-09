@@ -1,6 +1,24 @@
 return {
-    schemaVersion = 1,
+    schemaVersion = 2,
     metadataFieldsForPhotos = {
+        {
+            id = "agvsOriginalFilename",
+            title = "Original Source File",
+            dataType = "string",
+            readOnly = true,
+            searchable = true,
+            browsable = true,
+            version = 1,
+        },
+        {
+            id = "agvsRestoredAt",
+            title = "Restored Date/Time",
+            dataType = "string",
+            readOnly = true,
+            searchable = true,
+            browsable = true,
+            version = 1,
+        },
         {
             id = "agvsStackRole",
             title = "AGVS Stack Role",

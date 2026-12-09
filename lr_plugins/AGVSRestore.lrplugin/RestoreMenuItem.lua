@@ -146,9 +146,37 @@ local function exportDevelopedIntermediate(sourcePhoto, tempDir, outputFormat)
     return nil, "Lightroom export session produced zero renditions"
 end
 
+local function resolveRootOriginalFilename(sourcePhoto)
+    local okProp, existingOrig = pcall(function()
+        return sourcePhoto:getPropertyForPlugin(_PLUGIN, "agvsOriginalFilename")
+    end)
+    if okProp and type(existingOrig) == "string" and existingOrig ~= "" then
+        return existingOrig
+    end
+
+    local okPreserved, preserved = pcall(function()
+        return sourcePhoto:getFormattedMetadata("preservedFileName")
+    end)
+    if okPreserved and type(preserved) == "string" and preserved ~= "" then
+        return preserved
+    end
+
+    local okFile, curName = pcall(function()
+        return sourcePhoto:getFormattedMetadata("fileName")
+    end)
+    if okFile and type(curName) == "string" and curName ~= "" then
+        return curName
+    end
+
+    local rawPath = sourcePhoto:getRawMetadata("path") or ""
+    return LrPathUtils.leafName(rawPath) or ""
+end
+
 local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, options, activeCollectionEntries)
     local importedCount = 0
     local snap = options.copyMetadata and snapshotSourceCatalogMetadata(sourcePhoto) or nil
+    local rootOriginalFilename = resolveRootOriginalFilename(sourcePhoto)
+    local restoredTimestamp = os.date("%Y-%m-%d %H:%M:%S")
 
     catalog:withWriteAccessDo("AGVS Restore & Colorize", function()
         local trackingKw = catalog:createKeyword("_AGVS_Restored", {}, false, nil, true)
@@ -182,6 +210,14 @@ local function importAndCatalogOutputs(catalog, sourcePhoto, outputPaths, option
                     if trackingKw then
                         addedPhoto:addKeyword(trackingKw)
                     end
+                    if rootOriginalFilename ~= "" then
+                        pcall(function()
+                            addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsOriginalFilename", rootOriginalFilename)
+                        end)
+                    end
+                    pcall(function()
+                        addedPhoto:setPropertyForPlugin(_PLUGIN, "agvsRestoredAt", restoredTimestamp)
+                    end)
 
                     if options.copyMetadata and snap then
                         if snap.rating and snap.rating > 0 then
