@@ -18,6 +18,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 from agvs_core.audio_dsp import (
     build_broadcast_audio_mixes,
     calculate_bgm_gains,
+    compute_bgm_dynamic_lift_curve,
+    detect_stem_speech_subwindows,
     get_audio_duration,
     merge_speech_windows,
     prepare_boosted_dialog_stems,
@@ -26,6 +28,7 @@ from agvs_core.audio_dsp import (
 )
 from agvs_core.bookends import generate_project_bookends
 from agvs_core.config import (
+    assert_no_private_residence_pii,
     find_binary,
     get_cache_dir,
     get_exports_dir,
@@ -320,41 +323,42 @@ def make_bgm_ducking_effects(
     clip_start_s: float,
     clip_dur_s: float,
     speech_windows: list[tuple[float, float]],
-    duck_db: float = 15.0,
+    duck_db: float = 14.0,
     ramp_s: float = 0.35,
     intro_fade_s: float = 0.0,
+    source_in_s: float = 0.0,
+    lift_points: list[tuple[float, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Build deterministic FilmCraft `volume` keyframes for an A2 music clip so live GUI preview
-    and CLI exports smoothly duck music by `-duck_db` across all speech windows (`vo_cues` + `boosted_dialogs`).
+    and CLI exports smoothly duck music by `-duck_db` across all speech windows (`vo_cues` + `boosted_dialogs`),
+    apply optional quiet-intro dynamic fader lift (`lift_points`), and anchor keyframe `time` ticks in
+    FilmCraft's source-media coordinate frame (`source_in_s + local_s`).
     """
     ticks_per_frame = TICKS_PER_SEC // 30
     dur_ticks = max(ticks_per_frame, int(round(clip_dur_s * 30)) * ticks_per_frame)
+    src_in_ticks = int(round(max(0.0, float(source_in_s)) * TICKS_PER_SEC))
     clip_end_s = clip_start_s + clip_dur_s
     duck_val = -abs(float(duck_db))
     ramp = max(0.10, float(ramp_s))
     merged = merge_speech_windows(speech_windows, min_gap_s=max(0.80, 2.0 * ramp + 0.10))
+    sorted_lift = sorted(lift_points or [], key=lambda x: float(x[0]))
 
-    def eval_env_db(t_global: float) -> float:
-        val = 0.0
-        for st, ed in merged:
-            a0 = max(0.0, st - ramp)
-            a1 = st
-            b0 = ed
-            b1 = ed + ramp
-            if a1 <= t_global <= b0:
-                val = min(val, duck_val)
-            elif a0 < t_global < a1 and a1 > a0:
-                frac = (t_global - a0) / (a1 - a0)
-                val = min(val, duck_val * frac)
-            elif b0 < t_global < b1:
-                frac = 1.0 - (t_global - b0) / ramp
-                val = min(val, duck_val * frac)
-        if intro_fade_s > 0.0 and t_global < intro_fade_s:
-            target_after = eval_env_db_no_intro(intro_fade_s)
-            frac_in = max(0.0, min(1.0, t_global / intro_fade_s))
-            return round(-48.0 + (target_after - (-48.0)) * frac_in, 2)
-        return round(val, 2)
+    def eval_lift_db(local_s: float) -> float:
+        if not sorted_lift:
+            return 0.0
+        if local_s <= sorted_lift[0][0]:
+            return float(sorted_lift[0][1])
+        if local_s >= sorted_lift[-1][0]:
+            return float(sorted_lift[-1][1])
+        for idx in range(len(sorted_lift) - 1):
+            t0, g0 = float(sorted_lift[idx][0]), float(sorted_lift[idx][1])
+            t1, g1 = float(sorted_lift[idx + 1][0]), float(sorted_lift[idx + 1][1])
+            if t0 <= local_s <= t1:
+                if t1 - t0 < 1e-4:
+                    return g1
+                return g0 + (g1 - g0) * ((local_s - t0) / (t1 - t0))
+        return 0.0
 
     def eval_env_db_no_intro(t_global: float) -> float:
         val = 0.0
@@ -371,6 +375,16 @@ def make_bgm_ducking_effects(
                 val = min(val, duck_val * (1.0 - (t_global - b0) / ramp))
         return round(val, 2)
 
+    def eval_total_db(t_global: float) -> float:
+        local_s = max(0.0, min(clip_dur_s, t_global - clip_start_s))
+        if intro_fade_s > 0.0 and t_global < intro_fade_s:
+            if t_global <= 0.01:
+                return -48.0
+            target_after = eval_env_db_no_intro(intro_fade_s) + eval_lift_db(max(0.0, intro_fade_s - clip_start_s))
+            frac_in = max(0.0, min(1.0, t_global / intro_fade_s))
+            return round(-48.0 + (target_after - (-48.0)) * frac_in, 2)
+        return round(eval_env_db_no_intro(t_global) + eval_lift_db(local_s), 2)
+
     bp_globals: list[float] = [clip_start_s, clip_end_s]
     if intro_fade_s > 0.0 and clip_start_s < intro_fade_s < clip_end_s:
         bp_globals.append(intro_fade_s)
@@ -378,15 +392,16 @@ def make_bgm_ducking_effects(
         for gpt in (max(0.0, st - ramp), st, ed, ed + ramp):
             if clip_start_s + 0.03 < gpt < clip_end_s - 0.03:
                 bp_globals.append(gpt)
+    for lt, _lg in sorted_lift:
+        gpt_lift = clip_start_s + float(lt)
+        if clip_start_s + 0.03 < gpt_lift < clip_end_s - 0.03:
+            bp_globals.append(gpt_lift)
 
     by_tick: dict[int, float] = {}
     for gpt in sorted(bp_globals):
-        if intro_fade_s > 0.0 and gpt < intro_fade_s:
-            lvl = -48.0 if gpt <= 0.01 else eval_env_db(gpt)
-        else:
-            lvl = eval_env_db_no_intro(gpt)
+        lvl = eval_total_db(gpt)
         local_s = max(0.0, min(clip_dur_s, gpt - clip_start_s))
-        t_tick = min(dur_ticks, max(0, int(round(local_s * 30)) * ticks_per_frame))
+        t_tick = src_in_ticks + min(dur_ticks, max(0, int(round(local_s * 30)) * ticks_per_frame))
         by_tick[t_tick] = lvl
 
     keyframes = [
@@ -555,17 +570,18 @@ def check_bgm_non_reuse_preflight(proj_dir: Path, bgm_relpath: str, allow_used: 
 
 
 def verify_music_non_reuse(fcproj_path: Path, seq: dict[str, Any], items: dict[str, Any], strict: bool = True) -> None:
+    audio_exts = (".mp3", ".m4a", ".wav", ".flac", ".aac")
     bgm_names: set[str] = set()
     for idx, track in enumerate(seq.get("audio_tracks", [])):
         tname = (track.get("name") or "").lower()
         if idx == 1 or "music" in tname or "bgm" in tname:
             for it in track.get("items", []):
                 name = it.get("name")
-                if name and name.endswith(".mp3"):
+                if name and name.lower().endswith(audio_exts):
                     bgm_names.add(name)
                 mid = str(it.get("item", it.get("media_id")))
                 file_p = items.get(mid, {}).get("kind", {}).get("Media", {}).get("media", {}).get("File", {}).get("path")
-                if file_p and file_p.endswith(".mp3"):
+                if file_p and file_p.lower().endswith(audio_exts):
                     bgm_names.add(Path(file_p).name)
 
     for bgm in bgm_names:
@@ -615,7 +631,7 @@ def check_landmark_synchronization_preflight(proj_dir: Path, cuts: list[dict[str
         is_flashback_or_exempt = bool(
             c.get("allow_out_of_order")
             or "flashback" in str(c.get("desc", "")).lower()
-            or src.lower().startswith(("ai_", "bookend_"))
+            or src.lower().startswith(("ai_", "bookend_", "dualcam_"))
         )
 
         ed = (item or {}).get("editorial") or {}
@@ -644,7 +660,7 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
     scripts_path = proj_dir / "narration_scripts.json"
     scripts = json.loads(scripts_path.read_text(encoding="utf-8")) if scripts_path.exists() else {"en": {}, "ua": {}, "ru": {}}
 
-    for lang in ("en", "ua", "ru", "es"):
+    for lang in ("en", "ua", "ru", "es", "tr"):
         entries: list[tuple[float, float, str]] = []
         for lsub in live_subtitles:
             txt = (lsub.get("text") or {}).get(lang)
@@ -705,6 +721,7 @@ def build_fcproj_document(
     seq_w: int = 3840,
     seq_h: int = 2160,
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
+    bgm_in_s: float = 0.0,
 ) -> dict[str, Any]:
     """
     Construct an in-memory FilmCraft schema v17 `.fcproj` JSON document with:
@@ -825,7 +842,15 @@ def build_fcproj_document(
         }
         return mid
 
-    bgm_media_id = register_media(bgm_track, "AudioOnly", dur_s=total_dur)
+    eff_single_bgm_in_s = max(
+        0.0,
+        float(
+            (bgm_tracks_spec[0].get("bgm_in_s") if bgm_tracks_spec and isinstance(bgm_tracks_spec[0], dict) and "bgm_in_s" in bgm_tracks_spec[0] else bgm_in_s)
+            or 0.0
+        ),
+    )
+    bgm_file_dur = max(10.0, dur_fn(bgm_track)) if bgm_track.exists() else max(10.0, total_dur + eff_single_bgm_in_s)
+    bgm_media_id = register_media(bgm_track, "AudioOnly", dur_s=max(bgm_file_dur, total_dur + eff_single_bgm_in_s))
 
     stem_media_ids: dict[str, int] = {}
     bd_aids: dict[int, int] = {}
@@ -958,9 +983,20 @@ def build_fcproj_document(
         if cnum in bd_by_cut:
             bd_cfg = bd_by_cut[cnum]
             if bd_cfg.get("duck_bgm", True):
-                duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
-                if cut_start_s + duck_off < cut_start_s + dur:
-                    dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + dur))
+                stem_file_p = proj_dir / str(bd_cfg["stem_file"])
+                if "duck_start_offset_s" in bd_cfg or duration_lookup is not None or not stem_file_p.exists():
+                    duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
+                    if cut_start_s + duck_off < cut_start_s + dur:
+                        dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + dur))
+                else:
+                    dialog_speech_windows.extend(
+                        detect_stem_speech_subwindows(
+                            stem_file_p,
+                            cut_start_s=cut_start_s,
+                            stem_in_s=float(bd_cfg.get("stem_in", 0.0)),
+                            dur_s=dur,
+                        )
+                    )
 
         if is_still and (cut.get("ken_burns") or cut.get("framing") == "blur_pillarbox"):
             kb = cut.get("ken_burns") or {
@@ -1121,36 +1157,47 @@ def build_fcproj_document(
             _, v_dur = active_vo_map[ckey]
             vo_speech_windows.append((st_s, st_s + v_dur))
     all_speech_windows = dialog_speech_windows + vo_speech_windows
-    bgm_duck_db = 14.5
+    bgm_duck_db = 14.0
     if bgm_track.exists() and duration_lookup is None:
         try:
             bgm_duck_db = float(calculate_bgm_gains(bgm_track)["swell_boost_db"])
         except Exception:
-            bgm_duck_db = 14.5
+            bgm_duck_db = 14.0
 
-    bgm_file_dur = max(10.0, dur_fn(bgm_track)) if bgm_track.exists() else max(10.0, total_dur)
     last_bgm_clip_id = None
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
+        from agvs_core.config import resolve_bgm_track_path
+
         prev_end_frames = 0
         for b_idx, b_item in enumerate(bgm_tracks_spec):
-            bp = studio_root / b_item["file"]
-            bp_dur = max(10.0, dur_fn(bp)) if bp.exists() else max(10.0, total_dur)
-            b_mid = bgm_media_id if bp.resolve() == bgm_track.resolve() else register_media(bp, "AudioOnly", dur_s=bp_dur)
-            if bp.exists():
-                b_cal = calculate_bgm_gains(bp)
+            bp = resolve_bgm_track_path(b_item["file"], studio_root=studio_root)
+            b_src_offset_s = max(0.0, float(b_item.get("bgm_in_s", 0.0) or 0.0))
+            bp_dur = max(10.0, dur_fn(bp)) if bp.exists() else max(10.0, total_dur + b_src_offset_s)
+            b_mid = bgm_media_id if bp.resolve() == bgm_track.resolve() else register_media(bp, "AudioOnly", dur_s=max(bp_dur, total_dur + b_src_offset_s))
+            raw_start_s = float(b_item.get("start_s", 0.0))
+            bst_frames = max(prev_end_frames, int(round(raw_start_s * 30)))
+            overlap_shift_s = max(0.0, (bst_frames / 30.0) - raw_start_s)
+            bend_frames = min(int(round(float(b_item.get("end_s", total_dur)) * 30)), int(round(total_dur * 30)))
+            rem_frames = max(0, bend_frames - bst_frames)
+            seg_cursor_frames = bst_frames
+            cur_src_in_s = (b_src_offset_s + overlap_shift_s) % bp_dur if bp_dur > 0 else 0.0
+            if bp.exists() and duration_lookup is None:
+                b_cal = calculate_bgm_gains(bp, start_s=cur_src_in_s, dur_s=max(1.0, rem_frames / 30.0))
                 track_gain_db = float(b_cal["riding_gain_db"])
                 track_duck_db = float(b_cal["swell_boost_db"])
             else:
                 track_gain_db = float(riding_gain_db)
                 track_duck_db = bgm_duck_db
-            bst_frames = max(prev_end_frames, int(round(float(b_item.get("start_s", 0.0)) * 30)))
-            bend_frames = min(int(round(float(b_item.get("end_s", total_dur)) * 30)), int(round(total_dur * 30)))
-            rem_frames = max(0, bend_frames - bst_frames)
-            seg_cursor_frames = bst_frames
             while rem_frames > 2:
-                seg_frames = min(int(round(bp_dur * 30)), rem_frames)
+                avail_frames = max(3, int(round((bp_dur - cur_src_in_s) * 30)))
+                seg_frames = min(avail_frames, rem_frames)
                 seg_cursor_s = seg_cursor_frames / 30.0
                 seg_dur = seg_frames / 30.0
+                seg_lift_pts = (
+                    compute_bgm_dynamic_lift_curve(bp, src_in_s=cur_src_in_s, seg_dur_s=seg_dur, riding_gain_db=track_gain_db)
+                    if bp.exists() and duration_lookup is None
+                    else []
+                )
                 bgm_clip_id = next_id
                 next_id += 1
                 last_bgm_clip_id = bgm_clip_id
@@ -1161,7 +1208,7 @@ def build_fcproj_document(
                     "label": "Caribbean",
                     "start": seg_cursor_frames * ticks_per_frame,
                     "duration": seg_frames * ticks_per_frame,
-                    "source_in": 0,
+                    "source_in": int(round(cur_src_in_s * TICKS_PER_SEC)),
                     "speed": 1.0,
                     "reverse": False,
                     "enabled": True,
@@ -1173,13 +1220,16 @@ def build_fcproj_document(
                         all_speech_windows,
                         duck_db=track_duck_db,
                         ramp_s=0.35,
-                        intro_fade_s=1.5 if seg_cursor_frames == 0 else 0.0,
+                        intro_fade_s=0.6 if seg_cursor_frames == 0 else 0.0,
+                        source_in_s=cur_src_in_s,
+                        lift_points=seg_lift_pts,
                     ),
                     "markers": [],
                     "gain_db": track_gain_db,
                     "frame_hold": None,
                     "scale_to_frame": False,
                 })
+                cur_src_in_s = 0.0
                 seg_cursor_frames += seg_frames
                 rem_frames -= seg_frames
             prev_end_frames = seg_cursor_frames
@@ -1187,10 +1237,17 @@ def build_fcproj_document(
         total_frames = int(round(total_dur * 30))
         rem_frames = total_frames
         bgm_cursor_frames = 0
+        cur_src_in_s = eff_single_bgm_in_s % bgm_file_dur if bgm_file_dur > 0 else 0.0
         while rem_frames > 2:
-            seg_frames = min(int(round(bgm_file_dur * 30)), rem_frames)
+            avail_frames = max(3, int(round((bgm_file_dur - cur_src_in_s) * 30)))
+            seg_frames = min(avail_frames, rem_frames)
             bgm_cursor_s = bgm_cursor_frames / 30.0
             seg_dur = seg_frames / 30.0
+            seg_lift_pts = (
+                compute_bgm_dynamic_lift_curve(bgm_track, src_in_s=cur_src_in_s, seg_dur_s=seg_dur, riding_gain_db=float(riding_gain_db))
+                if bgm_track.exists() and duration_lookup is None
+                else []
+            )
             bgm_clip_id = next_id
             next_id += 1
             last_bgm_clip_id = bgm_clip_id
@@ -1201,7 +1258,7 @@ def build_fcproj_document(
                 "label": "Caribbean",
                 "start": bgm_cursor_frames * ticks_per_frame,
                 "duration": seg_frames * ticks_per_frame,
-                "source_in": 0,
+                "source_in": int(round(cur_src_in_s * TICKS_PER_SEC)),
                 "speed": 1.0,
                 "reverse": False,
                 "enabled": True,
@@ -1213,13 +1270,16 @@ def build_fcproj_document(
                     all_speech_windows,
                     duck_db=bgm_duck_db,
                     ramp_s=0.35,
-                    intro_fade_s=1.5 if bgm_cursor_frames == 0 else 0.0,
+                    intro_fade_s=0.6 if bgm_cursor_frames == 0 else 0.0,
+                    source_in_s=cur_src_in_s,
+                    lift_points=seg_lift_pts,
                 ),
                 "markers": [],
                 "gain_db": float(riding_gain_db),
                 "frame_hold": None,
                 "scale_to_frame": False,
             })
+            cur_src_in_s = 0.0
             bgm_cursor_frames += seg_frames
             rem_frames -= seg_frames
 
@@ -1367,6 +1427,7 @@ def build_fcproj_document(
     c2_ua = parse_srt(proj_dir / "captions.ua.srt")
     c3_ru = parse_srt(proj_dir / "captions.ru.srt")
     c4_es = parse_srt(proj_dir / "captions.es.srt")
+    c5_tr = parse_srt(proj_dir / "captions.tr.srt")
 
     cap_style = {
         "font": "Inter",
@@ -1450,6 +1511,11 @@ def build_fcproj_document(
                 if c4_es
                 else []
             ),
+            *(
+                [{"id": 5, "name": "Türkçe", "format": "Subtitle", "language": "tr", "style": cap_style, "enabled": False, "locked": False, "sync_lock": True, "captions": c5_tr, "vtt_blocks": []}]
+                if c5_tr
+                else []
+            ),
         ],
         "markers": [],
         "mark_in": None,
@@ -1523,6 +1589,7 @@ def build_fcproj_from_spec(
     seq_w: int = 3840,
     seq_h: int = 2160,
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
+    bgm_in_s: float = 0.0,
 ) -> Path:
     doc = build_fcproj_document(
         proj_dir=proj_dir,
@@ -1540,6 +1607,7 @@ def build_fcproj_from_spec(
         seq_w=seq_w,
         seq_h=seq_h,
         bgm_tracks_spec=bgm_tracks_spec,
+        bgm_in_s=bgm_in_s,
     )
     fcproj_path.parent.mkdir(parents=True, exist_ok=True)
     fcproj_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -1665,17 +1733,40 @@ def polish_and_render_project(
                 and any(
                     e.get("effect") == "motion"
                     and "keyframes" not in e.get("params", {}).get("scale", {})
-                    and abs(
-                        float(
-                            e.get("params", {})
-                            .get("position", {})
-                            .get("value", {})
-                            .get("Vec2", {})
-                            .get("x", seq_w / 2.0)
+                    and (
+                        abs(
+                            float(
+                                e.get("params", {})
+                                .get("position", {})
+                                .get("value", {})
+                                .get("Vec2", {})
+                                .get("x", seq_w / 2.0)
+                            )
+                            - (seq_w / 2.0)
                         )
-                        - (seq_w / 2.0)
+                        > 1.0
+                        or abs(
+                            float(
+                                e.get("params", {})
+                                .get("position", {})
+                                .get("value", {})
+                                .get("Vec2", {})
+                                .get("y", seq_h / 2.0)
+                            )
+                            - (seq_h / 2.0)
+                        )
+                        > 1.0
+                        or abs(
+                            float(
+                                e.get("params", {})
+                                .get("scale", {})
+                                .get("value", {})
+                                .get("Float", 100.0)
+                            )
+                            - 100.0
+                        )
+                        > 0.1
                     )
-                    > 1.0
                     for e in it.get("effects", [])
                 )
             )
@@ -1802,7 +1893,7 @@ def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) 
     raw_mode = (spec.get("edition_visual_mode") or "universal_4k_remux").strip().lower()
     if raw_mode == "flickr_1080p":
         return "localized_flickr_1080p"
-    if raw_mode != "localized_4k_render" or spec.get("force_ru_4k"):
+    if raw_mode != "localized_4k_render" or spec.get("force_ru_4k") or str(spec.get("primary_language") or "").strip().lower() == "ru":
         return raw_mode
 
     pub_mode = str(spec.get("publishing_mode") or "").strip().lower()
@@ -1883,6 +1974,7 @@ def build_edition_export_plan(
         ("ua", "ukr", "Українська", proj_dir / "captions.ua.srt"),
         ("ru", "rus", "Русский", proj_dir / "captions.ru.srt"),
         ("es", "spa", "Español", proj_dir / "captions.es.srt"),
+        ("tr", "tur", "Türkçe", proj_dir / "captions.tr.srt"),
     ]
     present_srts = [(code, s_iso3, s_title, p) for code, s_iso3, s_title, p in srt_candidates if p.exists()]
     has_srts = any(code == "en" for code, _, _, _ in present_srts) and len(present_srts) >= 2
@@ -2024,6 +2116,82 @@ def execute_edition_exports(
     return produced
 
 
+def render_dual_cam_composites(
+    dual_cam_spec: list[dict[str, Any]],
+    raw_dir: Path,
+    overlays_dir: Path,
+    skip_render: bool = False,
+) -> None:
+    """Render declarative 4K 30fps simultaneous multi-camera `pip` and `split_screen` composites into `overlays/`."""
+    if not dual_cam_spec or skip_render:
+        return
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+
+    for comp in dual_cam_spec:
+        out_name = str(comp["output_file"])
+        out_path = overlays_dir / Path(out_name).name
+        hash_val = hashlib.sha256(json.dumps(comp, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        hash_file = overlays_dir / f".{out_path.stem}.sha256"
+        if out_path.exists() and out_path.stat().st_size > 100_000 and hash_file.exists() and hash_file.read_text().strip() == hash_val:
+            continue
+
+        src_a = raw_dir / str(comp["source_a"])
+        src_b = raw_dir / str(comp["source_b"])
+        in_a = float(comp.get("src_in_a", 0.0))
+        in_b = float(comp.get("src_in_b", 0.0))
+        dur = float(comp["dur"])
+        mode = str(comp.get("mode", "pip")).strip().lower()
+        border_hex = str(comp.get("border_color", "#F4EFE6"))
+
+        if mode == "split_screen":
+            crop_ax = int(round((3840 - 1916) * float(comp.get("crop_x_pct_a", 0.5))))
+            crop_bx = int(round((3840 - 1916) * float(comp.get("crop_x_pct_b", 0.5))))
+            vf = (
+                f"color=c={border_hex}:s=3840x2160:r=30:d={dur:.3f}[bg];"
+                f"[0:v]scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30,setpts=PTS-STARTPTS[va];"
+                f"[1:v]scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30,setpts=PTS-STARTPTS[vb];"
+                f"[bg][va]overlay=0:0:shortest=1[tmp];"
+                f"[tmp][vb]overlay=1924:0:shortest=1,format=yuv420p[vout]"
+            )
+        else:
+            pip_w = int(comp.get("pip_w", 1312))
+            pip_h = int(comp.get("pip_h", 738))
+            pad_px = int(comp.get("border_px", 8))
+            corner = str(comp.get("corner", "bottom_right")).strip().lower()
+            margin = int(comp.get("margin_px", 72))
+            if corner == "top_right":
+                ox, oy = f"W-w-{margin}", f"{margin}"
+            elif corner == "bottom_left":
+                ox, oy = f"{margin}", f"H-h-{margin}"
+            elif corner == "top_left":
+                ox, oy = f"{margin}", f"{margin}"
+            else:
+                ox, oy = f"W-w-{margin}", f"H-h-{margin}"
+            vf = (
+                f"[0:v]scale=3840:2160:flags=lanczos,fps=30,setpts=PTS-STARTPTS[va];"
+                f"[1:v]scale={pip_w}:{pip_h}:flags=lanczos,fps=30,setpts=PTS-STARTPTS,"
+                f"pad={pip_w + 2 * pad_px}:{pip_h + 2 * pad_px}:{pad_px}:{pad_px}:color={border_hex}[vb];"
+                f"[va][vb]overlay={ox}:{oy}:shortest=1,format=yuv420p[vout]"
+            )
+
+        cmd = [
+            ffmpeg_bin, "-y",
+            "-ss", f"{in_a:.3f}", "-t", f"{dur:.3f}", "-i", str(src_a),
+            "-ss", f"{in_b:.3f}", "-t", f"{dur:.3f}", "-i", str(src_b),
+            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-filter_complex", vf,
+            "-map", "[vout]", "-map", "2:a:0",
+            "-c:v", "hevc_videotoolbox", "-b:v", "55M", "-tag:v", "hvc1",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "aac", "-b:a", "192k",
+            "-shortest",
+            str(out_path),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+        hash_file.write_text(hash_val, encoding="utf-8")
+
+
 def build_project_timeline(
     proj_dir: Path,
     render_export: bool = False,
@@ -2050,9 +2218,20 @@ def build_project_timeline(
     fcproj_es_path = proj_dir / f"{proj_dir.name}_ES.fcproj"
 
     verify_zero_project_scripts(proj_dir)
+    assert_no_private_residence_pii(
+        {
+            "bookends": spec.get("bookends"),
+            "overlays": spec.get("overlays"),
+            "live_subtitles": spec.get("live_subtitles"),
+            "vo_cues": spec.get("vo_cues"),
+        },
+        context_label=f"{proj_dir.name}/timeline_spec.json",
+    )
     bgm_rel = spec["bgm_track"]
+    from agvs_core.config import resolve_bgm_track_path
+
     check_bgm_non_reuse_preflight(proj_dir, bgm_rel, allow_used=allow_used_music)
-    bgm_track = get_studio_root() / bgm_rel
+    bgm_track = resolve_bgm_track_path(bgm_rel, studio_root=get_studio_root())
 
     bookends_cfg = spec.get("bookends", {})
     if not mux_audio_only and bookends_cfg.get("enabled", False):
@@ -2080,6 +2259,12 @@ def build_project_timeline(
             generate_project_bookends(proj_dir, overlays_dir, first_clip=first_c, last_clip=last_c)
             bookends_hash_file.write_text(bookends_hash, encoding="utf-8")
 
+    render_dual_cam_composites(
+        spec.get("dual_cam_composites") or [],
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        skip_render=mux_audio_only,
+    )
     cuts_spec = attach_bookend_cuts_if_needed(spec["cuts"], bookends_cfg, overlays_dir=overlays_dir, raw_dir=raw_dir)
     overlays_spec = spec.get("overlays", [])
     check_landmark_synchronization_preflight(proj_dir, cuts_spec, overlays_spec)
@@ -2116,6 +2301,7 @@ def build_project_timeline(
     prepare_paced_voiceovers(proj_dir, vo_cues)
     generate_srt_subtitles(proj_dir, vo_cues, live_subtitles)
     prepare_boosted_dialog_stems(proj_dir, raw_dir, boosted_dialogs)
+    spec_bgm_in_s = float(spec.get("bgm_in_s", 0.0) or 0.0)
     riding_gain_db = build_broadcast_audio_mixes(
         proj_dir,
         raw_dir,
@@ -2128,19 +2314,20 @@ def build_project_timeline(
         vo_cues,
         bgm_tracks_spec=spec.get("bgm_tracks"),
         live_subtitles=live_subtitles,
+        bgm_in_s=spec_bgm_in_s,
     )
 
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_path, bgm_track, total_dur,
         cuts_spec, expanded_overlays_en, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="en", seq_w=seq_w, seq_h=seq_h,
-        bgm_tracks_spec=spec.get("bgm_tracks"),
+        bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
     )
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
         cuts_spec, expanded_overlays_ru, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
-        bgm_tracks_spec=spec.get("bgm_tracks"),
+        bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
     )
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
     polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
@@ -2151,7 +2338,7 @@ def build_project_timeline(
             proj_dir, raw_dir, overlays_dir, fcproj_es_path, bgm_track, total_dur,
             cuts_spec, expanded_overlays_es, boosted_dialogs, sfx_cues, vo_cues,
             riding_gain_db=riding_gain_db, edition="es", seq_w=seq_w, seq_h=seq_h,
-            bgm_tracks_spec=spec.get("bgm_tracks"),
+            bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
         )
         polish_and_render_project(fcproj_es_path, allow_used_music=allow_used_music, force_resolution=force_res)
 

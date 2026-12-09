@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 _FORBIDDEN_ABS_PREFIXES = ("/" + "Users/", "/" + "Volumes/", "/private/" + "var/folders/")
 
@@ -57,6 +57,7 @@ def load_config() -> dict:
             "cache_dir": "~/Movies/Cache_And_Previews",
             "exports_dir": "~/Movies/Exports",
             "archival_photos_dir": "/Volumes/Crucial-4T/Pictures",
+            "personal_music_dir": "~/Music/iTunes/iTunes Media/Music",
         },
         "catalogs": {
             "project_catalog_dir": "04_Project_Catalog",
@@ -138,6 +139,44 @@ def get_archival_photos_dir() -> Path:
     override = os.environ.get("ARCHIVAL_PHOTOS_DIR")
     val = override or _STORAGE.get("archival_photos_dir", "/Volumes/Crucial-4T/Pictures")
     return Path(val).expanduser().resolve()
+
+
+def get_personal_music_dir() -> Optional[Path]:
+    """Resolves Alexander's local DRM-free iMusic / iTunes Media directory (`~/Music/iTunes/iTunes Media/Music`)."""
+    override = os.environ.get("PERSONAL_MUSIC_DIR")
+    val = override or _STORAGE.get("personal_music_dir", "~/Music/iTunes/iTunes Media/Music")
+    if not val:
+        return None
+    p = Path(val).expanduser().resolve()
+    return p if p.exists() and p.is_dir() else None
+
+
+def get_matched_ride_music_dir() -> Path:
+    """Returns `~/Movies/Archival_Pulls/Matched_Ride_Music` for studio tracks matched from streamed on-ride music."""
+    return get_archival_pulls_dir() / "Matched_Ride_Music"
+
+
+def resolve_bgm_track_path(rel_or_spec: Union[Path, str], studio_root: Optional[Path] = None) -> Path:
+    """
+    Resolves a portable relative BGM track reference without freezing absolute machine paths:
+      - `personal_music/<Artist>/<Album>/<Track>.mp3` -> `<personal_music_dir>/<Artist>/<Album>/<Track>.mp3`
+      - `matched_ride_music/<Artist>_-_<Track>.mp3`   -> `<archival_pulls_dir>/Matched_Ride_Music/<Artist>_-_<Track>.mp3`
+      - `03_Audio_Library/01_Curated_BGM/...`         -> `<studio_root>/03_Audio_Library/01_Curated_BGM/...`
+    """
+    raw = str(rel_or_spec).strip()
+    ensure_relative_studio_path(raw)
+    if raw.startswith("personal_music/"):
+        sub = raw[len("personal_music/") :].lstrip("/")
+        pm_dir = get_personal_music_dir()
+        if pm_dir is None:
+            fallback = Path("~/Music/iTunes/iTunes Media/Music").expanduser().resolve()
+            return fallback / sub
+        return pm_dir / sub
+    if raw.startswith("matched_ride_music/"):
+        sub = raw[len("matched_ride_music/") :].lstrip("/")
+        return get_matched_ride_music_dir() / sub
+    root = (studio_root or STUDIO_ROOT).resolve()
+    return root / raw
 
 
 def get_lightroom_catalog_dir() -> Optional[Path]:
@@ -379,3 +418,49 @@ def get_gemini_voice_id(prefer_1password: bool = False) -> Optional[str]:
             pass
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Permanent Residence PII Redaction / Pre-Flight Guard
+# (Only permanent San Jose home + exact private unit numbers are blocked;
+# temporary vacation-stay streets in Palm Springs & Mallorca have no Strava
+# privacy radius and may be named freely.)
+# ---------------------------------------------------------------------------
+PRIVATE_RESIDENCE_PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bDoyle\s+(?:St|Street|Rd|Road)\.?\b", re.IGNORECASE), "West San Jose"),
+    (re.compile(r"(?<!\w)#\s*373\b", re.IGNORECASE), ""),
+    (re.compile(r"\bUnit\s*#?\s*373\b", re.IGNORECASE), ""),
+)
+
+
+def redact_private_residence_pii(text: str) -> str:
+    """Scrub private home/condo names, unit numbers, and residential street addresses from public/unlisted text."""
+    if not text:
+        return text
+    out = str(text)
+    for pat, repl in PRIVATE_RESIDENCE_PII_RULES:
+        out = pat.sub(repl, out)
+    out = re.sub(r" {2,}", " ", out)
+    return out
+
+
+def find_private_residence_pii_leaks(payload: Any) -> list[str]:
+    """Return any matched private home/lodging address tokens inside a JSON-serializable spec or string."""
+    blob = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    hits: list[str] = []
+    for pat, _ in PRIVATE_RESIDENCE_PII_RULES:
+        for m in pat.finditer(blob):
+            tok = m.group(0).strip()
+            if tok and tok not in hits:
+                hits.append(tok)
+    return hits
+
+
+def assert_no_private_residence_pii(payload: Any, context_label: str = "timeline_spec") -> None:
+    """Raise ValueError if private home/lodging addresses appear in user-facing cards, bookends, VO, or metadata."""
+    hits = find_private_residence_pii_leaks(payload)
+    if hits:
+        raise ValueError(
+            f"Privacy Law Violation in {context_label}: private residence/lodging identifier(s) {hits} "
+            "must never appear in video cards, bookends, voice-over, subtitles, or published metadata."
+        )

@@ -9,10 +9,12 @@ import json
 import os
 import re
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import find_binary, get_exports_dir, get_studio_root
+from agvs_core.config import find_binary, get_exports_dir, get_studio_root, redact_private_residence_pii
 
 TICKS_PER_SEC = 254016000000
 DEFAULT_YOUTUBE_PRIVACY_STATUS = "unlisted"
@@ -26,8 +28,8 @@ SCOPES = [
 OAUTH_DIR = Path("~/.config/antigravity_youtube").expanduser()
 TOKEN_FILE = OAUTH_DIR / "token.json"
 
-YT_WIRE_LANG = {"en": "en", "ua": "uk", "ru": "ru", "es": "es"}
-YT_LANG_NAMES = {"en": "English", "ua": "Українська (UA)", "ru": "Русский", "es": "Español"}
+YT_WIRE_LANG = {"en": "en", "ua": "uk", "ru": "ru", "es": "es", "tr": "tr"}
+YT_LANG_NAMES = {"en": "English", "ua": "Українська (UA)", "ru": "Русский", "es": "Español", "tr": "Türkçe"}
 
 
 def to_youtube_bcp47_lang(lang: str) -> str:
@@ -125,13 +127,30 @@ def extract_cues_and_chapters_from_fcproj(fcproj_path: Path) -> tuple[list[tuple
         elif st - chapters[-1][0] >= 10.0:
             chapters.append((st, clean_txt))
 
+    spec_bgm_by_name: dict[str, str] = {}
+    spec_json = fcproj_path.parent / "timeline_spec.json"
+    if spec_json.exists():
+        try:
+            spec_data = json.loads(spec_json.read_text(encoding="utf-8"))
+            spec_refs: list[str] = []
+            if spec_data.get("bgm_track"):
+                spec_refs.append(str(spec_data["bgm_track"]))
+            for bt in spec_data.get("bgm_tracks") or []:
+                if isinstance(bt, dict) and (bt.get("file") or bt.get("track")):
+                    spec_refs.append(str(bt.get("file") or bt.get("track")))
+            for ref in spec_refs:
+                spec_bgm_by_name[Path(ref).name] = ref
+        except Exception:
+            pass
+
     music_tracks: list[str] = []
     audio_tracks = seq.get("audio_tracks", [])
     if len(audio_tracks) > 1:
         for clip in audio_tracks[1].get("items", []):
             name = clip.get("name", "")
-            if name and name not in music_tracks:
-                music_tracks.append(name)
+            resolved_ref = spec_bgm_by_name.get(name, name)
+            if resolved_ref and resolved_ref not in music_tracks:
+                music_tracks.append(resolved_ref)
 
     return raw_cues, chapters, music_tracks
 
@@ -144,7 +163,23 @@ def write_srt(cues: list[tuple[float, float, str]], out_path: Path) -> None:
 
 
 def format_music_credit(filename: str) -> str:
-    stem = Path(filename).stem
+    norm = str(filename).strip()
+    if norm.startswith("matched_ride_music/"):
+        raw_stem = Path(norm).stem
+        if "_-_" in raw_stem:
+            art, trk = raw_stem.split("_-_", 1)
+            return f'"{trk.replace("_", " ").strip()}" by {art.replace("_", " ").strip()}'
+        return f'"{raw_stem.replace("_", " ").strip()}"'
+    if norm.startswith("personal_music/"):
+        rel_parts = Path(norm[len("personal_music/") :]).parts
+        raw_stem = Path(rel_parts[-1]).stem if rel_parts else Path(norm).stem
+        clean_title = re.sub(r"^\d+[\s._-]*", "", raw_stem).strip() or raw_stem
+        if len(rel_parts) >= 3:
+            return f'"{clean_title}" by {rel_parts[0]} ({rel_parts[1]})'
+        if len(rel_parts) == 2:
+            return f'"{clean_title}" by {rel_parts[0]}'
+        return f'"{clean_title}"'
+    stem = Path(norm).stem
     parts = stem.split("_")
     if len(parts) >= 4:
         bpm, mood, track, artist = parts[0], parts[1], parts[2], parts[3]
@@ -182,6 +217,7 @@ def generate_composite_thumbnail(
     hero_img_path: Path | None = None,
     prop_img_path: Path | None = None,
     backdrop_img_path: Path | None = None,
+    is_cycling: bool = True,
 ) -> bool:
     load_dotenv_if_needed()
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -203,16 +239,22 @@ def generate_composite_thumbnail(
             contents.append(Image.open(backdrop_img_path))
 
         bg_clause = (
-            "over the softly blurred scenic landscape and bike backdrop from the third image"
+            "over the crisp, sharp, well-lit landmark/scenic backdrop from the third image (keep any centerpiece landmark, stage, sculpture, or mountain sharp and clearly recognizable—never blur out a hero landmark!)"
             if has_backdrop
-            else "over a softly blurred scenic cycling road background"
+            else ("over a clean scenic cycling road background" if is_cycling else "over a warm festive evening background")
         )
+        subject_clause = (
+            "Place the smiling cyclist (including his road bicycle when visible in the first image) on the left"
+            if is_cycling
+            else "Place the smiling couple together holding hands from the first image (preserving both the woman and the man with their exact faces, glasses, and outfits—strictly NO bicycles!) on the left"
+        )
+        avoid_face_lbl = "the cyclist's face" if is_cycling else "either person's face"
         prompt = (
             f"Create a high-impact 16:9 YouTube thumbnail in the style of YouTube Studio's thumbnail designer. "
-            f"Place the smiling cyclist from the first image on the left {bg_clause}, "
-            f"and place a clean white-bordered die-cut sticker cutout of the key prop from the second image on the right. "
-            f"Across the top-right, render the bold ALL-CAPS headline '{headline_text}' in high-contrast yellow and white "
-            f"sans-serif typography with a clean dark drop shadow."
+            f"{subject_clause} {bg_clause}, "
+            f"and place a clean white-bordered angled photo card or sticker of the key prop/memory from the second image in the lower-right (leaving margin for YouTube's bottom-right duration badge). "
+            f"Across the top, render the bold ALL-CAPS headline '{headline_text}' in high-contrast yellow and white "
+            f"condensed sans-serif typography with a clean black outline and drop shadow—strictly avoiding covering {avoid_face_lbl} or any centerpiece landmark."
         )
         contents.append(prompt)
         resp = client.models.generate_content(
@@ -250,10 +292,10 @@ def localize_existing_thumbnail(
 
         client = genai.Client(api_key=api_key)
         prompt = (
-            f"Keep this exact image, cyclist portrait, background, and prop cutout 100% identical, "
-            f"and ONLY replace the top text \"{original_headline}\" with the {lang_label} text "
-            f"\"{localized_headline}\" in the exact same bold uppercase sans-serif font, size, "
-            f"drop shadow, and yellow-white-yellow word color pattern."
+            f"Keep this exact image, people, background, and prop cutout 100% identical, "
+            f"and ONLY replace the top text \"{original_headline}\" with the exact {lang_label} text "
+            f"\"{localized_headline}\" (spell every letter identically to \"{localized_headline}\") in the exact same bold uppercase sans-serif font, size, "
+            f"drop shadow, and yellow-white word color pattern."
         )
         resp = client.models.generate_content(
             model="gemini-3-pro-image",
@@ -273,8 +315,31 @@ def localize_existing_thumbnail(
 
 
 # ---------------------------------------------------------------------------
-# Facebook Promo Copy Generator
+# Facebook Promo Copy Generator (3-Line Visual-First Law — Zero "See More" Fold)
 # ---------------------------------------------------------------------------
+FB_HOOK_MAX_CHARS = 165
+
+
+def summarize_fb_three_line_hook(raw_text: str, fallback_title: str, max_chars: int = FB_HOOK_MAX_CHARS) -> str:
+    """Distill a multi-paragraph description into a single punchy teaser line (<= max_chars) so FB never collapses behind 'See more'."""
+    cleaned = re.sub(r"\s+", " ", (raw_text or "").lstrip(">*•- ")).strip()
+    if not cleaned:
+        cleaned = fallback_title.strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    first = sentences[0] if sentences else cleaned
+    if len(first) <= max_chars:
+        return first
+    # Prefer trimming cleanly at an em-dash, semicolon, or comma boundary before max_chars
+    window = first[: max_chars - 1]
+    for sep in (" — ", "—", "; ", ", "):
+        idx = window.rfind(sep)
+        if idx >= int(max_chars * 0.55):
+            return window[:idx].rstrip(" ,;—-") + "…"
+    sp = window.rfind(" ")
+    cut = window[:sp] if sp > 40 else window
+    return cut.rstrip(" ,;—-.") + "…"
+
+
 def build_facebook_promo(
     project_dir: Path,
     meta: dict[str, Any] | None = None,
@@ -320,12 +385,14 @@ def build_facebook_promo(
     ]
     lead_summary = desc_paras[0] if desc_paras else f"Highlights and scenes from {clean_title}."
     second_summary = desc_paras[1] if len(desc_paras) > 1 else ""
-    yt_cta_suffix = " (captions & links to other language versions in the description)" if has_other_langs else ""
+    short_hook_en = summarize_fb_three_line_hook(lead_summary, clean_title)
+    yt_cta_suffix = " (other languages in description)" if has_other_langs else ""
 
     # Auto-resolve Strava activity URL for cycling/GPX projects if not yet cached in metadata
-    strava_url = str(meta.get("strava_url") or "").strip()
-    strava_activity_id = meta.get("strava_activity_id")
-    if not strava_url:
+    skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip"
+    strava_url = "" if skip_strava else str(meta.get("strava_url") or "").strip()
+    strava_activity_id = None if skip_strava else meta.get("strava_activity_id")
+    if not strava_url and not skip_strava:
         try:
             from agvs_core.strava_intel import resolve_project_strava_activity
             s_info = resolve_project_strava_activity(project_dir, activity_id=strava_activity_id)
@@ -336,41 +403,34 @@ def build_facebook_promo(
                 meta["strava_url"] = strava_url
         except Exception:
             pass
-    strava_block_en = f"🧡 Strava Ride & Telemetry: {strava_url}\n\n" if strava_url else ""
     strava_line_ru = f"\n\n🧡 Трек и телеметрия в Strava: {strava_url}" if strava_url else ""
 
-    # IMPORTANT: In Facebook's Lexical composer, pasting multiple URLs in one block sets the
-    # active link-preview card to the LAST URL at the cursor (while putting earlier links behind
-    # the top-left `⇄` swap icon). Place Strava ABOVE and end the post on the YouTube URL!
-    opt1_body = (
-        f"{lead_summary}\n\n"
-        + (f"{second_summary}\n\n" if second_summary else "")
-        + strava_block_en
-        + f"🎬 Watch the 4K video on YouTube{yt_cta_suffix}:\n{yt_url}"
+    # 3-LINE VISUAL-FIRST FACEBOOK LAW (Dec 2026 Empirical 20-vs-10 A/B Standard):
+    # Keep Personal Feed copy strictly <= 3 lines (zero blank-line sprawl, zero "See more" collapse)
+    # so the 16:9 YouTube composite thumbnail (or native hero photo) dominates the viewport!
+    # IMPORTANT: When both Strava and YouTube URLs are included, place Strava on Line 2 and end Line 3
+    # on the YouTube URL so Facebook's Lexical composer selects the 16:9 YOUTUBE.COM preview card!
+    cta_line = (
+        f"🧡 Strava: {strava_url}  ·  🎬 4K Video{yt_cta_suffix}:"
+        if strava_url
+        else f"🎬 Watch in 4K{yt_cta_suffix}:"
+    )
+    opt1_body = f"{short_hook_en}\n{cta_line}\n{yt_url}"
+
+    opt2_body = f"{short_hook_en}\n🎬 Full 4K film in the first comment 👇"
+    opt2_first_comment = (
+        f"🎬 Watch in 4K{yt_cta_suffix}: {yt_url}"
+        + (f"\n🧡 Strava: {strava_url}" if strava_url else "")
     )
 
-    bullet_points = []
-    for ch in chapters[:4]:
-        lbl = ch.get("title", "") if isinstance(ch, dict) else ch[1]
-        if lbl and not lbl.startswith("202"):
-            bullet_points.append(f"• {lbl}")
-    bullets_str = "\n".join(bullet_points) if bullet_points else f"• {clean_title}"
-
-    opt2_body = (
-        f"{lead_summary}\n\n"
-        f"Highlights:\n{bullets_str}\n\n"
-        + strava_block_en
-        + f"🎬 Watch the full video{yt_cta_suffix}:\n{yt_url}"
-    )
-
-    ua_lead = locs.get("ua", {}).get("description", "").split("\n\n")[0] if locs.get("ua") else ""
-    opt3_body = (
-        f"{lead_summary}\n\n"
-        + (f"{ua_lead}\n\n" if ua_lead else "")
-        + strava_block_en
-        + f"🎬 Video: {yt_url}"
-        + (f"\n{lang_note}" if lang_note else "")
-    ).strip()
+    ua_raw = locs.get("ua", {}).get("description", "").split("\n\n")[0] if locs.get("ua") else ""
+    ru_raw = locs.get("ru", {}).get("description", "").split("\n\n")[0] if locs.get("ru") else ""
+    second_lang_hook = summarize_fb_three_line_hook(ua_raw or ru_raw, clean_title, max_chars=140) if (ua_raw or ru_raw) else ""
+    opt3_lines = [short_hook_en]
+    if second_lang_hook and second_lang_hook != short_hook_en:
+        opt3_lines.append(second_lang_hook)
+    opt3_lines.append(f"🎬 4K: {yt_url}")
+    opt3_body = "\n".join(opt3_lines[:3])
 
     ru_title = locs.get("ru", {}).get("title", title)
     date_match = re.search(r"(\d{4}-\d{2}-\d{2})", project_name)
@@ -381,7 +441,27 @@ def build_facebook_promo(
         [p.strip() for p in ru_desc.split("\n\n") if p.strip() and not p.strip().startswith(("#", "http", "🎵", "🔊", "🧡", "━━━━━━━━"))][:4]
     ) + strava_line_ru
 
-    flickr_tags = ["Mallorca", "cycling", "roadbike", "BleeqUP", "video"]
+    proj_yr = date_str[:4] if date_str else "2026"
+    is_ps_promo = any(
+        kw in f"{title}\n{project_dir.name}".lower()
+        for kw in ("palm springs", "coachella", "cv link", "sky valley", "indio hills", "beetle-spider", "hwy_74", "highway 74")
+    ) or any(kw in desc.lower() for kw in ("palm springs", "coachella valley", "cv link", "sky valley"))
+    is_mallorca = not is_ps_promo and (
+        bool(re.search(r"\bmallorca\b", f"{title}\n{project_dir.name}", re.IGNORECASE))
+        or any(
+            bool(re.search(rf"\b{kw}\b", desc.lower()))
+            for kw in ("mallorca", "alcúdia", "alcudia", "pollença", "pollenca", "buger", "sa pobla", "caimari", "lluc", "bonaire")
+        )
+    )
+    if is_ps_promo:
+        flickr_tags = ["PalmSprings", "California", "CoachellaValley", "cycling", "roadbike", "BleeqUP", "video"]
+        rec_flickr_album = f"{proj_yr} Palm Springs Cycling"
+    elif is_mallorca:
+        flickr_tags = ["Mallorca", "cycling", "roadbike", "BleeqUP", "video"]
+        rec_flickr_album = f"{proj_yr} Fall Mallorca Cycling"
+    else:
+        flickr_tags = ["California", "cycling", "roadbike", "BleeqUP", "video"]
+        rec_flickr_album = f"{proj_yr} California Cycling"
     for t in meta.get("tags", []):
         if t not in flickr_tags and len(flickr_tags) < 12:
             flickr_tags.append(t)
@@ -393,24 +473,17 @@ def build_facebook_promo(
         "title": flickr_title,
         "description": clean_ru_desc,
         "tags": tags_str,
-        "album": "2026 Fall Mallorca Cycling",
+        "album": rec_flickr_album,
     }
-
-    is_mallorca = "Mallorca" in title or "mallorca" in str(project_dir).lower() or any(
-        kw in desc.lower() for kw in ("mallorca", "alcúdia", "alcudia", "pollença", "pollenca", "buger", "sa pobla", "caimari", "lluc", "bonaire")
-    )
     opt4_body = ""
     opt4_first_comment = ""
     if is_mallorca:
-        # Strip commercial-looking hashtags (#procyclehire, etc.) and build an authentic peer rider report
-        # (modeled on the 47-like Sa Batalla & 28-like Búger Forn Can Rafel posts; zero link-drop boilerplate).
-        clean_lead = re.sub(r"#\w+", "", lead_summary).strip()
-        clean_second = re.sub(r"#\w+", "", second_summary).strip()
-        story_block = f"{clean_lead}\n\n{clean_second}" if clean_second else clean_lead
+        # Strip commercial-looking hashtags (#procyclehire, etc.) and keep to a tight <=3-line peer rider hook
+        clean_lead = summarize_fb_three_line_hook(re.sub(r"#\w+", "", lead_summary).strip(), clean_title, max_chars=210)
         opt4_body = (
-            f"{story_block}\n\n"
-            f"Anyone else riding around this corner of the island this week — what's your favorite quiet lane or café stop nearby? 🚴‍♂️\n"
-            f"(4K ride film in the first comment 👇 — or paste {yt_url} directly here if not attaching photos)"
+            f"{clean_lead}\n"
+            f"Anyone else riding around this corner of the island this week — favorite quiet lane or café stop nearby? 🚴‍♂️\n"
+            f"(4K ride film in the first comment 👇)"
         )
         opt4_first_comment = f"Full 4K ride & route highlights: {yt_url}"
 
@@ -428,18 +501,19 @@ def build_facebook_promo(
         "strava": strava_data,
         "options": {
             "option_1_direct_card": {
-                "name": "Option 1: Direct YouTube Link Card (Personal Feed — Recommended)",
-                "description": "Paste directly with the YouTube URL (without attaching separate photos).",
+                "name": "Option 1: 3-Line Direct YouTube Link Card (Personal Feed — Default, Zero 'See More')",
+                "description": "Strictly <= 3 lines so the 16:9 YouTube thumbnail dominates the viewport without 'See more' truncation.",
                 "post_text": opt1_body,
             },
             "option_2_direct_story": {
-                "name": "Option 2: Story + Highlights + Direct Link",
-                "description": "Engaging narrative with chapter highlights and YouTube link.",
+                "name": "Option 2: Native Hero Photo + 2-Line Hook (Max FB Reactions — Link in First Comment)",
+                "description": "Upload 1 hero photo natively (2x FB reach) with 2 teaser lines, and drop the YouTube link in Comment #1.",
                 "post_text": opt2_body,
+                "first_comment": opt2_first_comment,
             },
             "option_3_bilingual": {
-                "name": "Option 3: Bilingual / Classmates Edition",
-                "description": "English narrative hook + UA/RU localized context.",
+                "name": "Option 3: Compact 3-Line Bilingual Card",
+                "description": "3-line bilingual teaser + YouTube link (zero 'See more' collapse).",
                 "post_text": opt3_body,
             },
         },
@@ -447,8 +521,8 @@ def build_facebook_promo(
     }
     if opt4_body:
         promo_data["options"]["option_4_mallorca_cycling_group"] = {
-            "name": "Option 4: Mallorca Cycling Facebook Group (Authentic Route & Café Story — Zero Hashtags)",
-            "description": "Peer rider story + local road/café intel + community question (attach 2–3 ride photos and drop YouTube link in First Comment, max 1–2x/week to honor group rules).",
+            "name": "Option 4: Mallorca Cycling Facebook Group (3-Line Peer Hook — Zero Hashtags)",
+            "description": "Concise 3-line peer rider hook + community question (attach 2–3 ride photos and drop YouTube link in First Comment, max 1–2x/week).",
             "post_text": opt4_body,
             "first_comment": opt4_first_comment,
         }
@@ -461,12 +535,13 @@ def build_facebook_promo(
         else ""
     )
     md_content = (
-        f"# 📱 Social Promotional Copy: `{project_name}`\n\n"
+        f"# 📱 Social Promotional Copy (≤ 3-Line Visual-First Standard): `{project_name}`\n\n"
         f"> **Target Video:** [{title}]({yt_url})\n\n"
         f"{fb_swap_tip}"
-        f"## 🚀 Option 1: Direct YouTube Link Card\n```text\n{opt1_body}\n```\n\n"
-        f"## 📖 Option 2: Story + Highlights\n```text\n{opt2_body}\n```\n\n"
-        f"## 🌍 Option 3: Bilingual / Classmates\n```text\n{opt3_body}\n```\n"
+        f"## 🚀 Option 1: 3-Line Direct YouTube Link Card (Default — Do Not Attach Photos)\n```text\n{opt1_body}\n```\n\n"
+        f"## 🖼️ Option 2: Native Hero Photo + 2-Line Hook (Max FB Reactions)\n```text\n{opt2_body}\n```\n"
+        f"**First Comment:**\n```text\n{opt2_first_comment}\n```\n\n"
+        f"## 🌍 Option 3: Compact 3-Line Bilingual Card\n```text\n{opt3_body}\n```\n"
     )
     if opt4_body:
         md_content += (
@@ -483,7 +558,7 @@ def build_facebook_promo(
         f"- **Flickr Title:** `{flickr_title}`\n"
         f"- **Flickr Description:**\n```text\n{clean_ru_desc}\n```\n"
         f"- **Flickr Tags:** `{tags_str}`\n"
-        f"- **Recommended Album:** `2026 Fall Mallorca Cycling`\n"
+        f"- **Recommended Album:** `{rec_flickr_album}`\n"
     )
     (project_dir / "facebook_promo.md").write_text(md_content, encoding="utf-8")
 
@@ -568,13 +643,47 @@ def generate_project_youtube_metadata(
     title_primary = clean_name
     title_alt_1 = f"{clean_name} | Mallorca Cycling & Adventure"
     title_alt_2 = f"{clean_name} — Highlights & Story"
-    playlists = ["Mallorca", "2026 Mallorca Cycling"]
+    year_m = re.match(r"(\d{4})", project_name)
+    proj_year = year_m.group(1) if year_m else "2026"
+    region_hay = f"{project_name}\n{storyboard_text[:2500]}".lower()
+    is_palm_springs = any(
+        kw in region_hay
+        for kw in ("palm springs", "palm desert", "rancho mirage", "coachella", "cv link", "highway 74", "hwy 74", "little tuscany", "sky valley", "indio hills")
+    )
+    is_bay_area = not is_palm_springs and any(
+        kw in region_hay
+        for kw in ("san jose", "mt. eden", "mt eden", "mcclellan", "mount hamilton", "stevens creek", "saratoga", "los gatos")
+    )
+    if is_palm_springs:
+        title_alt_1 = f"{clean_name} | Palm Springs & Coachella Valley Cycling"
+        playlists = [f"{proj_year} Palm Springs"]
+        tags = [
+            "Palm Springs cycling", "cycling Palm Springs", "Coachella Valley cycling", "CV Link",
+            "California road cycling", "Palm Springs", "Trek Emonda SLR 9", "San Jose Bicycle Club",
+            "DJI Osmo Action 5 Pro", "BleeqUP Rover", "Garmin Edge 1040", "Strava cycling",
+            "desert road cycling", "tubeless road bike", "Dynaplug Racer", "Dillon Road",
+            "Sky Valley California", "Indio Hills",
+        ]
+        hashtags = "#PalmSprings #CVLink #CoachellaValley #RoadCycling"
+        loc_hashtags_ua = "#ПалмСпрінгс #Каліфорнія #Велоспорт #CVLink"
+        loc_hashtags_ru = "#ПалмСпрингс #Калифорния #Велоспорт #CVLink"
+    elif is_bay_area:
+        title_alt_1 = f"{clean_name} | California & Bay Area Cycling"
+        playlists = ["California & San Jose Bicycle Club Rides"]
+        tags = ["California cycling", "San Jose Bicycle Club", "Bay Area cycling", "Road cycling", "Strava"]
+        hashtags = "#CaliforniaCycling #BayAreaCycling #SJBC #RoadCycling"
+        loc_hashtags_ua = "#Каліфорнія #Велоспорт #SJBC"
+        loc_hashtags_ru = "#Калифорния #Велоспорт #SJBC"
+    else:
+        playlists = ["Mallorca", f"{proj_year} Mallorca Cycling"]
+        tags = ["Mallorca", "Cycling", "Adventure", "Pro Cycle Hire", "Strava", "San Jose Bicycle Club"]
+        hashtags = "#MallorcaCycling #ProCycleHire #CyclingMallorca"
+        loc_hashtags_ua = "#Майорка #Велоспорт #ProCycleHire"
+        loc_hashtags_ru = "#Майорка #Велоспорт #ProCycleHire"
     summary_lines: list[str] = []
     ride_stats = [f"📅 Project: {project_name}"]
     chapters_en = list(chapters)
     localizations: dict[str, dict[str, str]] = {}
-    tags = ["Mallorca", "Cycling", "Adventure", "Pro Cycle Hire", "Strava", "San Jose Bicycle Club"]
-    hashtags = "#MallorcaCycling #ProCycleHire #CyclingMallorca"
 
     m_pri = re.search(r"\*\s*\*\*Primary.*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_alt1 = re.search(r"\*\s*\*\*Alt 1.*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
@@ -582,6 +691,7 @@ def generate_project_youtube_metadata(
     m_title_ua = re.search(r"\*\s*\*\*(?:Ukrainian|Title UA|UA).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_title_ru = re.search(r"\*\s*\*\*(?:Russian|Title RU|RU).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_title_es = re.search(r"\*\s*\*\*(?:Spanish|Title ES|ES).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
+    m_title_tr = re.search(r"\*\s*\*\*(?:Turkish|Title TR|TR).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     if m_pri:
         title_primary = m_pri.group(1).strip()
     if m_alt1:
@@ -591,6 +701,7 @@ def generate_project_youtube_metadata(
     title_ua_parsed = m_title_ua.group(1).strip() if m_title_ua else title_primary
     title_ru_parsed = m_title_ru.group(1).strip() if m_title_ru else title_primary
     title_es_parsed = m_title_es.group(1).strip() if m_title_es else title_primary
+    title_tr_parsed = m_title_tr.group(1).strip() if m_title_tr else title_primary
 
     m_sum = re.search(r"###\s*(?:Narrative Summary|Controlling Idea)[^\n]*\n(.*?)(?=\n###|\n##|\Z)", storyboard_text, re.DOTALL)
     if m_sum:
@@ -691,26 +802,36 @@ def generate_project_youtube_metadata(
                 ru_parts = existing_ns["ru"]
             if not es_parts and isinstance(existing_ns.get("es"), dict):
                 es_parts = existing_ns["es"]
+            tr_parts = existing_ns["tr"] if isinstance(existing_ns.get("tr"), dict) else {}
         except Exception:
-            pass
+            tr_parts = {}
+    else:
+        tr_parts = {}
     narration_scripts: dict[str, Any] = {"en": en_parts, "ua": ua_parts, "ru": ru_parts}
     if es_parts:
         narration_scripts["es"] = es_parts
+    if tr_parts:
+        narration_scripts["tr"] = tr_parts
 
     if ua_parts:
         localizations["ua"] = {
             "title": title_ua_parsed[:100],
-            "description": "\n\n".join(ua_parts.values()) + "\n\n#Майорка #Велоспорт #ProCycleHire",
+            "description": "\n\n".join(ua_parts.values()) + f"\n\n{loc_hashtags_ua}",
         }
     if ru_parts:
         localizations["ru"] = {
             "title": title_ru_parsed[:100],
-            "description": "\n\n".join(ru_parts.values()) + "\n\n#Майорка #Велоспорт #ProCycleHire",
+            "description": "\n\n".join(ru_parts.values()) + f"\n\n{loc_hashtags_ru}",
         }
     if es_parts:
         localizations["es"] = {
             "title": title_es_parsed[:100],
             "description": "\n\n".join(es_parts.values()) + "\n\n#Mallorca #Alcudia #Zumba",
+        }
+    if tr_parts:
+        localizations["tr"] = {
+            "title": title_tr_parsed[:100],
+            "description": "\n\n".join(tr_parts.values()) + "\n\n#PalmSprings #Mimari #Tasarim #Modernizm",
         }
 
     strava_info = None
@@ -797,6 +918,8 @@ def generate_project_youtube_metadata(
         write_srt(srt_es, proj_dir / "captions.es.srt")
     if (proj_dir / "captions.es.srt").exists():
         srt_files["es"] = "captions.es.srt"
+    if (proj_dir / "captions.tr.srt").exists():
+        srt_files["tr"] = "captions.tr.srt"
 
     if any(narration_scripts.values()) and not (proj_dir / "narration_scripts.json").exists():
         (proj_dir / "narration_scripts.json").write_text(json.dumps(narration_scripts, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -817,12 +940,16 @@ def generate_project_youtube_metadata(
             hero_p = proj_dir / "thumb_candidates" / "alexander_selfie.jpg"
         backdrop_tmp = proj_dir / ".thumb_backdrop_tmp.jpg"
         extract_thumbnail(mp4_path, backdrop_tmp, thumb_sec)
+        is_cycling_proj = not bool(
+            re.search(r'genre:\s*["\']?(?:social|party|event|course|walk|family|anniversary)', storyboard_text, re.IGNORECASE)
+        )
         thumb_ok = generate_composite_thumbnail(
             thumb_path,
             thumb_headline,
             hero_p,
             thumb_prop,
             backdrop_img_path=backdrop_tmp if backdrop_tmp.exists() else None,
+            is_cycling=is_cycling_proj,
         )
         backdrop_tmp.unlink(missing_ok=True)
         if not thumb_ok and not thumb_path.exists():
@@ -982,22 +1109,83 @@ def register_in_archive_index(meta: dict[str, Any], youtube_url: str) -> None:
 def assign_playlists_and_captions(youtube: Any, vid_id: str, meta: dict[str, Any], meta_path: Path | None = None) -> None:
     from googleapiclient.http import MediaFileUpload
 
-    target_playlists = set(meta.get("playlists", []))
+    target_playlists = [str(p).strip() for p in (meta.get("playlists") or []) if str(p).strip()]
     if target_playlists:
         try:
-            pl_resp = youtube.playlists().list(part="snippet", mine=True, maxResults=50).execute()
-            for item in pl_resp.get("items", []):
-                pl_title = item.get("snippet", {}).get("title", "")
-                if pl_title in target_playlists:
+            by_lower: dict[str, str] = {}
+            pl_req = youtube.playlists().list(part="snippet", mine=True, maxResults=50)
+            while pl_req:
+                pl_resp = pl_req.execute()
+                for item in pl_resp.get("items", []):
+                    pl_title = (item.get("snippet", {}).get("title") or "").strip()
+                    if pl_title and pl_title.lower() not in by_lower:
+                        by_lower[pl_title.lower()] = item["id"]
+                pl_req = youtube.playlists().list_next(pl_req, pl_resp)
+
+            disk_meta: dict[str, Any] = {}
+            if meta_path and Path(meta_path).exists():
+                try:
+                    disk_meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+                except Exception:
+                    disk_meta = {}
+            allow_custom_create = bool(
+                meta.get("auto_create_playlists")
+                or meta.get("playlist_privacy")
+                or disk_meta.get("auto_create_playlists")
+                or disk_meta.get("playlist_privacy")
+            )
+            pl_privacy = str(meta.get("playlist_privacy") or disk_meta.get("playlist_privacy") or "public").strip().lower()
+            if pl_privacy not in ("public", "unlisted", "private"):
+                pl_privacy = "public"
+            pl_desc = redact_private_residence_pii(str(meta.get("playlist_description") or disk_meta.get("playlist_description") or ""))
+            playlist_urls: dict[str, str] = {}
+
+            for desired_title in target_playlists:
+                pl_id = by_lower.get(desired_title.lower())
+                just_created = False
+                if not pl_id and (allow_custom_create or re.match(r"^\d{4}\b", desired_title)):
+                    created = youtube.playlists().insert(
+                        part="snippet,status",
+                        body={
+                            "snippet": {"title": desired_title, "description": pl_desc},
+                            "status": {"privacyStatus": pl_privacy},
+                        },
+                    ).execute()
+                    pl_id = created.get("id")
+                    if pl_id:
+                        by_lower[desired_title.lower()] = pl_id
+                        just_created = True
+                        import time as _time
+                        _time.sleep(2.0)
+                if not pl_id:
+                    continue
+                playlist_urls[desired_title] = f"https://www.youtube.com/playlist?list={pl_id}"
+
+                # Idempotency guard: check if vid_id is already in pl_id
+                already_in = False
+                if not just_created:
+                    it_req = youtube.playlistItems().list(part="snippet", playlistId=pl_id, maxResults=50)
+                    while it_req:
+                        it_resp = it_req.execute()
+                        if any(x.get("snippet", {}).get("resourceId", {}).get("videoId") == vid_id for x in it_resp.get("items", [])):
+                            already_in = True
+                            break
+                        it_req = youtube.playlistItems().list_next(it_req, it_resp)
+
+                if not already_in:
                     youtube.playlistItems().insert(
                         part="snippet",
                         body={
                             "snippet": {
-                                "playlistId": item["id"],
+                                "playlistId": pl_id,
                                 "resourceId": {"kind": "youtube#video", "videoId": vid_id},
                             }
                         },
                     ).execute()
+            if playlist_urls and meta_path and Path(meta_path).exists():
+                stored_meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+                stored_meta.setdefault("playlist_urls", {}).update(playlist_urls)
+                Path(meta_path).write_text(json.dumps(stored_meta, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 
@@ -1075,7 +1263,7 @@ def infer_recording_date_iso(meta: dict[str, Any], video_path: Path | None = Non
 
 
 def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
-    cleaned = (desc or "").replace("<", "‹").replace(">", "›")
+    cleaned = redact_private_residence_pii((desc or "").replace("<", "‹").replace(">", "›"))
     encoded = cleaned.encode("utf-8")
     if len(encoded) <= max_bytes:
         return cleaned
@@ -1385,7 +1573,8 @@ def upload_option_b_multilingual(
         ru_title = locs.get("ru", {}).get("title", f"{meta['title']} (Озвучка на русском)")
         ru_base_desc = locs.get("ru", {}).get("description", meta["description"])
         ru_desc = f"🌐 Версия с авторским закадровым голосом.\n\n{ru_base_desc}"
-        ru_srts = {"ru": srt_files["ru"]} if "ru" in srt_files else {}
+        ru_srts = dict(srt_files) if srt_files else {}
+        ru_extra_tags = ["Майорка", "Русская озвучка"] if any("mallorca" in t.lower() for t in tags) else ["Русская озвучка"]
         _ru_id, ru_url = upload_raw_video(
             youtube,
             video_path=ru_mp4,
@@ -1393,11 +1582,12 @@ def upload_option_b_multilingual(
             description=ru_desc,
             privacy=privacy_editions,
             default_lang="ru",
-            tags=tags + ["Майорка", "Русская озвучка"],
+            tags=list(dict.fromkeys(tags + ru_extra_tags)),
             category_id=cat_id,
             thumbnail_path=ru_thumb if ru_thumb.exists() else thumb_path,
             playlists=playlists,
             srt_files=ru_srts,
+            localizations=locs,
             recording_date_iso=rec_date_iso,
             meta_path=meta_path,
         )
@@ -1420,9 +1610,13 @@ def upload_option_b_multilingual(
         if "🇺🇦 УКРАЇНСЬКОЮ" in primary_desc:
             primary_desc = primary_desc.replace("🇺🇦 УКРАЇНСЬКОЮ\n", f"🇺🇦 УКРАЇНСЬКОЮ\n{ua_link_line}")
     if "ru" in edition_urls and edition_urls["ru"] not in primary_desc:
-        ru_link_line = f"🔊 Версия с авторской озвучкой на русском: {edition_urls['ru']}\n\n"
+        ru_link_line = f"🔊 Версия с авторской озвучкой на русском (4K): {edition_urls['ru']}\n\n"
         if "🌐 ПО-РУССКИ" in primary_desc:
             primary_desc = primary_desc.replace("🌐 ПО-РУССКИ\n", f"🌐 ПО-РУССКИ\n{ru_link_line}")
+        else:
+            primary_desc = f"{ru_link_line}{primary_desc}"
+        if locs.get("ru") and edition_urls["ru"] not in locs["ru"].get("description", ""):
+            locs["ru"]["description"] = f"{ru_link_line}{locs['ru'].get('description', '')}"
 
     meta["description"] = primary_desc
     meta["localizations"] = locs
@@ -1487,8 +1681,9 @@ def output_facebook_promo_after_publish(meta_path: Path, live_url: str, edition_
                 prepend_youtube_link_to_strava,
                 resolve_project_strava_activity,
             )
-            s_aid = meta.get("strava_activity_id")
-            if not s_aid:
+            skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip"
+            s_aid = None if skip_strava else meta.get("strava_activity_id")
+            if not s_aid and not skip_strava:
                 s_res = resolve_project_strava_activity(meta_path.parent)
                 if s_res:
                     s_aid = s_res["activity_id"]
@@ -1626,8 +1821,16 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         playlists=meta.get("playlists", []),
         srt_files=meta.get("srt_files", {}),
         localizations=meta.get("localizations", {}),
+        recording_date_iso=meta.get("recording_date"),
         meta_path=meta_path,
     )
+    if meta_path.exists():
+        try:
+            refreshed = json.loads(meta_path.read_text(encoding="utf-8"))
+            if refreshed.get("playlist_urls"):
+                meta["playlist_urls"] = refreshed["playlist_urls"]
+        except Exception:
+            pass
     meta["published_youtube_url"] = yt_url
     meta["published_video_id"] = vid_id
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")

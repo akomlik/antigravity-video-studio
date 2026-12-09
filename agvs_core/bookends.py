@@ -15,7 +15,7 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-from agvs_core.config import find_binary, get_hot_media_dir, get_map_tile_cache_dir
+from agvs_core.config import find_binary, get_hot_media_dir, get_map_tile_cache_dir, get_studio_root
 from agvs_core.telemetry_gpx import select_primary_ride_gpx
 from agvs_core.vintage_cards import load_apple_font, strip_unicode_emojis
 
@@ -343,19 +343,60 @@ def draw_compass_rose(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int = 42) 
     draw.text((cx - nw // 2, cy - r - 26), "N", font=f_n, fill=(184, 58, 42, 255))
 
 
-def draw_postmark_watermark(draw: ImageDraw.ImageDraw, cx: int, cy: int) -> None:
-    crimson_faint = (184, 58, 42, 90)
-    draw.ellipse([cx - 46, cy - 46, cx + 46, cy + 46], outline=crimson_faint, width=3)
-    draw.ellipse([cx - 38, cy - 38, cx + 38, cy + 38], outline=crimson_faint, width=1)
-    f_stamp = load_apple_font("stamp_typewriter", 13)
-    draw.text((cx - 28, cy - 14), "MALLORCA", font=f_stamp, fill=crimson_faint)
-    draw.text((cx - 22, cy + 2), "AGVS '26", font=f_stamp, fill=crimson_faint)
+def infer_postmark_stamp(spec: dict[str, Any]) -> tuple[str, str]:
+    """Infer locality + year stamp dynamically instead of hardcoding Mallorca."""
+    date_s = str(spec.get("date_str") or "2026-01-01")
+    yr_short = date_s[2:4] if len(date_s) >= 4 and date_s[:4].isdigit() else "26"
+    default_line2 = str(spec.get("postmark_line2") or f"AGVS '{yr_short}").upper()[:12]
+
+    if spec.get("postmark_line1"):
+        return str(spec["postmark_line1"]).upper()[:14], default_line2
+
+    pts = parse_gpx_points(spec.get("gpx_file")) if spec.get("gpx_file") else []
+    if pts:
+        lat, lon = pts[0][0], pts[0][1]
+        if 33.6 <= lat <= 34.05 and -116.8 <= lon <= -116.1:
+            return "PALM SPRINGS", default_line2
+        if 36.8 <= lat <= 38.2 and -122.6 <= lon <= -121.5:
+            return "BAY AREA CA", default_line2
+        if 32.5 <= lat <= 42.1 and -124.5 <= lon <= -114.1:
+            return "CALIFORNIA", default_line2
+        if 39.1 <= lat <= 40.1 and 2.2 <= lon <= 3.6:
+            return "MALLORCA", default_line2
+
+    joined = f"{spec.get('place_name', '')} {spec.get('route_subtitle', '')} {spec.get('short_title', '')}".upper()
+    if "PALM SPRINGS" in joined or "LAS PALMAS" in joined or "TUSCANY" in joined:
+        return "PALM SPRINGS", default_line2
+    if "CALIFORNIA" in joined or "SAN JOSE" in joined or "SANTA CRUZ" in joined:
+        return "CALIFORNIA", default_line2
+    if "MALLORCA" in joined or "POLLEN" in joined or "BONAIRE" in joined:
+        return "MALLORCA", default_line2
+    return "AGVS STUDIO", default_line2
+
+
+def draw_postmark_watermark(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    line1: str = "AGVS STUDIO",
+    line2: str = "AGVS '26",
+    ink_rgba: tuple[int, int, int, int] = (184, 58, 42, 95),
+) -> None:
+    draw.ellipse([cx - 56, cy - 48, cx + 56, cy + 48], outline=ink_rgba, width=3)
+    draw.ellipse([cx - 48, cy - 40, cx + 48, cy + 40], outline=ink_rgba, width=1)
+    f_s1 = 11 if len(line1) <= 10 else 9
+    f_stamp1 = load_apple_font("stamp_typewriter", f_s1)
+    f_stamp2 = load_apple_font("stamp_typewriter", 11)
+    b1 = draw.textbbox((0, 0), line1, font=f_stamp1)
+    b2 = draw.textbbox((0, 0), line2, font=f_stamp2)
+    draw.text((cx - (b1[2] - b1[0]) // 2, cy - 14), line1, font=f_stamp1, fill=ink_rgba)
+    draw.text((cx - (b2[2] - b2[0]) // 2, cy + 3), line2, font=f_stamp2, fill=ink_rgba)
     for offset_y in [-18, 0, 18]:
         pts = []
-        for x in range(cx - 210, cx - 46):
+        for x in range(cx - 210, cx - 56):
             y = cy + offset_y + int(4.5 * math.sin(x * 0.14))
             pts.append((x, y))
-        draw.line(pts, fill=crimson_faint, width=2)
+        draw.line(pts, fill=ink_rgba, width=2)
 
 
 def _resolve_project_raw_dir(project_dir: Path) -> Path:
@@ -526,34 +567,328 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
         try:
             tspec = json.loads(tspec_path.read_text(encoding="utf-8"))
             bcfg = tspec.get("bookends", {})
-            for k in (
-                "enabled",
-                "intro_duration_s",
-                "outro_duration_s",
-                "first_clip",
-                "last_clip",
-                "place_name", "place_name_ru", "place_name_es",
-                "route_subtitle", "route_subtitle_ru", "route_subtitle_es",
-                "start_label", "start_label_ru", "start_label_es",
-                "start_lat", "start_lon",
-                "waypoints",
-                "turnaround_label", "turnaround_label_ru", "turnaround_label_es",
-                "turnaround_lat", "turnaround_lon",
-                "short_title", "short_title_ru", "short_title_es",
-                "studio_motto", "studio_motto_ru", "studio_motto_es",
-                "distance_mi", "elevation_ft",
-                "cast_credits", "cast_credits_ru", "cast_credits_es",
-                "steed_credit", "steed_credit_ru", "steed_credit_es",
-                "tech_credits", "tech_credits_ru", "tech_credits_es",
-                "footer_subline", "footer_subline_ru", "footer_subline_es",
-                "fuel_sponsors", "fuel_sponsors_ru", "fuel_sponsors_es",
-            ):
-                if k in bcfg and bcfg[k] is not None:
-                    spec[k] = bcfg[k]
+            for k, v in bcfg.items():
+                if v is not None:
+                    spec[k] = v
         except Exception:
             pass
 
     return spec
+
+
+def create_cinema_slate_canvas(w: int = 3840, h: int = 2160) -> Image.Image:
+    """Generate a 4K deep cinema-slate canvas with subtle radial glow and film grain."""
+    center_rgb = (26, 35, 46)
+    edge_rgb = (13, 18, 24)
+    sw, sh = 480, 270
+    low_img = Image.new("RGBA", (sw, sh), (*center_rgb, 255))
+    d = ImageDraw.Draw(low_img)
+    cx, cy = sw / 2.0, sh / 2.0
+    max_r = math.hypot(cx, cy)
+
+    for step in range(24, 0, -1):
+        r_frac = step / 24.0
+        rad = max_r * r_frac
+        v = r_frac * r_frac * (3 - 2 * r_frac)
+        c_r = int(center_rgb[0] * (1 - v) + edge_rgb[0] * v)
+        c_g = int(center_rgb[1] * (1 - v) + edge_rgb[1] * v)
+        c_b = int(center_rgb[2] * (1 - v) + edge_rgb[2] * v)
+        d.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(c_r, c_g, c_b, 255))
+
+    low_img = low_img.filter(ImageFilter.GaussianBlur(20))
+    slate = low_img.resize((w, h), resample=Image.Resampling.BICUBIC)
+
+    nw, nh = 960, 540
+    noise_img = Image.new("RGBA", (nw, nh), (128, 128, 128, 0))
+    noise_draw = ImageDraw.Draw(noise_img)
+    rng = random.Random(42)
+    for _ in range(9000):
+        nx = rng.randint(0, nw - 1)
+        ny = rng.randint(0, nh - 1)
+        clr = (255, 255, 255, 14) if rng.randint(0, 1) else (0, 0, 0, 20)
+        noise_draw.point((nx, ny), fill=clr)
+    return Image.alpha_composite(slate, noise_img.resize((w, h), resample=Image.Resampling.BILINEAR))
+
+
+def _resolve_cover_asset(spec: dict[str, Any], project_dir: Path | None = None) -> Path | None:
+    rel = spec.get("cover_image")
+    if not rel:
+        default_cand = get_studio_root() / "03_Style_Presets" / "assets" / "simon_horrocks_9day_course_cover.jpg"
+        return default_cand if default_cand.exists() else None
+    p = Path(str(rel))
+    if p.is_absolute() and p.exists():
+        return p
+    for base in filter(None, [get_studio_root(), project_dir]):
+        cand = base / p
+        if cand.exists():
+            return cand
+    return None
+
+
+def render_course_intro_canvas_4k(spec: dict[str, Any], out_png: Path, project_dir: Path | None = None) -> Path:
+    """Render a 4K Cinema-Slate Course Bookend featuring the topic/book cover (zero GPX maps or workout numbers)."""
+    w, h = 3840, 2160
+    canvas = create_cinema_slate_canvas(w, h)
+    cinema_yellow = (242, 207, 51, 255)
+    vcp_sky = (110, 200, 227, 255)
+    crisp_white = (248, 250, 252, 255)
+    slate_panel = (28, 38, 50, 245)
+
+    # Drop shadow behind right-side moving Polaroid/cinema preview
+    pw, ph = 1864, 1184
+    shadow_card = Image.new("RGBA", (pw, ph), (0, 0, 0, 175))
+    shadow_card_rot = shadow_card.rotate(-2.0, resample=Image.Resampling.BICUBIC, expand=True)
+    sw, sh = shadow_card_rot.size
+    shadow_mask = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    shadow_mask.paste(shadow_card_rot, (int(2670 - sw / 2 + 20), int(1025 - sh / 2 + 28)), shadow_card_rot)
+    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(40))
+    canvas = Image.alpha_composite(canvas, shadow_mask)
+
+    draw = ImageDraw.Draw(canvas)
+    is_ru = spec.get("lang") == "ru"
+
+    badge_top = spec.get("course_header_ru" if is_ru and spec.get("course_header_ru") else "course_header") or (
+        "КУРС САЙМОНА ХОРРОКСА  //  VIDEO CREATOR PRO" if is_ru else "SIMON HORROCKS  //  VIDEO CREATOR PRO"
+    )
+    motto_text = strip_unicode_emojis(spec.get("studio_motto", "SMARTPHONE FILMMAKING · 9-DAY ONLINE COURSE")).upper()
+
+    f_stamp = load_apple_font("stamp_typewriter", 34, text=badge_top)
+    f_motto_size = 34
+    f_motto = load_apple_font("card_subtitle", f_motto_size, text=motto_text)
+    while (draw.textbbox((0, 0), motto_text, font=f_motto)[2] - draw.textbbox((0, 0), motto_text, font=f_motto)[0]) > 1340 and f_motto_size > 22:
+        f_motto_size -= 2
+        f_motto = load_apple_font("card_subtitle", f_motto_size, text=motto_text)
+
+    stamp_w, stamp_h = 1420, 140
+    draw.rounded_rectangle([130, 96, 130 + stamp_w, 96 + stamp_h], radius=14, fill=slate_panel, outline=cinema_yellow, width=3)
+    draw.text((162, 116), badge_top, font=f_stamp, fill=cinema_yellow)
+    draw.text((162, 172), motto_text, font=f_motto, fill=crisp_white)
+
+    hero_title = strip_unicode_emojis(spec.get("place_name", "DAY 1 OF 9: THREE SHOTS")).upper()
+    f_hero_size = 86
+    f_hero = load_apple_font("hero_title", f_hero_size, text=hero_title)
+    while (draw.textbbox((0, 0), hero_title, font=f_hero)[2] - draw.textbbox((0, 0), hero_title, font=f_hero)[0]) > 1440 and f_hero_size > 54:
+        f_hero_size -= 4
+        f_hero = load_apple_font("hero_title", f_hero_size, text=hero_title)
+    draw.text((130, 262 + (86 - f_hero_size) // 2), hero_title, font=f_hero, fill=crisp_white)
+
+    sub_line = strip_unicode_emojis(spec.get("route_subtitle", "TILT   •   PUSH-IN   •   PARALLAX")).upper()
+    f_sub_size = 38
+    f_sub = load_apple_font("section_header", f_sub_size, text=sub_line)
+    while (draw.textbbox((0, 0), sub_line, font=f_sub)[2] - draw.textbbox((0, 0), sub_line, font=f_sub)[0]) > 1440 and f_sub_size > 24:
+        f_sub_size -= 2
+        f_sub = load_apple_font("section_header", f_sub_size, text=sub_line)
+    draw.text((134, 376), sub_line, font=f_sub, fill=vcp_sky)
+
+    # Left showcase card: 3D Course Cover on its native #6EC8E3 backdrop
+    box_x, box_y, box_w, box_h = 130, 456, 1420, 1374
+    card_shadow = Image.new("RGBA", (box_w + 48, box_h + 48), (0, 0, 0, 0))
+    ImageDraw.Draw(card_shadow).rounded_rectangle([24, 24, box_w + 24, box_h + 24], radius=28, fill=(0, 0, 0, 150))
+    card_shadow = card_shadow.filter(ImageFilter.GaussianBlur(20))
+    canvas.paste(card_shadow, (box_x - 16, box_y - 12), card_shadow)
+
+    cover_card = Image.new("RGBA", (box_w, box_h), vcp_sky)
+    cover_path = _resolve_cover_asset(spec, project_dir)
+    if cover_path and cover_path.exists():
+        cov = Image.open(cover_path).convert("RGBA")
+        # Sample top-right background color and trim excess uniform margin so the 3D book fills ~86% of the showcase card
+        bg_px = cov.getpixel((cov.width - 20, 20))
+        if cov.width > 900 and cov.height > 750:
+            cov = cov.crop((int(cov.width * 0.13), int(cov.height * 0.02), int(cov.width * 0.87), int(cov.height * 0.98)))
+        cover_card = Image.new("RGBA", (box_w, box_h), (bg_px[0], bg_px[1], bg_px[2], 255))
+        scale = min((box_w - 64) / cov.width, (box_h - 64) / cov.height)
+        nw_c, nh_c = int(cov.width * scale), int(cov.height * scale)
+        cov_resized = cov.resize((nw_c, nh_c), resample=Image.Resampling.LANCZOS)
+        cover_card.paste(cov_resized, ((box_w - nw_c) // 2, (box_h - nh_c) // 2), cov_resized)
+
+    mask = Image.new("L", (box_w, box_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, box_w - 1, box_h - 1], radius=26, fill=255)
+    canvas.paste(cover_card, (box_x, box_y), mask)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([box_x, box_y, box_x + box_w - 1, box_y + box_h - 1], radius=26, outline=(255, 255, 255, 220), width=4)
+    draw.rounded_rectangle([box_x + 12, box_y + 12, box_x + box_w - 13, box_y + box_h - 13], radius=18, outline=(20, 28, 38, 95), width=2)
+
+    # Bottom cinema slate strip (zero workout miles or elevation!)
+    tx0, ty0, tx1, ty1 = 130, 1920, 3690, 2060
+    draw.rounded_rectangle([tx0, ty0, tx1, ty1], radius=10, fill=slate_panel)
+    draw.line([(tx0 + 8, ty0), (tx1 - 8, ty0)], fill=cinema_yellow, width=3)
+    draw.line([(tx0 + 8, ty1), (tx1 - 8, ty1)], fill=cinema_yellow, width=3)
+
+    ticket_str = spec.get("ticket_line_ru" if is_ru and spec.get("ticket_line_ru") else "ticket_line")
+    if not ticket_str:
+        ticket_str = (
+            f"{spec.get('date_str', '2026-12-04')}     •     {strip_unicode_emojis(spec.get('short_title', hero_title))}"
+        )
+    ticket_str = strip_unicode_emojis(ticket_str).upper()
+    f_t_size = 42
+    f_ticket = load_apple_font("stamp_typewriter", f_t_size, text=ticket_str)
+    while (draw.textbbox((0, 0), ticket_str, font=f_ticket)[2] - draw.textbbox((0, 0), ticket_str, font=f_ticket)[0]) > (tx1 - tx0 - 80) and f_t_size > 26:
+        f_t_size -= 2
+        f_ticket = load_apple_font("stamp_typewriter", f_t_size, text=ticket_str)
+    tb = draw.textbbox((0, 0), ticket_str, font=f_ticket)
+    draw.text(
+        (tx0 + (tx1 - tx0 - (tb[2] - tb[0])) // 2, ty0 + (ty1 - ty0 - (tb[3] - tb[1])) // 2 - 2),
+        ticket_str,
+        font=f_ticket,
+        fill=crisp_white,
+    )
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png)
+    return out_png
+
+
+def render_course_outro_canvas_4k(spec: dict[str, Any], out_png: Path, project_dir: Path | None = None) -> Path:
+    """Render a 4K Cinema-Slate Closing Bookend with course cover thumbnail & filmmaking credits."""
+    w, h = 3840, 2160
+    canvas = create_cinema_slate_canvas(w, h)
+    cinema_yellow = (242, 207, 51, 255)
+    vcp_sky = (110, 200, 227, 255)
+    crisp_white = (248, 250, 252, 255)
+    muted_silver = (203, 213, 225, 255)
+    slate_panel = (28, 38, 50, 245)
+
+    pw, ph = 1664, 1072
+    shadow_card = Image.new("RGBA", (pw, ph), (0, 0, 0, 175))
+    shadow_card_rot = shadow_card.rotate(1.5, resample=Image.Resampling.BICUBIC, expand=True)
+    sw, sh = shadow_card_rot.size
+    shadow_mask = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    shadow_mask.paste(shadow_card_rot, (int(1075 - sw / 2 + 20), int(920 - sh / 2 + 26)), shadow_card_rot)
+    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(40))
+    canvas = Image.alpha_composite(canvas, shadow_mask)
+
+    is_ru = spec.get("lang") == "ru"
+
+    # Below left preview: sleek horizontal course callout card with 3D cover badge
+    cover_path = _resolve_cover_asset(spec, project_dir)
+    if cover_path and cover_path.exists():
+        bx0, by0, bw_c, bh_c = 240, 1520, 1670, 310
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle([bx0, by0, bx0 + bw_c, by0 + bh_c], radius=20, fill=slate_panel, outline=vcp_sky, width=3)
+        cov = Image.open(cover_path).convert("RGBA")
+        bg_px = cov.getpixel((cov.width - 20, 20))
+        mini_w, mini_h = 300, 258
+        mini_card = Image.new("RGBA", (mini_w, mini_h), (bg_px[0], bg_px[1], bg_px[2], 255))
+        sc = min((mini_w - 16) / cov.width, (mini_h - 16) / cov.height)
+        cw_r, ch_r = int(cov.width * sc), int(cov.height * sc)
+        cov_s = cov.resize((cw_r, ch_r), resample=Image.Resampling.LANCZOS)
+        mini_card.paste(cov_s, ((mini_w - cw_r) // 2, (mini_h - ch_r) // 2), cov_s)
+        mmask = Image.new("L", (mini_w, mini_h), 0)
+        ImageDraw.Draw(mmask).rounded_rectangle([0, 0, mini_w - 1, mini_h - 1], radius=14, fill=255)
+        canvas.paste(mini_card, (bx0 + 26, by0 + 26), mmask)
+        draw = ImageDraw.Draw(canvas)
+        draw.rounded_rectangle([bx0 + 26, by0 + 26, bx0 + 26 + mini_w, by0 + 26 + mini_h], radius=14, outline=(255, 255, 255, 200), width=2)
+
+        f_cb_h = load_apple_font("section_header", 40, text="SMARTPHONE FILMMAKING")
+        f_cb_b = load_apple_font("body_bold", 36, text="patreon.com/SilentEye")
+        c_title = "КУРС: SMARTPHONE FILMMAKING (9 ДНЕЙ)" if is_ru else "SMARTPHONE FILMMAKING — 9-DAY COURSE"
+        c_line1 = "Автор курса: Саймон Хоррокс (Video Creator Pro)" if is_ru else "Instructor: Simon Horrocks (Video Creator Pro)"
+        c_line2 = "Урок 1: patreon.com/SilentEye" if is_ru else "Course Reference: patreon.com/SilentEye"
+        draw.text((bx0 + 356, by0 + 48), c_title, font=f_cb_h, fill=cinema_yellow)
+        draw.text((bx0 + 356, by0 + 118), c_line1, font=f_cb_b, fill=crisp_white)
+        draw.text((bx0 + 356, by0 + 178), c_line2, font=f_cb_b, fill=vcp_sky)
+
+    draw = ImageDraw.Draw(canvas)
+    rx0, ry0, rw, rh = 2070, 150, 1620, 1680
+    rx1, ry1 = rx0 + rw, ry0 + rh
+    draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=20, fill=slate_panel, outline=(110, 200, 227, 160), width=3)
+
+    h1_text = "СЪЁМКА И МОНТАЖ: АЛЕКСАНДР КОМЛИК" if is_ru else "FILMED & EDITED BY ALEXANDER KOMLIK"
+    h2_text = str(
+        spec.get("course_subheader_ru" if (is_ru and spec.get("course_subheader_ru")) else "course_subheader")
+        or ("ЭТЮД КИНОКАМЕРЫ · ПАЛМ-СПРИНГС, КАЛИФОРНИЯ" if is_ru else "CINEMATOGRAPHY STUDY · PALM SPRINGS, CALIFORNIA")
+    ).upper()
+    f_h1 = load_apple_font("hero_title", 54, text=h1_text)
+    f_h2 = load_apple_font("section_header", 34, text=h2_text)
+    draw.text((rx0 + 56, ry0 + 44), h1_text, font=f_h1, fill=crisp_white)
+    draw.text((rx0 + 58, ry0 + 118), h2_text, font=f_h2, fill=cinema_yellow)
+
+    contact_str = str(spec.get("contact_pill") or "patreon.com/SilentEye   •   @akomlik")
+    f_contact = load_apple_font("stamp_mono", 36, text=contact_str)
+    cb = draw.textbbox((0, 0), contact_str, font=f_contact)
+    px0, py0, px1, py1 = rx0 + 56, ry0 + 178, rx1 - 56, ry0 + 242
+    draw.rounded_rectangle([px0, py0, px1, py1], radius=12, fill=(18, 25, 34, 255), outline=vcp_sky, width=2)
+    draw.text((px0 + (px1 - px0 - (cb[2] - cb[0])) // 2, py0 + 12), contact_str, font=f_contact, fill=vcp_sky)
+
+    div_y = py1 + 28
+    draw.line([(rx0 + 52, div_y), (rx1 - 52, div_y)], fill=(110, 200, 227, 110), width=2)
+
+    cat1 = spec.get("credits_cat_1_ru" if is_ru else "credits_cat_1") or ("КУРС И УПРАЖНЕНИЕ" if is_ru else "COURSE & LESSON")
+    cat2 = spec.get("credits_cat_2_ru" if is_ru else "credits_cat_2") or ("КАМЕРА И МУЗЫКА" if is_ru else "CAMERA & MUSIC")
+    cat3 = spec.get("credits_cat_3_ru" if is_ru else "credits_cat_3") or ("ЛОКАЦИИ ПАЛМ-СПРИНГС" if is_ru else "FEATURED LANDMARKS")
+
+    f_cat = load_apple_font("section_header", 46, text=cat1 + cat2 + cat3)
+    f_item = load_apple_font("body_bold", 44, text=str(spec.get("steed_credit", "")) + "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+
+    def draw_wrapped(x: int, y: int, text: str, max_w: int = rw - 130, line_h: int = 54) -> int:
+        words = strip_unicode_emojis(text).split()
+        lines, cur = [], ""
+        for wd in words:
+            cand = f"{cur} {wd}".strip() if cur else wd
+            bb = f_item.getbbox(cand)
+            if bb[2] - bb[0] <= max_w:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = f"  {wd}"
+        if cur:
+            lines.append(cur)
+        for ln in lines:
+            draw.text((x, y), ln, font=f_item, fill=muted_silver)
+            y += line_h
+        return y
+
+    cur_y = div_y + 30
+    draw.text((rx0 + 56, cur_y), cat1, font=f_cat, fill=cinema_yellow)
+    cur_y += 58
+    cast_list = spec.get("cast_credits_ru" if (is_ru and spec.get("cast_credits_ru")) else "cast_credits", [])
+    for c in cast_list[:3]:
+        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {c}")
+    cur_y += 28
+
+    draw.text((rx0 + 56, cur_y), cat2, font=f_cat, fill=cinema_yellow)
+    cur_y += 58
+    if spec.get("steed_credit"):
+        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {spec.get('steed_credit')}")
+    custom_tech = spec.get("tech_credits_ru" if (is_ru and spec.get("tech_credits_ru")) else "tech_credits", [])
+    for tc in (custom_tech or [])[:2]:
+        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {tc}")
+    cur_y += 28
+
+    draw.text((rx0 + 56, cur_y), cat3, font=f_cat, fill=cinema_yellow)
+    cur_y += 58
+    fuel_val = spec.get("fuel_sponsors")
+    if isinstance(fuel_val, list):
+        for fv in fuel_val[:3]:
+            cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {fv}")
+    elif fuel_val:
+        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {fuel_val}")
+
+    tx0, ty0, tx1, ty1 = 130, 1920, 3690, 2060
+    draw.rounded_rectangle([tx0, ty0, tx1, ty1], radius=10, fill=slate_panel)
+    draw.line([(tx0 + 8, ty0), (tx1 - 8, ty0)], fill=cinema_yellow, width=3)
+    draw.line([(tx0 + 8, ty1), (tx1 - 8, ty1)], fill=cinema_yellow, width=3)
+
+    foot1 = strip_unicode_emojis(
+        spec.get("footer_subline_ru" if (is_ru and spec.get("footer_subline_ru")) else "footer_subline")
+        or ("ДЕНЬ 1 ИЗ 9: TILT · PUSH-IN · PARALLAX   •   PATREON.COM/SILENTEYE" if is_ru else "DAY 1 OF 9: TILT · PUSH-IN · PARALLAX   •   PATREON.COM/SILENTEYE")
+    ).upper()
+    foot2 = strip_unicode_emojis(
+        str(
+            spec.get("footer_line2_ru" if (is_ru and spec.get("footer_line2_ru")) else "footer_line2")
+            or ("ПАЛМ-СПРИНГС, КАЛИФОРНИЯ   •   AGVS STUDIO" if is_ru else "PALM SPRINGS, CALIFORNIA   •   AGVS STUDIO")
+        )
+    ).upper()
+    f_strip = load_apple_font("stamp_mono", 36, text=foot1 + foot2)
+    fb1 = draw.textbbox((0, 0), foot1, font=f_strip)
+    fb2 = draw.textbbox((0, 0), foot2, font=f_strip)
+    draw.text((tx0 + (tx1 - tx0 - (fb1[2] - fb1[0])) // 2, ty0 + 24), foot1, font=f_strip, fill=crisp_white)
+    draw.text((tx0 + (tx1 - tx0 - (fb2[2] - fb2[0])) // 2, ty0 + 78), foot2, font=f_strip, fill=vcp_sky)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png)
+    return out_png
 
 
 def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
@@ -704,30 +1039,25 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     draw.line([(tx0, ty0), (tx1, ty0)], fill=COLOR_UMBER_INK, width=3)
     draw.line([(tx0, ty1), (tx1, ty1)], fill=COLOR_UMBER_INK, width=3)
 
-    if spec.get("lang") == "ru":
+    show_stats = bool(spec.get("show_workout_stats", True))
+    custom_ticket = spec.get("ticket_line_ru" if spec.get("lang") == "ru" else ("ticket_line_es" if spec.get("lang") == "es" else "ticket_line"))
+    if custom_ticket:
+        ticket_str = strip_unicode_emojis(str(custom_ticket)).upper()
+    elif spec.get("lang") == "ru":
         dist_km = round(float(spec.get("distance_mi", 32.6)) * 1.60934, 1)
         ele_m = int(round(float(spec.get("elevation_ft", 640)) * 0.3048))
-        ticket_str = (
-            f"ДАТА: {spec.get('date_str', '2026-11-10')}     •     "
-            f"{strip_unicode_emojis(spec.get('short_title', 'МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ'))}     •     "
-            f"{dist_km} КМ  |  {ele_m} М ПОДЪЕМ"
-        )
+        base_ru = f"ДАТА: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ'))}"
+        ticket_str = f"{base_ru}     •     {dist_km} КМ  |  {ele_m} М ПОДЪЕМ" if show_stats else base_ru
     elif spec.get("lang") == "es":
         dist_km = round(float(spec.get("distance_mi", 32.6)) * 1.60934, 1)
         ele_m = int(round(float(spec.get("elevation_ft", 640)) * 0.3048))
-        ticket_str = (
-            f"FECHA: {spec.get('date_str', '2026-11-10')}     •     "
-            f"{strip_unicode_emojis(spec.get('short_title', 'MALLORCA: RUTA Y RECUERDOS'))}     •     "
-            f"{dist_km} KM  |  {ele_m} M DESNIVEL"
-        )
+        base_es = f"FECHA: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'MALLORCA: RUTA Y RECUERDOS'))}"
+        ticket_str = f"{base_es}     •     {dist_km} KM  |  {ele_m} M DESNIVEL" if show_stats else base_es
     else:
         dist_val = f"{float(spec.get('distance_mi', 32.6)):.1f}"
         ele_val = f"{int(spec.get('elevation_ft', 640)):,}"
-        ticket_str = (
-            f"DATE: {spec.get('date_str', '2026-11-10')}     •     "
-            f"{strip_unicode_emojis(spec.get('short_title', 'MALLORCA RIDE & MEMORIES'))}     •     "
-            f"{dist_val} MI  |  {ele_val} FT CLIMBING"
-        )
+        base_en = f"DATE: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'MALLORCA RIDE & MEMORIES'))}"
+        ticket_str = f"{base_en}     •     {dist_val} MI  |  {ele_val} FT CLIMBING" if show_stats else base_en
 
     f_ticket = load_apple_font("stamp_typewriter", 46, text=ticket_str)
     t_bbox = draw.textbbox((0, 0), ticket_str, font=f_ticket)
@@ -872,7 +1202,11 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     custom_foot = spec.get(
         "footer_subline_ru" if (is_ru and spec.get("footer_subline_ru")) else ("footer_subline_es" if (is_es and spec.get("footer_subline_es")) else "footer_subline")
     )
-    foot_line1 = strip_unicode_emojis(custom_foot).upper() if custom_foot else (OUTRO_CREDITS_SUBLINE_RU if is_ru else OUTRO_CREDITS_SUBLINE_EN)
+    foot_line1 = (
+        strip_unicode_emojis(custom_foot).replace("➔", "—").replace("→", "—").upper()
+        if custom_foot
+        else (OUTRO_CREDITS_SUBLINE_RU if is_ru else OUTRO_CREDITS_SUBLINE_EN)
+    )
     repo_url = spec.get("github_repo", "github.com/akomlik/antigravity-video-studio")
     foot_line2 = (
         f"СТУДИЙНЫЙ ДВИЖОК AGVS   •   {repo_url.upper()}"
@@ -904,6 +1238,8 @@ def render_polaroid_border_png(
     margin_bottom: int = 140,
     script_text: str | None = None,
     out_png: Path | None = None,
+    postmark_line1: str = "AGVS STUDIO",
+    postmark_line2: str = "AGVS '26",
 ) -> Path | None:
     """Create a warm Polaroid paper frame with transparent center for video."""
     img = Image.new("RGBA", (width, height), COLOR_POLAROID_PAPER)
@@ -920,9 +1256,9 @@ def render_polaroid_border_png(
         ty = height - margin_bottom + (margin_bottom - th) // 2 - 6
         d.text((tx, ty), clean_script, font=f_script, fill=COLOR_ESPRESSO_INK)
 
-    cx = width - margin_side - 80
+    cx = width - margin_side - 84
     cy = height - margin_bottom // 2
-    draw_postmark_watermark(d, cx, cy)
+    draw_postmark_watermark(d, cx, cy, line1=postmark_line1, line2=postmark_line2)
 
     if out_png:
         out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -944,6 +1280,8 @@ def _composite_bookend_mp4(
     border_stem: str,
     script_en: str,
     script_ru: str,
+    postmark_line1: str = "AGVS STUDIO",
+    postmark_line2: str = "AGVS '26",
 ) -> Path:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
@@ -967,6 +1305,8 @@ def _composite_bookend_mp4(
         margin_bottom=margin_bottom,
         script_text=script_txt,
         out_png=border_png,
+        postmark_line1=postmark_line1,
+        postmark_line2=postmark_line2,
     )
 
     pos_x = int(center_xy[0] - pw / 2)
@@ -1007,20 +1347,28 @@ def composite_intro_bookend_mp4(
     out_mp4: Path,
     duration_s: float = 3.5,
     clip_start_s: float = 0.0,
+    spec: dict[str, Any] | None = None,
 ) -> Path:
+    s = spec or {}
+    pm1, pm2 = infer_postmark_stamp(s)
+    is_course = str(s.get("style", "")).lower() == "course"
+    default_en = "Old Las Palmas · Palm Springs, CA" if is_course else '"Wish you were here! — AGVS"'
+    default_ru = "Old Las Palmas · Палм-Спрингс" if is_course else "«Жаль, что вас здесь нет! — AGVS»"
     return _composite_bookend_mp4(
         canvas_png=canvas_png,
         clip_path=first_clip_path,
         out_mp4=out_mp4,
         duration_s=duration_s,
-        clip_start_s=clip_start_s,
+        clip_start_s=float(s.get("intro_clip_start_s", clip_start_s)),
         vw=1800,
         vh=1012,
         center_xy=(2670, 1025),
         tilt_deg=-2.0,
         border_stem="polaroid_intro_border",
-        script_en='"Wish you were here! — AGVS"',
-        script_ru="«Жаль, что вас здесь нет! — AGVS»",
+        script_en=str(s.get("intro_caption") or default_en),
+        script_ru=str(s.get("intro_caption_ru") or default_ru),
+        postmark_line1=pm1,
+        postmark_line2=pm2,
     )
 
 
@@ -1030,20 +1378,28 @@ def composite_outro_bookend_mp4(
     out_mp4: Path,
     duration_s: float = 4.5,
     clip_start_s: float = 0.0,
+    spec: dict[str, Any] | None = None,
 ) -> Path:
+    s = spec or {}
+    pm1, pm2 = infer_postmark_stamp(s)
+    is_course = str(s.get("style", "")).lower() == "course"
+    default_en = "Day 1 of 9 — Tilt · Push-In · Parallax" if is_course else '"Another day in paradise — AGVS"'
+    default_ru = "День 1 из 9 — Tilt · Push-In · Parallax" if is_course else "«Еще один день в раю — AGVS»"
     return _composite_bookend_mp4(
         canvas_png=canvas_png,
         clip_path=last_clip_path,
         out_mp4=out_mp4,
         duration_s=duration_s,
-        clip_start_s=clip_start_s,
+        clip_start_s=float(s.get("outro_clip_start_s", clip_start_s)),
         vw=1600,
         vh=900,
-        center_xy=(1075, 1030),
+        center_xy=(1075, 920) if is_course else (1075, 1030),
         tilt_deg=1.5,
         border_stem="polaroid_outro_border",
-        script_en='"Another day in paradise — AGVS"',
-        script_ru="«Еще один день в раю — AGVS»",
+        script_en=str(s.get("outro_caption") or default_en),
+        script_ru=str(s.get("outro_caption_ru") or default_ru),
+        postmark_line1=pm1,
+        postmark_line2=pm2,
     )
 
 
@@ -1142,11 +1498,16 @@ def generate_project_bookends(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     spec = extract_project_bookends_spec(project_dir)
+    is_course = str(spec.get("style", "")).lower() == "course"
 
     intro_canvas = out_dir / "bookend_intro_canvas_4K.png"
     outro_canvas = out_dir / "bookend_outro_canvas_4K.png"
-    render_intro_canvas_4k(spec, intro_canvas)
-    render_outro_canvas_4k(spec, outro_canvas)
+    if is_course:
+        render_course_intro_canvas_4k(spec, intro_canvas, project_dir=project_dir)
+        render_course_outro_canvas_4k(spec, outro_canvas, project_dir=project_dir)
+    else:
+        render_intro_canvas_4k(spec, intro_canvas)
+        render_outro_canvas_4k(spec, outro_canvas)
 
     spec_ru = dict(spec)
     spec_ru["lang"] = "ru"
@@ -1163,21 +1524,25 @@ def generate_project_bookends(
 
     intro_canvas_ru = out_dir / "bookend_intro_canvas_4K_RU.png"
     outro_canvas_ru = out_dir / "bookend_outro_canvas_4K_RU.png"
-    render_intro_canvas_4k(spec_ru, intro_canvas_ru)
-    render_outro_canvas_4k(spec_ru, outro_canvas_ru)
+    if is_course:
+        render_course_intro_canvas_4k(spec_ru, intro_canvas_ru, project_dir=project_dir)
+        render_course_outro_canvas_4k(spec_ru, outro_canvas_ru, project_dir=project_dir)
+    else:
+        render_intro_canvas_4k(spec_ru, intro_canvas_ru)
+        render_outro_canvas_4k(spec_ru, outro_canvas_ru)
 
     raw_dir = _resolve_project_raw_dir(project_dir)
     intro_clip, outro_clip = _select_bookend_video_clips(project_dir, raw_dir, spec, first_clip=first_clip, last_clip=last_clip)
 
     intro_mp4 = out_dir / "bookend_intro_4K.mp4"
     outro_mp4 = out_dir / "bookend_outro_4K.mp4"
-    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0)
-    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0)
+    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec)
+    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec)
 
     intro_mp4_ru = out_dir / "bookend_intro_4K_RU.mp4"
     outro_mp4_ru = out_dir / "bookend_outro_4K_RU.mp4"
-    composite_intro_bookend_mp4(intro_canvas_ru, intro_clip, intro_mp4_ru, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0)
-    composite_outro_bookend_mp4(outro_canvas_ru, outro_clip, outro_mp4_ru, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0)
+    composite_intro_bookend_mp4(intro_canvas_ru, intro_clip, intro_mp4_ru, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec_ru)
+    composite_outro_bookend_mp4(outro_canvas_ru, outro_clip, outro_mp4_ru, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec_ru)
 
     if any(k.endswith("_es") for k in spec.keys()):
         spec_es = dict(spec)
@@ -1193,10 +1558,14 @@ def generate_project_bookends(
         spec_es["fuel_sponsors"] = spec.get("fuel_sponsors_es", spec.get("fuel_sponsors", ""))
         intro_canvas_es = out_dir / "bookend_intro_canvas_4K_ES.png"
         outro_canvas_es = out_dir / "bookend_outro_canvas_4K_ES.png"
-        render_intro_canvas_4k(spec_es, intro_canvas_es)
-        render_outro_canvas_4k(spec_es, outro_canvas_es)
-        composite_intro_bookend_mp4(intro_canvas_es, intro_clip, out_dir / "bookend_intro_4K_ES.mp4", duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0)
-        composite_outro_bookend_mp4(outro_canvas_es, outro_clip, out_dir / "bookend_outro_4K_ES.mp4", duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0)
+        if is_course:
+            render_course_intro_canvas_4k(spec_es, intro_canvas_es, project_dir=project_dir)
+            render_course_outro_canvas_4k(spec_es, outro_canvas_es, project_dir=project_dir)
+        else:
+            render_intro_canvas_4k(spec_es, intro_canvas_es)
+            render_outro_canvas_4k(spec_es, outro_canvas_es)
+        composite_intro_bookend_mp4(intro_canvas_es, intro_clip, out_dir / "bookend_intro_4K_ES.mp4", duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec_es)
+        composite_outro_bookend_mp4(outro_canvas_es, outro_clip, out_dir / "bookend_outro_canvas_4K_ES.mp4", duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec_es)
 
     return intro_mp4, outro_mp4
 

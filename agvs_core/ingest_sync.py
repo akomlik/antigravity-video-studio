@@ -396,6 +396,8 @@ def run_bleequp_ranger_sync_if_needed(project_dir: Path, skip_sync: bool, force_
             "apply",
             str(project_dir),
             "--auto-shift",
+            "--boundary-tolerance",
+            "600",
             "--rename-shifted",
             "--write-filesystem",
             "--overwrite-original",
@@ -406,6 +408,22 @@ def run_bleequp_ranger_sync_if_needed(project_dir: Path, skip_sync: bool, force_
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.stdout:
             print(res.stdout, end="")
+        if (
+            res.returncode == 2
+            and "0 physical overlap conflicts among BleeqUP captures" in (res.stdout or "")
+            and (
+                "non-monotonic QuickTime atom vs timestamp inversion" in (res.stderr or "")
+                or "QuickTime internal creation atom" in (res.stderr or "")
+            )
+            and "Non-physical BleeqUP timestamp overlap" not in (res.stderr or "")
+        ):
+            print(
+                "Note: BleeqUP iOS reverse-gallery offload QuickTime atom order detected "
+                "(0 physical capture overlaps); retrying ranger-sync with --allow-overlaps..."
+            )
+            res = subprocess.run(cmd + ["--allow-overlaps"], capture_output=True, text=True, check=False)
+            if res.stdout:
+                print(res.stdout, end="")
         if res.returncode == 0:
             marker.touch()
         else:
@@ -674,18 +692,28 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
 
     spd = round(sum(p["speed_kmh"] for p in clip_window) / len(clip_window), 1)
     spd_mph = round(spd * 0.621371, 1)
-    max_spd_mph = round(max(p["speed_kmh"] for p in clip_window) * 0.621371, 1)
+    best_spd_pt = max(clip_window, key=lambda p: p["speed_kmh"])
+    max_spd_mph = round(best_spd_pt["speed_kmh"] * 0.621371, 1)
+    max_spd_offset_s = round(max(0.0, (best_spd_pt["time"] - media_dt).total_seconds()), 1)
     grad = round(sum(p["gradient_pct"] for p in clip_window) / len(clip_window), 1)
     max_grad_pct = round(max(clip_window, key=lambda p: abs(p["gradient_pct"]))["gradient_pct"], 1)
     hrs = [p["hr"] for p in clip_window if p.get("hr")]
     hr = int(round(sum(hrs) / len(hrs))) if hrs else (nearest["hr"] or 120)
     max_hr = max(hrs) if hrs else hr
-    pwrs = [p["power"] for p in clip_window if p.get("power") is not None]
+    pwr_pts = [p for p in clip_window if p.get("power") is not None]
+    pwrs = [p["power"] for p in pwr_pts]
     pwr = int(round(sum(pwrs) / len(pwrs))) if pwrs else (nearest["power"] or 0)
-    if len(pwrs) >= 3:
-        max_pwr = max(int(round(sum(pwrs[i : i + 3]) / 3.0)) for i in range(len(pwrs) - 2))
+    max_pwr_offset_s = 0.0
+    if len(pwr_pts) >= 3:
+        best_i = max(range(len(pwr_pts) - 2), key=lambda i: sum(pwrs[i : i + 3]))
+        max_pwr = int(round(sum(pwrs[best_i : best_i + 3]) / 3.0))
+        max_pwr_offset_s = round(max(0.0, (pwr_pts[best_i + 1]["time"] - media_dt).total_seconds()), 1)
+    elif pwr_pts:
+        best_p = max(pwr_pts, key=lambda p: p["power"])
+        max_pwr = int(best_p["power"])
+        max_pwr_offset_s = round(max(0.0, (best_p["time"] - media_dt).total_seconds()), 1)
     else:
-        max_pwr = max(pwrs) if pwrs else 0
+        max_pwr = 0
     dist_mi = round(nearest["dist_km"] * 0.621371, 2)
     ele_ft = round(nearest["ele"] * 3.28084, 0)
 
@@ -726,6 +754,7 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
         "elevation_ft": int(ele_ft),
         "speed_mph": spd_mph,
         "max_speed_mph": max_spd_mph,
+        "max_speed_offset_s": max_spd_offset_s,
         "distance_km": nearest["dist_km"],
         "elevation_m": nearest["ele"],
         "speed_kmh": spd,
@@ -735,6 +764,7 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
         "max_hr_bpm": max_hr,
         "power_w": nearest["power"],
         "max_power_w": max_pwr,
+        "max_power_offset_s": max_pwr_offset_s,
         "lat": nearest["lat"],
         "lon": nearest["lon"],
         "show_telemetry_widget": is_interesting_telemetry,

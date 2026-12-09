@@ -76,6 +76,7 @@ def get_previously_used_tracks(studio_root: Optional[Path] = None) -> set[str]:
             for t_str in tracks:
                 fname = Path(t_str).name.lower()
                 used.add(fname)
+                used.add(Path(t_str).stem.lower())
                 parts = fname.split("_")
                 if len(parts) >= 3:
                     used.add(parts[2].lower())
@@ -85,9 +86,10 @@ def get_previously_used_tracks(studio_root: Optional[Path] = None) -> set[str]:
     for fc in cat_dir.rglob("*.fcproj"):
         try:
             txt = fc.read_text(encoding="utf-8")
-            for m in re.finditer(r"\"name\":\s*\"([^\"]+\.mp3)\"", txt):
+            for m in re.finditer(r"\"name\":\s*\"([^\"]+\.(?:mp3|m4a|wav|flac|aac))\"", txt, re.IGNORECASE):
                 fname = m.group(1).lower()
                 used.add(fname)
+                used.add(Path(fname).stem.lower())
                 parts = fname.split("_")
                 if len(parts) >= 3:
                     used.add(parts[2].lower())
@@ -471,32 +473,118 @@ def recommend_music_tracks(genre: str, studio_root: Optional[Path] = None, allow
     return candidates[:5]
 
 
-def swap_project_music(project_dir: Path, new_track_relpath: str) -> Path:
-    """Updates `bgm_track` in `timeline_spec.json` with a relative studio BGM path."""
+def search_personal_music_library(
+    query: str = "",
+    artist: str = "",
+    exclude_used: bool = True,
+    limit: int = 15,
+    studio_root: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """
+    Searches Alexander's local DRM-free iMusic / iTunes Media collection (`personal_music_dir`,
+    e.g., `~/Music/iTunes/iTunes Media/Music`) and returns portable `personal_music/...` track specs.
+    """
+    from agvs_core.config import get_personal_music_dir
+
+    pm_dir = get_personal_music_dir()
+    if pm_dir is None or not pm_dir.exists():
+        return []
+
+    used = get_previously_used_tracks(studio_root) if exclude_used else set()
+    q_low = query.strip().lower()
+    art_low = artist.strip().lower()
+    matches: list[dict[str, Any]] = []
+
+    for audio_file in sorted(pm_dir.rglob("*")):
+        if not audio_file.is_file() or audio_file.name.startswith("."):
+            continue
+        if audio_file.suffix.lower() not in (".mp3", ".m4a", ".wav", ".flac", ".aac"):
+            continue
+        fname_low = audio_file.name.lower()
+        stem_low = audio_file.stem.lower()
+        if exclude_used and (fname_low in used or stem_low in used):
+            continue
+
+        rel = audio_file.relative_to(pm_dir)
+        parts = rel.parts
+        t_artist = parts[0] if len(parts) >= 2 else "Unknown Artist"
+        t_album = parts[1] if len(parts) >= 3 else "Unknown Album"
+        clean_title = re.sub(r"^\d+[\s._-]*", "", audio_file.stem).strip() or audio_file.stem
+
+        if art_low and art_low not in t_artist.lower():
+            continue
+        haystack = f"{t_artist} {t_album} {clean_title} {audio_file.name}".lower()
+        if q_low and not all(tok in haystack for tok in q_low.split()):
+            continue
+
+        matches.append(
+            {
+                "filename": audio_file.name,
+                "path": f"personal_music/{rel.as_posix()}",
+                "relpath": rel.as_posix(),
+                "track_title": clean_title,
+                "artist": t_artist,
+                "album": t_album,
+                "source": "personal_imusic",
+            }
+        )
+        if len(matches) >= limit:
+            break
+    return matches
+
+
+def swap_project_music(project_dir: Path, new_track_relpath: str, bgm_in_s: Optional[float] = None) -> Path:
+    """Updates `bgm_track` (and optional `bgm_in_s`) in `timeline_spec.json` with a relative studio, `personal_music/...`, or `matched_ride_music/...` path."""
     spec_path = project_dir / "timeline_spec.json"
     if not spec_path.exists():
         raise FileNotFoundError(f"timeline_spec.json not found in {project_dir}")
     norm_rel = new_track_relpath.strip()
-    if not norm_rel.startswith("03_Audio_Library/"):
+    if not norm_rel.startswith(("03_Audio_Library/", "personal_music/", "matched_ride_music/")):
         norm_rel = f"03_Audio_Library/01_Curated_BGM/{norm_rel.lstrip('/')}"
     data = json.loads(spec_path.read_text(encoding="utf-8"))
     data["bgm_track"] = norm_rel
+    if bgm_in_s is not None:
+        data["bgm_in_s"] = round(float(bgm_in_s), 3)
+    elif "bgm_in_s" in data:
+        data["bgm_in_s"] = 0.0
     if "bgm_tracks" in data and isinstance(data["bgm_tracks"], list) and len(data["bgm_tracks"]) == 1:
-        data["bgm_tracks"][0]["track"] = norm_rel
+        if "file" in data["bgm_tracks"][0]:
+            data["bgm_tracks"][0]["file"] = norm_rel
+        else:
+            data["bgm_tracks"][0]["track"] = norm_rel
+        if bgm_in_s is not None:
+            data["bgm_tracks"][0]["bgm_in_s"] = round(float(bgm_in_s), 3)
+        elif "bgm_in_s" in data["bgm_tracks"][0]:
+            data["bgm_tracks"][0]["bgm_in_s"] = 0.0
     spec_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return spec_path
 
 
 def creatormix_cli_main(argv: Optional[list[str]] = None) -> None:
-    p = argparse.ArgumentParser(description="Direct CreatorMix Catalog Search, Non-Reuse Filter & Downloader")
-    p.add_argument("--search", default="", help="Keyword search (e.g. 'ocean', 'chill', 'arcade')")
+    p = argparse.ArgumentParser(description="Direct CreatorMix & Personal iMusic Catalog Search, Non-Reuse Filter & Downloader")
+    p.add_argument("--search", default="", help="Keyword search (e.g. 'ocean', 'chill', 'Chris Norman', 'ABBA')")
     p.add_argument("--genre", default="", help="Genre filter: chillhop, lofi, house, synthwave, edm, rock, cyberpunk, trap, mixes")
+    p.add_argument("--personal", action="store_true", help="Search Alexander's local iMusic / iTunes Media collection")
+    p.add_argument("--artist", default="", help="Artist filter when searching --personal iMusic library")
     p.add_argument("--max-duration", type=int, default=180, help="Max duration in seconds (default: 180s for < 3:00 rule)")
     p.add_argument("--allow-used", action="store_true", help="Allow tracks that were already used in past projects")
     p.add_argument("--limit", type=int, default=10, help="Max results to show")
     p.add_argument("--download-idx", type=int, help="1-based index from search results to immediately download")
     p.add_argument("--refresh-cache", action="store_true", help="Force re-fetch of the CreatorMix catalog")
     args = p.parse_args(argv)
+
+    if args.personal or args.artist:
+        used = get_previously_used_tracks()
+        p_results = search_personal_music_library(
+            query=args.search,
+            artist=args.artist,
+            exclude_used=not args.allow_used,
+            limit=args.limit,
+        )
+        print(f"\nPersonal Local iMusic Library ({len(p_results)} matches, {len(used)} past project tracks excluded):")
+        for i, t in enumerate(p_results, 1):
+            print(f"  [{i}] {t['artist']} — {t['track_title']} (Album: {t['album']}) -> {t['path']}")
+        return
 
     if args.refresh_cache:
         build_or_load_catalog(refresh=True)

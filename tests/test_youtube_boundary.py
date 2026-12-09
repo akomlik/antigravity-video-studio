@@ -100,3 +100,10 @@ def test_youtube_default_privacy_unlisted_and_storyboard_headline_and_flickr_cat
     assert "#procyclehire" not in opt4["post_text"].lower()
     assert "awesome morning ride on the island today" not in opt4["post_text"].lower()
     assert "first_comment" in opt4
+
+    # 6. 3-Line Visual-First Facebook Law: Personal Feed options stay strictly <= 3 lines (zero 'See more' wall of text)
+    for opt_key in ("option_1_direct_card", "option_2_direct_story", "option_3_bilingual", "option_4_mallorca_cycling_group"):
+        lines = [ln for ln in promo["options"][opt_key]["post_text"].splitlines() if ln.strip()]
+        assert len(lines) <= 3, f"{opt_key} exceeded 3 lines ({len(lines)} lines): {lines}"
+    assert len(promo["options"]["option_1_direct_card"]["post_text"].splitlines()[0]) <= 170
+    assert "first_comment" in promo["options"]["option_2_direct_story"]

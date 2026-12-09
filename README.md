@@ -76,7 +76,7 @@ Then run the streamlined workflow:
 │ • V1: Post-bookend continuity repair (0 tick gaps), 4K cuts, Ken Burns stills, 62% PiP cards  │
 │ • V2/V3/V4: Warm Vintage Parchment cards, paginated primary-translation cards, 1Hz GPX HUD    │
 │ • A1: Speech-boosted live camera dialog (-16 dB mean / -1 dB peak, 120 Hz HPF + dynaudnorm)   │
-│ • A2: 180 Hz midrange BGM (-15.5..-18.0 dB riding, 6.0-7.5 dB duck to -21.5..-24.5 dB)        │
+│ • A2: 180 Hz midrange BGM (-15.5 LUFS open, 14.0 dB duck to -29.5 LUFS + ShazamKit sync)      │
 │ • A3: Tamed PiP B-roll audio (-6.5 dB) / peak_ms-aligned Brehov SFX (never over speech)       │
 │ • A4: Single-pass Studio-Dry Voice-Over ($GEMINI_VOICE_ID, -16 LUFS, 1.00x natural speed)     │
 │ • Exports clean 4K MP4 (burnCaptions: false) + universal_4k_remux (0.2s) or localized_4k      │
@@ -208,7 +208,8 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | **Agent Skills (Thin CLI Shims)** | `.agents/skills/` | All 9 slash-command skills (`storyboard`, `build-timeline`, `publish-youtube`, `publish-flickr`, `find-music`, `swap-music`, `ingest-media`, `interview-brain`, `relink-archive`) backed by `< 40`-line CLI shims over `agvs_core`. |
 | **Voice Cloning & Consent** | `03_Audio_Library/00_Voice_Cloning/` | Reference speech & mandatory spoken consent staging ([`README.md`](./03_Audio_Library/00_Voice_Cloning/README.md) guide for 1Password `$GEMINI_VOICE_ID` setup). |
 | **Voice Profile** | `03_Audio_Library/03_Voice_Profile/` | Reference voice audio & local cache (resolving `$GEMINI_VOICE_ID` from inherited environment). |
-| **Curated Music Pool** | `03_Audio_Library/01_Curated_BGM/` | Reusable copyright-safe music (`[BPM]_[Mood]_[TrackName]_[Artist].mp3`). |
+| **Curated Music Pool** | `03_Audio_Library/01_Curated_BGM/` | Zero-claim royalty-free default music (`[BPM]_[Mood]_[TrackName]_[Artist].mp3`). |
+| **Personal Local iMusic Pool** | `~/Music/iTunes/iTunes Media/Music/` (`personal_music/...`) | Local DRM-free iMusic collection configured in `studio.conf` (zero-copy portable `personal_music/<Artist>/<Album>/<Track>` references + `matched_ride_music/...` for streamed songs). |
 | **Hot Raw Media** | `~/Movies/2026/YYYY-MM-DD_<Name>/` | Raw `.MP4`/`.MOV`/`.HEIC`/`.gpx` files, `.proxies/`, and synced `Storyboard.md`. |
 | **Cloud Project Catalog** | `04_Project_Catalog/2026/YYYY-MM-DD_<Name>/` | `Storyboard.md`, `.fcproj`, `youtube_metadata.json`, `captions.{en,ua,ru}.srt`, `thumbnail.jpg`, and voiceover WAVs. |
 | **Final 4K Exports** | `~/Movies/Exports/2026/` | Finished `<project>.mp4`, `<project>_UA.mp4`, and `<project>_RU.mp4` masters. |
@@ -222,8 +223,8 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | **`/storyboard <path>`** | Stage 0 | Converts `.HEIC` $\rightarrow$ `.jpg`, generates `.proxies/`, co-develops `Storyboard.md` (with Section 5 Publishing & Thumbnail Spec), and updates `my_digital_brain.md`. |
 | **`/build-timeline <path>`** | Stage 1 | Interactive in-chat alignment card (`ask_question`), enforces V1 visual continuity (auto-repairs black gaps), builds 4-track broadcast mix (`A1` speech, `A2` music auto-ducking, `A3` SFX, `A4` VO), applies Ken Burns motion, and exports 4K MP4. |
 | **`/publish-youtube <path>`** | Stage 2 | Mandatory human review gate, generates Imperial metadata, `00:00` chapters, hash-cached `.srt` tracks (`en`, `ua` $\rightarrow$ `uk`, `ru` saving 1,200 quota units), and Composite Thumbnail, then uploads to `@akomlik` and prints Facebook promo. |
-| **`/find-music [query]`** | Tool | Curates, non-reuse checks, & auto-downloads matching `< 3:00` tracks from the 134-track CreatorMix direct CDN catalog or YouTube Audio Library into `03_Audio_Library/01_Curated_BGM/`. |
-| **`/swap-music [track]`** | Tool | Swaps the background music track on `A2` while preserving all video cuts and audio ducking. |
+| **`/find-music [query]`** | Tool | Curates, non-reuse checks, & searches fresh tracks across CreatorMix CDN, YouTube Audio Library, `03_Audio_Library/01_Curated_BGM/`, and local Mac iMusic (`--personal` / `--artist`). |
+| **`/swap-music [track]`** | Tool | Swaps `A2` music (`0.4s` via `--mux-audio-only`) or runs **`agvs_core.rover_music_sync`** (`shazamio` + macOS native `ShazamKit`) to sub-frame phase-lock (`~5–14 ms`) clean Hi-Fi studio audio onto live music captured by Rover glasses or iPhone bar/venue clips. |
 | **`/ingest-media <path>`** | Pre-Proc | Standalone media pre-processor (`ranger-sync`, `.HEIC` $\rightarrow$ `.jpg`, `.proxies/`, GPX sync). |
 | **`/interview-brain [topic]`** | Harvest | Interactive Q&A session to enrich `my_digital_brain.md` (`1977+ B&W`, `1980–1984 University`, Mallorca/California cycling). |
 | **`/relink-archive <path>`** | Archive | Rewrites media paths in `.fcproj` & `project_manifest.json` when moving folders between `~/Movies/` and `/Volumes/Crucial-4T/Movies/`. |

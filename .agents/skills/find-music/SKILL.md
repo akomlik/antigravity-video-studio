@@ -1,6 +1,6 @@
 ---
 name: find-music
-description: Curates, filters, previews, and auto-saves matching background music (< 3:00 duration) from your two open browser tabs (YouTube Audio Library and creatormix.com) or local 03_Audio_Library/01_Curated_BGM/ pool for a specific project or clip, renaming downloaded tracks to [BPM]_[Mood]_[TrackName]_[Artist].mp3 for future reuse.
+description: Curates, filters, previews, and auto-saves matching background music from CreatorMix, YouTube Audio Library, local 03_Audio_Library/01_Curated_BGM/, or Alexander's local Mac iMusic collection (personal_music/...).
 ---
 
 # Live Browser & Local Pool Music Matcher (`/find-music`)
@@ -57,6 +57,15 @@ If searching for specific ambient or vintage moods in the YouTube Audio Library:
      --category "01_Rolling_Cadence" \
      --source-site "YouTube_Audio_Library"
    ```
+
+#### Option C: Alexander's Personal Local Mac iMusic / iTunes Collection (`personal_music/...`)
+Alexander's local `~/Music/iTunes/iTunes Media/Music` folder contains **2,736 DRM-free `.mp3`/`.m4a` tracks across 97 artists** (configured as `personal_music_dir` in `studio.conf`). For `@akomlik`'s non-monetized channel, commercial favorites are explicitly allowed under Article V (verified via `Unlisted` first upload, swappable in `0.4s` via `/swap-music` if a rare holdout blocks worldwide):
+```bash
+# Search by artist or song/album keyword (excludes previously used project tracks automatically):
+./.venv/bin/python ./.agents/skills/find-music/scripts/fetch_creatormix_catalog.py --personal --artist "Chris Norman" --limit 10
+./.venv/bin/python ./.agents/skills/find-music/scripts/fetch_creatormix_catalog.py --personal --search "moonlight" --limit 10
+```
+*Zero-Copy & Zero-Absolute-Path Standard:* Never copy personal `.mp3`/`.m4a` files into Google Drive and never write `/Users/...` into `timeline_spec.json` or `Storyboard.md`. Store the returned portable virtual path directly (e.g., `"personal_music/Chris Norman/Interchange/07 Mistral Moonlight.mp3"`), which `agvs_core.config.resolve_bgm_track_path()` resolves dynamically at build/preview/render time!
 
 ### Step 3: Confirm to Creator & Offer Timeline Placement
 Report the new track to Alexander and offer to place it on Track `A2` via `/swap-music` or `/build-timeline`.

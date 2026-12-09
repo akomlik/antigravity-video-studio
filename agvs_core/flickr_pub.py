@@ -14,7 +14,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import find_binary, get_exports_dir, get_hot_media_dir, get_studio_root, resolve_media_path
+from agvs_core.config import (
+    find_binary,
+    find_private_residence_pii_leaks,
+    get_exports_dir,
+    get_hot_media_dir,
+    get_studio_root,
+    redact_private_residence_pii,
+    resolve_media_path,
+)
 
 TOKEN_DIR = Path("~/.config/antigravity_flickr").expanduser()
 TOKEN_FILE = TOKEN_DIR / "token.json"
@@ -297,18 +305,20 @@ def extract_project_metadata(project_dir: Path, edition: str | Path = "ru") -> d
         raw_title = meta.get("title", project_name.replace("_", " "))
         raw_desc = meta.get("description", "")
 
-    flickr_title = f"{date_str} · {raw_title}" if (date_str and not raw_title.startswith(date_str)) else raw_title
+    flickr_title = redact_private_residence_pii(
+        f"{date_str} · {raw_title}" if (date_str and not raw_title.startswith(date_str)) else raw_title
+    )
     clean_paragraphs = [
-        para.strip()
+        redact_private_residence_pii(para.strip())
         for para in raw_desc.split("\n\n")
         if para.strip() and not para.strip().startswith(("#", "http://", "https://", "🎵", "🔊", "━━━━━━━━"))
     ]
     flickr_desc = "\n\n".join(clean_paragraphs[:4])
 
-    tags = ["Mallorca", "cycling", "roadbike", "BleeqUP", "video"]
+    tags = ["video"]
     for t in meta.get("tags", []):
         t_clean = t.replace(",", " ").strip()
-        if t_clean and t_clean not in tags and len(tags) < 14:
+        if t_clean and not find_private_residence_pii_leaks(t_clean) and t_clean not in tags and len(tags) < 14:
             tags.append(f'"{t_clean}"' if " " in t_clean else t_clean)
 
     lat, lon = extract_gpx_coordinates(project_dir)
@@ -581,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
     description = meta["description"]
     tags = meta["tags"]
     album = args.album or meta.get("album", "2026 Fall Mallorca Cycling")
+    meta["album"] = album
     is_public = args.privacy == "public"
     is_family = args.privacy in ("family", "public")
 

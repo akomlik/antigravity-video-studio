@@ -480,6 +480,99 @@ def render_telemetry_hud_widget(
     return out_png
 
 
+def render_social_post_flashback_card(
+    source_image: Path,
+    date_event_line: str,
+    title_line: str,
+    detail_line: str,
+    out_png: Path,
+    photo_crop: list[int] | tuple[int, int, int, int] | None = None,
+    post_crop: list[int] | tuple[int, int, int, int] | None = None,
+    accent_color: tuple[int, int, int, int] = COLOR_CRIMSON,
+    canvas_size: tuple[int, int] = (3840, 2160),
+) -> Path:
+    """Render a 4K Warm-Parchment Picture-in-Picture archival social-post flashback card (clears V3 y>=1680)."""
+    w, h = canvas_size
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    clean_date = strip_unicode_emojis(date_event_line).replace("➔", "—").replace("→", "—")
+    clean_title = strip_unicode_emojis(title_line).replace("➔", "—").replace("→", "—")
+    clean_detail = strip_unicode_emojis(detail_line).replace("➔", "—").replace("→", "—")
+
+    card_w, card_h = 3020, 1536
+    x0 = (w - card_w) // 2
+    y0 = 72
+    x1, y1 = x0 + card_w, y0 + card_h
+
+    draw_vintage_card(img, (x0, y0, x1, y1), accent_side="top", radius=24, accent_color=accent_color, accent_width=18)
+    draw = ImageDraw.Draw(img)
+
+    max_hdr_w = card_w - 140
+    f_pill = load_apple_font("section_header", 34, text=clean_date)
+    pb = draw.textbbox((0, 0), clean_date, font=f_pill)
+    pill_w = pb[2] - pb[0] + 44
+    px0, py0 = x0 + 68, y0 + 38
+    draw.rounded_rectangle([px0, py0, px0 + pill_w, py0 + 48], radius=10, fill=accent_color)
+    draw.text((px0 + 22, py0 + 6), clean_date, font=f_pill, fill=(252, 249, 242, 255))
+
+    t_sz = 64
+    f_title = load_apple_font("card_title", t_sz, text=clean_title)
+    while (draw.textbbox((0, 0), clean_title, font=f_title)[2] - draw.textbbox((0, 0), clean_title, font=f_title)[0]) > max_hdr_w and t_sz > 40:
+        t_sz -= 2
+        f_title = load_apple_font("card_title", t_sz, text=clean_title)
+    draw.text((x0 + 68, y0 + 102), clean_title, font=f_title, fill=COLOR_ESPRESSO_INK)
+
+    d_sz = 42
+    f_sub = load_apple_font("card_subtitle", d_sz, text=clean_detail)
+    while (draw.textbbox((0, 0), clean_detail, font=f_sub)[2] - draw.textbbox((0, 0), clean_detail, font=f_sub)[0]) > max_hdr_w and d_sz > 28:
+        d_sz -= 2
+        f_sub = load_apple_font("card_subtitle", d_sz, text=clean_detail)
+    draw.text((x0 + 68, y0 + 186), clean_detail, font=f_sub, fill=COLOR_UMBER_INK)
+
+    div_y = y0 + 254
+    draw.line([(x0 + 64, div_y), (x1 - 64, div_y)], fill=COLOR_NEATLINE, width=2)
+
+    src_im = Image.open(source_image).convert("RGB")
+    sw, sh = src_im.size
+    inner_y = div_y + 28
+    inner_h = y1 - inner_y - 44
+
+    if photo_crop and post_crop:
+        ph_im = src_im.crop(tuple(int(v) for v in photo_crop))
+        po_im = src_im.crop(tuple(int(v) for v in post_crop))
+
+        left_x, left_w = x0 + 68, 2000
+        right_x, right_w = left_x + left_w + 36, card_w - 68 - 2000 - 36 - 68
+
+        # Left Polaroid frame
+        draw.rounded_rectangle([left_x, inner_y, left_x + left_w, inner_y + inner_h], radius=14, fill=(255, 255, 255, 255), outline=COLOR_NEATLINE, width=2)
+        pad = 16
+        avail_lw, avail_lh = left_w - 2 * pad, inner_h - 2 * pad
+        sc_l = min(avail_lw / max(1, ph_im.width), avail_lh / max(1, ph_im.height))
+        nw_l, nh_l = int(round(ph_im.width * sc_l)), int(round(ph_im.height * sc_l))
+        ph_res = ph_im.resize((nw_l, nh_l), Image.Resampling.LANCZOS).convert("RGBA")
+        img.paste(ph_res, (left_x + (left_w - nw_l) // 2, inner_y + (inner_h - nh_l) // 2))
+
+        # Right clean white social-post panel
+        draw.rounded_rectangle([right_x, inner_y, right_x + right_w, inner_y + inner_h], radius=14, fill=(255, 255, 255, 255), outline=COLOR_NEATLINE, width=2)
+        avail_rw, avail_rh = right_w - 28, inner_h - 28
+        sc_r = min(avail_rw / max(1, po_im.width), avail_rh / max(1, po_im.height))
+        nw_r, nh_r = int(round(po_im.width * sc_r)), int(round(po_im.height * sc_r))
+        po_res = po_im.resize((nw_r, nh_r), Image.Resampling.LANCZOS).convert("RGBA")
+        img.paste(po_res, (right_x + (right_w - nw_r) // 2, inner_y + (inner_h - nh_r) // 2))
+    else:
+        ph_im = src_im.crop(tuple(int(v) for v in photo_crop)) if photo_crop else src_im
+        box_x, box_w = x0 + 68, card_w - 136
+        draw.rounded_rectangle([box_x, inner_y, box_x + box_w, inner_y + inner_h], radius=14, fill=(255, 255, 255, 255), outline=COLOR_NEATLINE, width=2)
+        sc = min((box_w - 32) / max(1, ph_im.width), (inner_h - 32) / max(1, ph_im.height))
+        nw, nh = int(round(ph_im.width * sc)), int(round(ph_im.height * sc))
+        img.paste(ph_im.resize((nw, nh), Image.Resampling.LANCZOS).convert("RGBA"), (box_x + (box_w - nw) // 2, inner_y + (inner_h - nh) // 2))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_png, "PNG", compress_level=1)
+    return out_png
+
+
 
 def render_live_telemetry_hud_series(
     gpx_points: list[dict],
@@ -603,6 +696,7 @@ def render_character_callout_badge(
 
 
 
+
 def render_flashback_memory_badge(
     date_event_line: str,
     title_line: str,
@@ -665,6 +759,7 @@ def render_flashback_memory_badge(
 
 
 
+
 # ---------------------------------------------------------------------------
 # Speech Translation Card ("Translation Is Always Primary")
 # ---------------------------------------------------------------------------
@@ -696,10 +791,14 @@ def render_translation_subtitle_card(
         clean_trans = clean_trans[1:-1].strip()
 
     is_cyrillic = bool(re.search(r"[\u0400-\u04FF]", clean_trans))
-    if target_lang in ("ru", "ua", "uk") or is_cyrillic:
-        clean_trans = f"«{clean_trans}»"
-    else:
-        clean_trans = f'"{clean_trans}"'
+    has_speaker_quotes = bool(
+        re.match(r"^[A-ZА-ЯЁІЇЄ][A-Za-zА-Яа-яЁёІіЇїЄє'&\s\-]{1,32}:\s*[\"«'“]", clean_trans)
+    )
+    if not has_speaker_quotes:
+        if target_lang in ("ru", "ua", "uk") or is_cyrillic:
+            clean_trans = f"«{clean_trans}»"
+        else:
+            clean_trans = f'"{clean_trans}"'
 
     dummy = Image.new("RGBA", (100, 100))
     d_measure = ImageDraw.Draw(dummy)
@@ -908,6 +1007,7 @@ def render_strava_comparison_vintage_card(
 
 
 
+
 def render_upper_third_coaching_card(
     pill_text: str,
     title_line: str,
@@ -1031,6 +1131,7 @@ def render_upper_third_coaching_card(
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG", compress_level=1)
     return out_png
+
 
 
 
@@ -1285,6 +1386,7 @@ def render_x3_split_dashboard_overlay(
     img.save(out_png, "PNG", compress_level=1)
     return out_png
 
+
 def render_biomechanical_vector_overlay(
     ov: dict[str, Any],
     out_png: Path,
@@ -1387,6 +1489,7 @@ def render_biomechanical_vector_overlay(
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG", compress_level=1)
     return out_png
+
 
 
 
@@ -1528,12 +1631,13 @@ def render_declarative_overlays(
             cut_start_s = round(tl_cursor, 2)
             tl_cursor = round(tl_cursor + dur_s, 2)
 
-            src = str(cut.get("source", ""))
+            raw_src = str(cut.get("source", ""))
+            src = str(cut.get("gpx_ref_source") or raw_src)
             eff_hud_mode = "auto" if cut.get("hud") is True else hud_mode
             if (
                 cut.get("is_still")
                 or cut.get("hud") is False
-                or src.startswith(("bookend_", "ai_", "pollentia_spotlight", "foguero_palace_spotlight"))
+                or raw_src.startswith(("bookend_", "ai_", "pollentia_spotlight", "foguero_palace_spotlight"))
                 or not should_show_telemetry_hud(src, rolling_speed_mph=99.0, mode=eff_hud_mode)
             ):
                 continue
@@ -1560,7 +1664,7 @@ def render_declarative_overlays(
 
             cut_hud_pos = str(cut.get("hud_position") or hud_position or "top_left")
             cut_hud_op = float(cut.get("hud_opacity", hud_opacity))
-            src_in = float(cut.get("src_in", 0.0))
+            src_in = float(cut.get("gpx_ref_src_in", cut.get("src_in", 0.0)))
             t = 0.0
             step_s = 1.0
             while t < dur_s - 1e-4:
@@ -1974,6 +2078,32 @@ def render_declarative_overlays(
                         ov.get("detail_es") or ov["detail"],
                         out_png_es,
                         position=pos,
+                        accent_color=accent_col,
+                        canvas_size=canvas_size,
+                    )
+            elif kind == "social_post_flashback":
+                src_rel = str(ov["source_image"])
+                src_img_p = (raw_dir / src_rel) if (raw_dir and (raw_dir / src_rel).exists()) else (overlays_dir.parent / src_rel)
+                if src_img_p.exists():
+                    render_social_post_flashback_card(
+                        source_image=src_img_p,
+                        date_event_line=ov["date_event"],
+                        title_line=ov["title"],
+                        detail_line=ov["detail"],
+                        out_png=out_png_en,
+                        photo_crop=ov.get("photo_crop"),
+                        post_crop=ov.get("post_crop"),
+                        accent_color=accent_col,
+                        canvas_size=canvas_size,
+                    )
+                    render_social_post_flashback_card(
+                        source_image=src_img_p,
+                        date_event_line=ov.get("date_event_ru") or ov["date_event"],
+                        title_line=ov.get("title_ru") or ov["title"],
+                        detail_line=ov.get("detail_ru") or ov["detail"],
+                        out_png=out_png_ru,
+                        photo_crop=ov.get("photo_crop"),
+                        post_crop=ov.get("post_crop"),
                         accent_color=accent_col,
                         canvas_size=canvas_size,
                     )

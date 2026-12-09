@@ -140,3 +140,40 @@ def test_same_language_vo_dialog_collision_and_sfx_peak_alignment(studio_root: P
     )
     expected = round(cut_boundary_s - (sample_entry["peak_ms"] / 1000.0), 3)
     assert aligned_start == pytest.approx(expected, abs=0.005)
+
+
+def test_source_in_keyframe_anchor_and_dynamic_intro_lift(tmp_path: Path):
+    from agvs_core.audio_dsp import compute_bgm_dynamic_lift_curve
+    from agvs_core.timeline_builder import TICKS_PER_SEC, make_bgm_ducking_effects
+
+    # 1. Verify FilmCraft source_in keyframe ticks offset (prevents early ducking & missing ducking on offset BGM)
+    effects = make_bgm_ducking_effects(
+        clip_start_s=90.0,
+        clip_dur_s=55.0,
+        speech_windows=[(118.6, 139.8)],
+        duck_db=11.0,
+        source_in_s=270.1,
+    )
+    kfs = effects[0]["params"]["level"]["keyframes"]
+    times_s = [kf["time"] / TICKS_PER_SEC for kf in kfs]
+    assert min(times_s) == pytest.approx(270.1, abs=0.05)
+    assert max(times_s) == pytest.approx(325.1, abs=0.05)
+    # Must duck inside [270.1 + 28.6 = 298.7s, 270.1 + 49.8 = 319.9s]
+    mid_duck_vals = [
+        kf["value"]["Float"]
+        for kf in kfs
+        if 298.6 <= (kf["time"] / TICKS_PER_SEC) <= 320.0
+    ]
+    assert mid_duck_vals and min(mid_duck_vals) <= -10.5
+
+    # 2. Verify quiet-intro dynamic lift curve on a track whose first 9s is ~10 dB quieter than 9..24s chorus
+    dyn_wav = _write_synthetic_wav(
+        tmp_path / "dynamic_rock_intro.wav",
+        lambda t: (0.07 if t < 9.0 else 0.25) * math.sin(2.0 * math.pi * 440.0 * t),
+        dur_s=24.0,
+        sr=16000,
+    )
+    lift_pts = compute_bgm_dynamic_lift_curve(dyn_wav, src_in_s=0.0, seg_dur_s=24.0, riding_gain_db=-2.0)
+    assert len(lift_pts) >= 4
+    assert lift_pts[0][1] >= 4.0  # Quiet intro lifted substantially
+    assert lift_pts[-1][1] <= 1.0  # Loud chorus untouched

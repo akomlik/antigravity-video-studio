@@ -270,6 +270,10 @@ MALLORCA_TTS_PHONETICS_EN: tuple[tuple[re.Pattern[str], str], ...] = (
 # to atlas pronunciation `Польенса` (`л`). Splitting with a space (`Пой енс-`, `Порт дэ Пой енс-`)
 # coalesces seamlessly in spoken Russian (`[pɐˈjensə]`) while deterministically blocking `л`-insertion.
 _RU_TTS_ANTI_ATLAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bGarmin\b", re.IGNORECASE), "Га\u0301рмин"),
+    (re.compile(r"\b(Г|г)арми\u0301?н([а-яё]*)\b"), "\\1а\u0301рмин\\2"),
+    (re.compile(r"\bStrava\b", re.IGNORECASE), "Стра\u0301ва"),
+    (re.compile(r"\b(С|с)трава([а-яё]*)\b"), "\\1тра\u0301ва\\2"),
     (re.compile(r"Порт-де-Пойенс([а-яё]*)", re.IGNORECASE), r"Порт дэ Пой енс\1"),
     (re.compile(r"Бадия-де-Пойенс([а-яё]*)", re.IGNORECASE), r"Бадия дэ Пой енс\1"),
     (re.compile(r"Пойенс([а-яё]*)", re.IGNORECASE), r"Пой енс\1"),
@@ -284,6 +288,10 @@ _RU_TTS_ANTI_ATLAS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _UA_TTS_LATIN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bGarmin\b", re.IGNORECASE), "Га\u0301рмін"),
+    (re.compile(r"\b(Г|г|Ґ|ґ)армі\u0301?н([а-яіїєґ]*)\b"), "\\1а\u0301рмін\\2"),
+    (re.compile(r"\bStrava\b", re.IGNORECASE), "Стра\u0301ва"),
+    (re.compile(r"\b(С|с)трава([а-яіїєґ]*)\b"), "\\1тра\u0301ва\\2"),
     (re.compile(r"\b(А|а)льку\u0301?ді([а-яіїєґ]*)\b"), "\\1ль ку\u0301дь\\2"),
     (re.compile(r"\bRestaurante\s+Bonaire\b", re.IGNORECASE), "Рестауранте Бонайре"),
     (re.compile(r"\bBonaire\b", re.IGNORECASE), "Бонайре"),

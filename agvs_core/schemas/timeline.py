@@ -27,6 +27,7 @@ class BgmPhaseSpec(BaseModel):
     file: str
     start_s: float = 0.0
     end_s: Optional[float] = None
+    bgm_in_s: float = 0.0
 
     @field_validator("file")
     @classmethod
@@ -253,6 +254,7 @@ class TimelineSpec(BaseModel):
 
     project_name: str
     bgm_track: Optional[str] = None
+    bgm_in_s: float = 0.0
     bgm_tracks: list[BgmPhaseSpec] = Field(default_factory=list)
     hud_mode: Literal["auto", "off", "always"] = "auto"
     edition_visual_mode: Literal["universal_4k_remux", "localized_4k_render"] = "universal_4k_remux"
@@ -273,11 +275,15 @@ class TimelineSpec(BaseModel):
         out = dict(data)
         bgm_single = out.get("bgm_track")
         bgm_list = out.get("bgm_tracks")
+        top_bgm_in = float(out.get("bgm_in_s", 0.0) or 0.0)
         if bgm_single and not bgm_list:
-            out["bgm_tracks"] = [{"file": bgm_single, "start_s": 0.0}]
+            out["bgm_tracks"] = [{"file": bgm_single, "start_s": 0.0, "bgm_in_s": top_bgm_in}]
         elif bgm_list and not bgm_single:
             first = bgm_list[0]
             out["bgm_track"] = first["file"] if isinstance(first, dict) else getattr(first, "file", None)
+            if "bgm_in_s" not in out:
+                first_in = first.get("bgm_in_s", 0.0) if isinstance(first, dict) else getattr(first, "bgm_in_s", 0.0)
+                out["bgm_in_s"] = float(first_in or 0.0)
 
         if "overlays" in out and isinstance(out["overlays"], list):
             norm_ovs = []

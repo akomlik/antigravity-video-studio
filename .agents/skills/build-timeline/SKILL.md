@@ -40,14 +40,15 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
      - `No Voice-Over (Music + live ambient audio only)`
 
 2. **Question 2: Background Music Selection (with Speaker Preview)**
-   - Present the top 2 curated tracks from `03_Audio_Library/01_Curated_BGM/` matching the project genre & BPM.
+   - Present the top 2 curated royalty-free tracks from `03_Audio_Library/01_Curated_BGM/` matching the project genre & BPM, plus direct access to Alexander's 2,736-track local Mac iMusic library (`personal_music/...`).
    - Use clear, unmistakable action prefixes (`▶️ Listen` vs `✅ Select`):
      - `▶️ Listen to Track #1 ("<Track 1 Name>" — <BPM> BPM, <Genre>)`
      - `▶️ Listen to Track #2 ("<Track 2 Name>" — <BPM> BPM, <Genre>)`
      - `(Recommended) ✅ Select Track #1 ("<Track 1 Name>")`
      - `✅ Select Track #2 ("<Track 2 Name>")`
-     - `🔍 Search for a different mood or genre...`
-   *(If the user selects a preview, run `afplay -t 10 "03_Audio_Library/01_Curated_BGM/<path_to_track>"` and immediately re-prompt for their choice).*
+     - `🎵 Pick / search from my local Mac iMusic collection (2,736 tracks)`
+     - `🔍 Search CreatorMix / YouTube Audio Library for a different mood...`
+   *(If the user selects a preview, run `afplay -t 10` on the resolved track path via `agvs_core.config.resolve_bgm_track_path()` and immediately re-prompt; if they pick local iMusic, search via `fetch_creatormix_catalog.py --personal --search / --artist` and store `"personal_music/<Artist>/<Album>/<Track>"` portably without copying files into Google Drive).*
 
 3. **Question 3: Native AI Creative Artifacts (`ai_creative_artifacts`)** *(Multi-select or preset choice)*
    - Present the candidate AI creative shots from `Storyboard.md` (synthesized 100% natively via `.agents/skills/storyboard/scripts/generate_ai_creative_assets.py` using `gemini-3-pro-image-preview` + `gemini-omni-1.1-flash`, with zero dependency on BleeqUP's AI tracking feature):

@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
-from agvs_core.config import find_binary, get_bgm_root, resolve_studio_path
+from agvs_core.config import find_binary, get_bgm_root, resolve_bgm_track_path
 from agvs_core.music_catalog import swap_project_music
 from agvs_core.schemas import ProjectManifest, TimelineSpec
 from agvs_core.services.events import ProgressCallback, ProgressEvent, noop_progress
@@ -28,10 +28,14 @@ def validate_spec(project_ref: str | Path) -> tuple[Optional[ProjectManifest], T
 
 
 def preview_bgm_command(track_relpath: str, seconds: int = 10) -> list[str]:
-    """Builds the macOS `afplay -t <seconds>` command for a relative BGM path."""
+    """Builds the macOS `afplay -t <seconds>` command for a relative studio or `personal_music/...` BGM path."""
     afplay_bin = find_binary("afplay", required=False) or "afplay"
     norm = track_relpath.strip()
-    track_path = resolve_studio_path(norm) if norm.startswith("03_Audio_Library/") else (get_bgm_root() / norm)
+    track_path = (
+        resolve_bgm_track_path(norm)
+        if norm.startswith(("03_Audio_Library/", "personal_music/", "matched_ride_music/"))
+        else (get_bgm_root() / norm)
+    )
     return [afplay_bin, "-t", str(seconds), str(track_path)]
 
 

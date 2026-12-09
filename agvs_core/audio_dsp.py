@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -125,16 +126,26 @@ def master_outro_fade_filter(total_dur_s: float, fade_dur_s: float = 2.2) -> str
     return f"afade=t=out:st={st:.2f}:d={fade_dur_s:.2f}:curve=hsin"
 
 
-def measure_volume_stats(audio_path: Path, highpass_hz: int | None = None) -> dict[str, float]:
+def measure_volume_stats(
+    audio_path: Path,
+    highpass_hz: int | None = None,
+    start_s: float = 0.0,
+    dur_s: float | None = None,
+) -> dict[str, float]:
     """
-    Measure mean_volume and max_volume in dB via ffmpeg volumedetect.
+    Measure mean_volume and max_volume in dB via ffmpeg volumedetect (optionally on `[start_s, start_s + dur_s]`).
     When highpass_hz is specified, cascades two 2-pole Butterworth high-pass stages (24 dB/oct)
     so heavy sub-bass (< 80 Hz) cannot skew midrange perceived loudness.
     """
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
     af = f"highpass=f={int(highpass_hz)},highpass=f={int(highpass_hz)},volumedetect" if highpass_hz else "volumedetect"
+    trim_args: list[str] = []
+    if start_s > 0.001:
+        trim_args.extend(["-ss", f"{start_s:.3f}"])
+    if dur_s is not None and dur_s > 0.5:
+        trim_args.extend(["-t", f"{dur_s:.3f}"])
     out = subprocess.check_output(
-        [ffmpeg_bin, "-i", str(audio_path), "-af", af, "-f", "null", "-"],
+        [ffmpeg_bin, *trim_args, "-i", str(audio_path), "-af", af, "-f", "null", "-"],
         stderr=subprocess.STDOUT,
     ).decode("utf-8", errors="replace")
 
@@ -158,12 +169,21 @@ def measure_mean_volume_db(audio_path: Path, highpass_hz: int | None = 180) -> f
     return measure_volume_stats(audio_path, highpass_hz=highpass_hz)["mean_volume"]
 
 
-def measure_integrated_lufs(audio_path: Path) -> float | None:
-    """Measure EBU R128 integrated loudness (LUFS) via ffmpeg `ebur128`."""
+def measure_integrated_lufs(
+    audio_path: Path,
+    start_s: float = 0.0,
+    dur_s: float | None = None,
+) -> float | None:
+    """Measure EBU R128 integrated loudness (LUFS) via ffmpeg `ebur128` (optionally on `[start_s, start_s + dur_s]`)."""
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+    trim_args: list[str] = []
+    if start_s > 0.001:
+        trim_args.extend(["-ss", f"{start_s:.3f}"])
+    if dur_s is not None and dur_s > 0.5:
+        trim_args.extend(["-t", f"{dur_s:.3f}"])
     try:
         out = subprocess.check_output(
-            [ffmpeg_bin, "-i", str(audio_path), "-af", "ebur128", "-f", "null", "-"],
+            [ffmpeg_bin, *trim_args, "-i", str(audio_path), "-af", "ebur128", "-f", "null", "-"],
             stderr=subprocess.STDOUT,
         ).decode("utf-8", errors="replace")
         summary_lines = [ln.strip() for ln in out.splitlines() if "I:" in ln and "LUFS" in ln]
@@ -197,24 +217,21 @@ def calculate_bgm_gains(
     target_riding_db: float | None = None,
     target_ducked_db: float | None = None,
     max_peak_headroom_db: float = -1.5,
-    base_riding_db: float = -19.5,
-    duck_amount_db: float = 14.5,
+    base_riding_db: float = -17.2,
+    duck_amount_db: float = 14.0,
     mellow_boost_db: float = 1.5,
-    max_riding_lufs: float = -21.5,
-    max_ducked_lufs: float = -36.5,
+    max_riding_lufs: float = -15.5,
+    max_ducked_lufs: float = -29.5,
+    start_s: float = 0.0,
+    dur_s: float | None = None,
 ) -> dict[str, Any]:
     """
     Calculate broadcast-balanced BGM fader gains, 180Hz midrange RMS, EBU R128 LUFS ceiling,
-    1.8kHz presence EQ, and peak headroom guard:
-    - Measures midrange loudness behind a 180 Hz high-pass filter so sub-bass does not starve sparse mellow tracks.
-    - Enforces an EBU R128 integrated loudness ceiling (`max_riding_lufs = -19.5 LUFS`, `max_ducked_lufs = -33.5 LUFS`)
-      so modern Brickwall-mastered chillhop/pop tracks (`-10 LUFS` raw, like "Indigo") NEVER overpower `-16 LUFS` narration!
-    - Ducks smoothly by `14.0 dB` (`duck_amount_db`) under narration and live speech, guaranteeing `>= 17.5 LU`
-      broadcast separation below `-16 LUFS` voice-over while remaining warmly audible on speakers.
+    1.8kHz presence EQ, and peak headroom guard (measured on the active `[start_s, start_s + dur_s]` slice).
     """
-    raw_stats = measure_volume_stats(bgm_path, highpass_hz=None)
-    mid_stats = measure_volume_stats(bgm_path, highpass_hz=180)
-    raw_lufs = measure_integrated_lufs(bgm_path)
+    raw_stats = measure_volume_stats(bgm_path, highpass_hz=None, start_s=start_s, dur_s=dur_s)
+    mid_stats = measure_volume_stats(bgm_path, highpass_hz=180, start_s=start_s, dur_s=dur_s)
+    raw_lufs = measure_integrated_lufs(bgm_path, start_s=start_s, dur_s=dur_s)
     raw_mean_db = raw_stats["mean_volume"]
     raw_max_db = raw_stats["max_volume"]
     midrange_mean_db = mid_stats["mean_volume"]
@@ -292,6 +309,206 @@ def merge_speech_windows(windows: list[tuple[float, float]], min_gap_s: float = 
         else:
             merged.append((st, ed))
     return merged
+
+
+def detect_stem_speech_subwindows(
+    stem_path: Path,
+    cut_start_s: float,
+    stem_in_s: float = 0.0,
+    dur_s: float | None = None,
+    min_gap_s: float = 2.6,
+) -> list[tuple[float, float]]:
+    """
+    Detects active spoken phrase windows `[global_start_s, global_end_s]` inside a dialogue stem
+    so leading/trailing dead air and >1.15s silent pauses let Track A2 music breathe naturally.
+    """
+    import array as _array
+
+    if not stem_path.exists():
+        return [(cut_start_s, cut_start_s + (dur_s or 0.0))] if dur_s and dur_s > 0 else []
+
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    trim_args: list[str] = []
+    if stem_in_s > 0.001:
+        trim_args.extend(["-ss", f"{stem_in_s:.3f}"])
+    if dur_s is not None and dur_s > 0:
+        trim_args.extend(["-t", f"{dur_s:.3f}"])
+
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            *trim_args,
+            "-i",
+            str(stem_path),
+            "-af",
+            "highpass=f=240,lowpass=f=3600",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or len(res.stdout) < 3200:
+        return [(cut_start_s, cut_start_s + (dur_s or 0.0))] if dur_s and dur_s > 0 else []
+
+    samples = _array.array("h", res.stdout)
+    sr = 16000
+    step = 3200  # 0.20s
+    total_local_s = len(samples) / float(sr)
+    raw_wins: list[tuple[float, float]] = []
+    for idx in range(0, len(samples) - step + 1, step):
+        chunk = samples[idx : idx + step]
+        rms = math.sqrt(sum(int(x) * int(x) for x in chunk) / float(step))
+        if rms >= 820.0:
+            t0 = max(0.0, (idx / float(sr)) - 0.12)
+            t1 = min(total_local_s, ((idx + step) / float(sr)) + 0.22)
+            raw_wins.append((cut_start_s + t0, cut_start_s + t1))
+
+    if not raw_wins:
+        return [(cut_start_s, cut_start_s + (dur_s or total_local_s))]
+    return merge_speech_windows(raw_wins, min_gap_s=min_gap_s)
+
+
+def compute_bgm_dynamic_lift_curve(
+    bgm_path: Path,
+    src_in_s: float = 0.0,
+    seg_dur_s: float | None = None,
+    riding_gain_db: float = 0.0,
+    max_lift_db: float = 8.5,
+    safe_peak_ceiling_db: float = -1.5,
+    block_s: float = 3.0,
+) -> list[tuple[float, float]]:
+    """
+    Computes a smooth broadcast fader-lift envelope `[(local_t_s, lift_db), ...]` for dynamic
+    commercial tracks (e.g. AC/DC "Thunderstruck" where the solo-guitar intro is ~10 dB quieter
+    than the full-band chorus) so quiet intros & mid-song bridges play at full `-15.5 LUFS`
+    open presence without clipping or chorus jumps. Returns `[]` on flat-mastered tracks.
+    """
+    import array as _array
+
+    if not bgm_path.exists():
+        return []
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    ss_args = ["-ss", f"{max(0.0, src_in_s):.3f}"] if src_in_s > 0.001 else []
+    t_args = ["-t", f"{seg_dur_s:.3f}"] if seg_dur_s and seg_dur_s > 0 else []
+
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            *ss_args,
+            *t_args,
+            "-i",
+            str(bgm_path),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or len(res.stdout) < 16000:
+        return []
+
+    samples = _array.array("h", res.stdout)
+    sr = 16000
+    blk_len = max(4000, int(round(block_s * sr)))
+    alpha = 0.932  # 180 Hz 1-pole high-pass at 16 kHz
+
+    blocks: list[tuple[float, float, float]] = []
+    prev_x = 0.0
+    prev_y = 0.0
+    for start_idx in range(0, len(samples), blk_len):
+        end_idx = min(len(samples), start_idx + blk_len)
+        if end_idx - start_idx < sr:
+            break
+        sum_hp_sq = 0.0
+        peak_abs = 1
+        for s_val in samples[start_idx:end_idx]:
+            x = float(s_val)
+            y = alpha * (prev_y + x - prev_x)
+            prev_x = x
+            prev_y = y
+            sum_hp_sq += y * y
+            a = abs(int(s_val))
+            if a > peak_abs:
+                peak_abs = a
+        n_s = float(end_idx - start_idx)
+        hp_rms = math.sqrt(sum_hp_sq / n_s) / 32768.0
+        hp_db = 20.0 * math.log10(max(1e-6, hp_rms))
+        pk_db = 20.0 * math.log10(max(1e-6, peak_abs / 32768.0))
+        center_t = round((start_idx + 0.5 * n_s) / float(sr), 2)
+        blocks.append((center_t, hp_db, pk_db))
+
+    active_dbs = sorted(b[1] for b in blocks if b[1] > -44.0)
+    if len(active_dbs) < 3:
+        return []
+    ref_db = active_dbs[min(len(active_dbs) - 1, int(round(0.80 * (len(active_dbs) - 1))))]
+    if (ref_db - active_dbs[0]) < 2.2:
+        return []
+
+    raw_lifts: list[float] = []
+    target_block_ceiling_db = -16.2
+    for _ct, hp_db, pk_db in blocks:
+        if hp_db <= -44.0:
+            raw_lifts.append(0.0)
+            continue
+        needed = max(0.0, min(ref_db - hp_db, target_block_ceiling_db - (hp_db + float(riding_gain_db))))
+        eff_peak_ceil = -0.3 if (hp_db + float(riding_gain_db)) < -18.5 else float(safe_peak_ceiling_db)
+        headroom = max(0.0, eff_peak_ceil - (pk_db + float(riding_gain_db)))
+        raw_lifts.append(min(float(max_lift_db), needed, headroom))
+
+    smoothed: list[float] = []
+    for i in range(len(raw_lifts)):
+        if i == 0:
+            val = 0.65 * raw_lifts[0] + 0.35 * raw_lifts[min(1, len(raw_lifts) - 1)]
+        elif i == len(raw_lifts) - 1:
+            val = 0.35 * raw_lifts[i - 1] + 0.65 * raw_lifts[i]
+        else:
+            val = 0.25 * raw_lifts[i - 1] + 0.50 * raw_lifts[i] + 0.25 * raw_lifts[i + 1]
+        smoothed.append(round(val, 2))
+
+    if max(smoothed, default=0.0) < 1.2:
+        return []
+
+    total_seg_s = round(len(samples) / float(sr), 2)
+    pts: list[tuple[float, float]] = [(0.0, smoothed[0])]
+    for (ct, _hp, _pk), l_val in zip(blocks, smoothed):
+        pts.append((ct, l_val))
+    pts.append((total_seg_s, smoothed[-1]))
+    return pts
+
+
+def build_dynamic_lift_volume_expr(lift_points: list[tuple[float, float]]) -> str:
+    """Builds an FFmpeg `volume` dB expression from `compute_bgm_dynamic_lift_curve()` points."""
+    if not lift_points or len(lift_points) < 2:
+        return ""
+    dedup: list[tuple[float, float]] = []
+    for t_val, g_val in sorted(lift_points, key=lambda x: x[0]):
+        if dedup and abs(t_val - dedup[-1][0]) < 0.05:
+            dedup[-1] = (t_val, g_val)
+        else:
+            dedup.append((t_val, g_val))
+    if len(dedup) < 2:
+        return ""
+
+    expr = f"{dedup[-1][1]:.2f}"
+    for idx in range(len(dedup) - 2, -1, -1):
+        t0, g0 = dedup[idx]
+        t1, g1 = dedup[idx + 1]
+        dt = max(0.05, t1 - t0)
+        seg = f"({g0:.2f}+({g1 - g0:.2f})*(t-{t0:.2f})/{dt:.2f})"
+        cond = f"lt(t,{t1:.2f})" if idx == 0 else f"between(t,{t0:.2f},{t1:.2f})"
+        expr = f"if({cond},{seg},{expr})"
+    return f"({expr})*0.11512925"
 
 
 def build_bgm_ducking_volume_expr(
@@ -496,6 +713,7 @@ def build_broadcast_audio_mixes(
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
     live_subtitles: list[dict[str, Any]] | None = None,
     languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
+    bgm_in_s: float = 0.0,
 ) -> float:
     """
     Build sample-accurate 4-track broadcast audio masters (`full_audio_{lang}.m4a`) with:
@@ -530,9 +748,14 @@ def build_broadcast_audio_mixes(
             )
             cam_labels.append(f"[c{cut_num}]")
             if bd.get("duck_bgm", True):
-                duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
-                if curr_t + duck_off < curr_t + dur:
-                    dialog_windows.append((curr_t + duck_off, curr_t + dur))
+                if "duck_start_offset_s" in bd:
+                    duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
+                    if curr_t + duck_off < curr_t + dur:
+                        dialog_windows.append((curr_t + duck_off, curr_t + dur))
+                else:
+                    dialog_windows.extend(
+                        detect_stem_speech_subwindows(stem_p, cut_start_s=curr_t, stem_in_s=stem_in, dur_s=dur)
+                    )
             input_idx += 1
         elif cut.get("is_still", False) or (
             str(cut.get("source", "")).startswith("bookend_") and not cut.get("allow_bookend_audio", False)
@@ -606,7 +829,14 @@ def build_broadcast_audio_mixes(
             capture_output=True,
         )
 
-    bgm_calib = calculate_bgm_gains(bgm_track)
+    eff_top_src_in = max(
+        0.0,
+        float(
+            (bgm_tracks_spec[0].get("bgm_in_s") if bgm_tracks_spec and isinstance(bgm_tracks_spec[0], dict) and "bgm_in_s" in bgm_tracks_spec[0] else bgm_in_s)
+            or 0.0
+        ),
+    )
+    bgm_calib = calculate_bgm_gains(bgm_track, start_s=eff_top_src_in, dur_s=total_dur)
     riding_gain_db = float(bgm_calib["riding_gain_db"])
     duck_amount_db = float(bgm_calib["swell_boost_db"])
     eq_filter = str(bgm_calib["eq_filter"])
@@ -618,18 +848,25 @@ def build_broadcast_audio_mixes(
         b_inputs: list[str] = []
         b_parts: list[str] = []
         for b_idx, b_item in enumerate(bgm_tracks_spec):
-            bp = studio_root / b_item["file"]
-            bc = calculate_bgm_gains(bp)
-            bg_gain = float(bc["riding_gain_db"])
-            beq = f"{bc['eq_filter']}," if bc["eq_filter"] else ""
+            from agvs_core.config import resolve_bgm_track_path
+
+            bp = resolve_bgm_track_path(b_item["file"], studio_root=studio_root)
             bst = float(b_item.get("start_s", 0.0))
             bed_end = float(b_item.get("end_s", total_dur))
             bdur = max(0.5, bed_end - bst)
-            fin = 1.5 if b_idx == 0 else 1.8
+            b_src_in = max(0.0, float(b_item.get("bgm_in_s", 0.0) or 0.0))
+            bc = calculate_bgm_gains(bp, start_s=b_src_in, dur_s=bdur)
+            bg_gain = float(bc["riding_gain_db"])
+            beq = f"{bc['eq_filter']}," if bc["eq_filter"] else ""
+            trim_prefix = f"atrim=start={b_src_in:.3f},asetpts=PTS-STARTPTS," if b_src_in > 0.001 else ""
+            lift_pts = compute_bgm_dynamic_lift_curve(bp, src_in_s=b_src_in, seg_dur_s=bdur, riding_gain_db=bg_gain)
+            lift_expr = build_dynamic_lift_volume_expr(lift_pts)
+            lift_filter = f"volume='exp({lift_expr})':eval=frame," if lift_expr else ""
+            fin = 0.6 if b_idx == 0 else 1.8
             fout = 2.2 if b_idx == len(bgm_tracks_spec) - 1 else 1.8
-            b_inputs.extend(["-stream_loop", "-1", "-t", f"{bdur:.2f}", "-i", str(bp)])
+            b_inputs.extend(["-stream_loop", "-1", "-i", str(bp)])
             b_parts.append(
-                f"[{b_idx}:a]{beq}volume={bg_gain:.1f}dB,"
+                f"[{b_idx}:a]{trim_prefix}atrim=0:{bdur:.3f},asetpts=PTS-STARTPTS,{beq}volume={bg_gain:.1f}dB,{lift_filter}"
                 f"afade=t=in:st=0:d={fin:.2f}:curve=hsin,"
                 f"afade=t=out:st={max(0.0, bdur - fout):.2f}:d={fout:.2f}:curve=hsin,"
                 f"adelay={int(bst * 1000)}|{int(bst * 1000)},apad=whole_dur={total_dur}s[bgm{b_idx}]"
@@ -647,11 +884,22 @@ def build_broadcast_audio_mixes(
             capture_output=True,
         )
     else:
+        single_src_in = max(
+            0.0,
+            float(
+                (bgm_tracks_spec[0].get("bgm_in_s") if bgm_tracks_spec and isinstance(bgm_tracks_spec[0], dict) and "bgm_in_s" in bgm_tracks_spec[0] else bgm_in_s)
+                or 0.0
+            ),
+        )
+        trim_prefix = f"atrim=start={single_src_in:.3f},asetpts=PTS-STARTPTS," if single_src_in > 0.001 else ""
+        lift_pts = compute_bgm_dynamic_lift_curve(bgm_track, src_in_s=single_src_in, seg_dur_s=total_dur, riding_gain_db=riding_gain_db)
+        lift_expr = build_dynamic_lift_volume_expr(lift_pts)
+        lift_filter = f"volume='exp({lift_expr})':eval=frame," if lift_expr else ""
         outro_st = max(0.0, total_dur - 2.2)
         subprocess.run(
             [
                 ffmpeg_bin, "-y", "-stream_loop", "-1", "-i", str(bgm_track),
-                "-af", f"{eq_prefix}volume={riding_gain_db:.1f}dB,afade=t=in:st=0.0:d=1.5:curve=hsin,afade=t=out:st={outro_st:.2f}:d=2.2:curve=hsin",
+                "-af", f"{trim_prefix}{eq_prefix}volume={riding_gain_db:.1f}dB,{lift_filter}afade=t=in:st=0.0:d=0.6:curve=hsin,afade=t=out:st={outro_st:.2f}:d=2.2:curve=hsin",
                 "-t", str(total_dur), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bgm_bed_stem),
             ],
             check=True,
@@ -669,11 +917,15 @@ def build_broadcast_audio_mixes(
         if vo_cues and not avail_vo and lang != "en":
             continue
 
-        sub_wins = [
-            (float(ls["start_s"]), float(ls["end_s"]))
-            for ls in (live_subtitles or [])
-            if "start_s" in ls and "end_s" in ls
-        ]
+        sub_wins = (
+            [
+                (float(ls["start_s"]), float(ls["end_s"]))
+                for ls in (live_subtitles or [])
+                if "start_s" in ls and "end_s" in ls
+            ]
+            if not dialog_windows
+            else []
+        )
         speech_wins = list(dialog_windows) + sub_wins + [(st, st + dur) for st, dur, _ in avail_vo]
         vol_expr = build_bgm_ducking_volume_expr(speech_wins, duck_db=duck_amount_db, ramp_s=0.35)
 
