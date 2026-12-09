@@ -1,0 +1,397 @@
+"""
+Offline deterministic unit tests for Nano Banana 3 (`agvs_core.nb3_assets`, `agvs_core.nb3_cli`),
+declarative `TimelineSpec` / V1 `"memory_dissolve"` continuity, and `AGVSRestore.lrplugin`.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from agvs_core import config as agvs_config
+from agvs_core.nb3_assets import (
+    NB3RequestConfig,
+    find_lightroom_nb3_sibling,
+    generate_vintage_story_illustration,
+    outpaint_still_to_16x9,
+    restore_archival_photo,
+    validate_thinking_level,
+)
+from agvs_core.nb3_cli import install_lightroom_plugin, main as nb3_cli_main
+from agvs_core.schemas import TimelineSpec
+from agvs_core.timeline_builder import (
+    build_fcproj_document,
+    prepare_nb3_timeline_cuts,
+    verify_and_repair_v1_continuity,
+)
+
+
+class _MockInteractionsAPI:
+    def __init__(self, png_b64: str) -> None:
+        self._png_b64 = png_b64
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return SimpleNamespace(
+            id=f"inter_{len(self.calls)}",
+            status="completed",
+            output_image=SimpleNamespace(data=self._png_b64, mime_type="image/png"),
+        )
+
+
+class _MockGenAIClient:
+    def __init__(self, size: tuple[int, int] = (160, 120), color: tuple[int, int, int] = (210, 185, 155)) -> None:
+        buf = io.BytesIO()
+        Image.new("RGB", size, color).save(buf, format="PNG")
+        self.interactions = _MockInteractionsAPI(base64.b64encode(buf.getvalue()).decode("utf-8"))
+
+    @property
+    def call_count(self) -> int:
+        return len(self.interactions.calls)
+
+
+class _NeverCallClient:
+    class interactions:
+        @staticmethod
+        def create(**_kwargs: Any) -> Any:
+            raise AssertionError("Gemini API must NOT be called when a cached asset or Lightroom sibling exists!")
+
+
+def _make_sample_jpg(path: Path, size: tuple[int, int] = (160, 120), gray: int = 128) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, (gray, gray, gray)).save(path, "JPEG", quality=90)
+    return path
+
+
+def test_thinking_level_validation_rejects_low_and_accepts_minimal_medium_high(tmp_path: Path) -> None:
+    for valid in ("minimal", "medium", "high"):
+        assert validate_thinking_level(valid) == valid
+        assert NB3RequestConfig(thinking_level=valid).thinking_level == valid  # type: ignore[arg-type]
+
+    for forbidden in ("low", "LOW", "ultra"):
+        with pytest.raises(ValidationError):
+            validate_thinking_level(forbidden)
+
+    sample = _make_sample_jpg(tmp_path / "scan.jpg")
+    with pytest.raises(ValidationError):
+        restore_archival_photo(
+            sample,
+            output_dir=tmp_path / "out",
+            thinking_level="low",  # type: ignore[arg-type]
+            client=_NeverCallClient(),
+            cache_dir=tmp_path / "cache",
+        )
+
+
+def test_sha256_content_addressed_cache_prevents_redundant_gemini_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stub exiftool subprocess for sub-10ms deterministic unit execution
+    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+
+    scan = _make_sample_jpg(tmp_path / "P1983_07.jpg", size=(160, 120))
+    cache_dir = tmp_path / "nb3_cache"
+    out_dir_1 = tmp_path / "out1"
+    out_dir_2 = tmp_path / "out2"
+    mock_client = _MockGenAIClient(size=(160, 120))
+
+    res1 = restore_archival_photo(
+        scan,
+        output_dir=out_dir_1,
+        mode="restore_and_colorize",
+        era_hint="1983   Institute   classmates",
+        target_resolution="match_source",
+        client=mock_client,
+        cache_dir=cache_dir,
+    )
+    assert len(res1) == 1
+    assert res1[0].name == "P1983_07_NB3_Color.jpg"
+    assert res1[0].exists()
+    assert mock_client.call_count == 1
+    assert mock_client.interactions.calls[0]["generation_config"] == {"thinking_level": "medium"}
+    assert mock_client.interactions.calls[0]["timeout"] >= 300.0
+
+    # Re-running with normalized prompt whitespace hits SHA-256 disk cache with ZERO new API calls
+    res2 = restore_archival_photo(
+        scan,
+        output_dir=out_dir_2,
+        mode="restore_and_colorize",
+        era_hint="  1983 Institute classmates  ",
+        target_resolution="match_source",
+        client=_NeverCallClient(),
+        cache_dir=cache_dir,
+    )
+    assert res2[0].exists()
+    assert mock_client.call_count == 1
+
+    # Multi-candidate naming appends _v1, _v2
+    cands = restore_archival_photo(
+        scan,
+        output_dir=out_dir_1,
+        mode="restore_only",
+        num_candidates=2,
+        target_resolution="match_source",
+        client=mock_client,
+        cache_dir=cache_dir,
+    )
+    assert [p.name for p in cands] == ["P1983_07_NB3_Restored_v1.jpg", "P1983_07_NB3_Restored_v2.jpg"]
+
+
+def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    overlays_dir = tmp_path / "overlays"
+    proj_dir = tmp_path / "proj"
+    for d in (raw_dir, overlays_dir, proj_dir):
+        d.mkdir(parents=True)
+
+    bw_orig = _make_sample_jpg(raw_dir / "IMG_0042.jpg", gray=110)
+    lr_color_sibling = _make_sample_jpg(raw_dir / "IMG_0042_NB3_Color.jpg", gray=180)
+    (raw_dir / "clip_before.mp4").write_bytes(b"\x00" * 1024)
+    (raw_dir / "clip_after.mp4").write_bytes(b"\x00" * 1024)
+    (raw_dir / "bgm.mp3").write_bytes(b"\x00" * 1024)
+
+    discovered = find_lightroom_nb3_sibling(bw_orig, kind="color")
+    assert discovered == lr_color_sibling
+
+    raw_cuts = [
+        {"cut_num": 1, "source": "clip_before.mp4", "is_still": False, "src_in": 0.0, "dur": 3.5},
+        {
+            "cut_num": 2,
+            "source": "IMG_0042.jpg",
+            "is_still": True,
+            "dur": 4.2,
+            "archival_treatment": "memory_dissolve",
+            "nb3_era_hint": "October 1983 university dorm",
+        },
+        {"cut_num": 3, "source": "clip_after.mp4", "is_still": False, "src_in": 1.0, "dur": 4.0},
+    ]
+
+    prepared = prepare_nb3_timeline_cuts(
+        raw_cuts,
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        skip_video_encode=True,
+        client=_NeverCallClient(),
+        cache_dir=tmp_path / "cache",
+    )
+    dissolve_cut = prepared[1]
+    plan = dissolve_cut["_nb3_memory_dissolve_plan"]
+    assert plan["used_lightroom_sibling"] is True
+    assert Path(plan["color_path"]) == lr_color_sibling.resolve()
+    assert 1.0 <= plan["hold_bw_s"] <= 1.3
+    assert plan["xfade_dur_s"] == pytest.approx(1.0)
+    assert plan["total_frames"] == int(round(4.2 * 30))
+    assert "xfade=transition=fade:duration=1.0000" in plan["ffmpeg_filter_complex"]
+    assert "zoompan=" in plan["ffmpeg_filter_complex"]
+    assert dissolve_cut["is_still"] is False
+    assert dissolve_cut["silent_camera_audio"] is True
+
+    # Simulate rendered mp4 file on disk and verify 0-tick V1 continuity in FilmCraft v17 .fcproj
+    Path(plan["output_mp4"]).write_bytes(b"\x00" * 2048)
+    doc = build_fcproj_document(
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        bgm_track=raw_dir / "bgm.mp3",
+        cuts_spec=prepared,
+        expanded_overlays=[],
+        boosted_dialogs=[],
+        sfx_cues=[],
+        vo_cues=[],
+        dimension_lookup=lambda _p, _s: (3840, 2160),
+        duration_lookup=lambda _p: 30.0,
+    )
+    seq = doc["project"]["items"][str(doc["view"]["active_sequence"])]["kind"]["Sequence"]
+    assert verify_and_repair_v1_continuity(seq) == 0
+    v1_items = seq["video_tracks"][0]["items"]
+    assert len(v1_items) == 3
+    assert v1_items[0]["start"] == 0
+    for idx in range(len(v1_items) - 1):
+        assert v1_items[idx]["start"] + v1_items[idx]["duration"] == v1_items[idx + 1]["start"]
+
+    # Synthesized memory_dissolve video must not leak silent/dummy camera audio onto A1
+    a1_names = [it["name"] for it in seq["audio_tracks"][0]["items"]]
+    assert a1_names == ["clip_before.mp4", "clip_after.mp4"]
+
+
+def test_declarative_schema_outpaint_and_vintage_illustration_with_pii_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+
+    spec = TimelineSpec.model_validate(
+        {
+            "project_name": "2026-12-08_Reunion_Test",
+            "bgm_track": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/085bpm_WarmChillhop_Snails_Creatormix.mp3",
+            "cuts": [
+                {
+                    "cut_num": 1,
+                    "source": "IMG_1982.jpg",
+                    "is_still": True,
+                    "dur": 4.5,
+                    "archival_treatment": "memory_dissolve",
+                    "outpaint_16x9": True,
+                    "nb3_era_hint": "1982 student reunion",
+                },
+                {
+                    "cut_num": 2,
+                    "source": "nb3_plane_jacket.jpg",
+                    "is_still": True,
+                    "dur": 4.0,
+                    "conceptual_illustration": {
+                        "prompt": "Cutaway overhead airliner luggage bin with a folded cycling wind jacket",
+                        "era_or_style": "Mediterranean travel sketchbook",
+                    },
+                },
+            ],
+        }
+    )
+    assert spec.cuts[0].archival_treatment == "memory_dissolve"
+    assert spec.cuts[0].outpaint_16x9 is True
+    assert spec.cuts[1].conceptual_illustration is not None
+    assert spec.cuts[1].conceptual_illustration.stamp_label == "AGVS ILLUSTRATED RECONSTRUCTION"
+
+    # Permanent Residence Privacy Law enforced on conceptual_illustration prompts
+    with pytest.raises(ValidationError, match="Privacy Law Violation"):
+        TimelineSpec.model_validate(
+            {
+                "project_name": "2026-12-08_PII_Reject",
+                "cuts": [
+                    {
+                        "cut_num": 1,
+                        "source": "nb3_bad.jpg",
+                        "is_still": True,
+                        "dur": 3.0,
+                        "conceptual_illustration": {"prompt": "Leaving Doyle St Unit #373 at dawn"},
+                    }
+                ],
+            }
+        )
+
+    mock_client = _MockGenAIClient(size=(320, 180))
+    illust_out = tmp_path / "illust.jpg"
+    saved = generate_vintage_story_illustration(
+        prompt="Cutaway overhead cabin bin with cycling jacket",
+        output_path=illust_out,
+        client=mock_client,
+        cache_dir=tmp_path / "cache",
+    )
+    assert saved.exists()
+    with Image.open(saved) as im:
+        assert im.size == (3840, 2160)
+    sent_prompt = mock_client.interactions.calls[-1]["input"]
+    assert "#F2ECE1" in sent_prompt and "#B83A2A" in sent_prompt and "#2D6A4F" in sent_prompt
+
+    portrait_still = _make_sample_jpg(tmp_path / "portrait_scan.jpg", size=(90, 140))
+    outpainted = outpaint_still_to_16x9(
+        portrait_still,
+        output_path=tmp_path / "portrait_scan_NB3_16x9.jpg",
+        client=mock_client,
+        cache_dir=tmp_path / "cache",
+    )
+    assert isinstance(outpainted, Path) and outpainted.exists()
+    with Image.open(outpainted) as im_op:
+        assert im_op.size == (3840, 2160)
+
+
+def test_macos_gui_key_resolution_and_cli_json_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(agvs_config, "STUDIO_ROOT", tmp_path)
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> Any:
+        if "find-generic-password" in cmd:
+            return SimpleNamespace(returncode=0, stdout="AIzaSyMockKeyFromMacOSKeychain999\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr("agvs_core.config.subprocess.run", _fake_run)
+    resolved_key = agvs_config.get_gemini_api_key(allow_keychain=True, allow_op_fallback=False)
+    assert resolved_key == "AIzaSyMockKeyFromMacOSKeychain999"
+
+    temp_export = _make_sample_jpg(tmp_path / "lr_temp" / "developed.jpg", size=(120, 90))
+    orig_raw = _make_sample_jpg(tmp_path / "catalog_folder" / "SCAN_1981_04.jpg", size=(120, 90))
+    mock_client = _MockGenAIClient(size=(120, 90))
+    monkeypatch.setenv("AGVS_NB3_CACHE_DIR", str(tmp_path / "cli_cache"))
+
+    capsys_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", capsys_buf)
+    rc = nb3_cli_main(
+        [
+            "restore",
+            "--input",
+            str(temp_export),
+            "--original-source",
+            str(orig_raw),
+            "--output-dir",
+            str(orig_raw.parent),
+            "--mode",
+            "restore_and_colorize",
+            "--resolution",
+            "match_source",
+            "--json",
+        ],
+        client=mock_client,
+    )
+    assert rc == 0
+    payload = json.loads(capsys_buf.getvalue().strip())
+    assert payload["status"] == "ok"
+    assert payload["outputs"] == [str(orig_raw.parent / "SCAN_1981_04_NB3_Color.jpg")]
+    assert Path(payload["outputs"][0]).exists()
+
+
+def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = agvs_config.get_studio_root()
+    plugin_dir = root / "lr_plugins" / "AGVSRestore.lrplugin"
+    required_lua = (
+        "Info.lua",
+        "BridgeUtils.lua",
+        "RestoreDialog.lua",
+        "RestoreMenuItem.lua",
+        "PluginInfoProvider.lua",
+    )
+    for fname in required_lua:
+        assert (plugin_dir / fname).is_file(), f"Missing {fname} in AGVSRestore.lrplugin"
+
+    luac_bin = agvs_config.find_binary("luac", required=False)
+    forbidden_tokens = ("/" + "Users/", "/" + "Volumes/", "/opt/" + "homebrew", "AIzaSy")
+
+    for lua_file in sorted(plugin_dir.glob("*.lua")):
+        txt = lua_file.read_text(encoding="utf-8")
+        for bad in forbidden_tokens:
+            assert bad not in txt, f"Forbidden hardcoded path/secret token {bad!r} in {lua_file.name}"
+        if luac_bin:
+            res = subprocess.run([luac_bin, "-p", str(lua_file)], capture_output=True, text=True, check=False)
+            assert res.returncode == 0, f"luac syntax check failed on {lua_file.name}: {res.stderr}"
+
+    pyproject_txt = (root / "pyproject.toml").read_text(encoding="utf-8")
+    for bad in ("/" + "Users/", "/" + "Volumes/"):
+        assert bad not in pyproject_txt, f"Forbidden hardcoded path {bad!r} in pyproject.toml"
+    assert 'agvs-nb3 = "agvs_core.nb3_cli:main"' in pyproject_txt
+
+    # Verify idempotent installer in isolated temp Modules directory
+    fake_bridge = tmp_path / "lr_plugin_bridge.json"
+    monkeypatch.setattr("agvs_core.nb3_cli.get_local_lr_plugin_bridge_file", lambda: fake_bridge)
+    inst_info = install_lightroom_plugin(modules_dir=tmp_path / "Modules")
+    installed_path = Path(inst_info["installed_path"])
+    assert installed_path.is_symlink()
+    assert (installed_path / "Info.lua").exists()
+    assert fake_bridge.exists()
