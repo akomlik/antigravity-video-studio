@@ -757,8 +757,10 @@ def build_broadcast_audio_mixes(
                         detect_stem_speech_subwindows(stem_p, cut_start_s=curr_t, stem_in_s=stem_in, dur_s=dur)
                     )
             input_idx += 1
-        elif cut.get("is_still", False) or (
-            str(cut.get("source", "")).startswith("bookend_") and not cut.get("allow_bookend_audio", False)
+        elif (
+            cut.get("is_still", False)
+            or cut.get("silent_camera_audio", False)
+            or (str(cut.get("source", "")).startswith("bookend_") and not cut.get("allow_bookend_audio", False))
         ):
             curr_t += dur
             continue

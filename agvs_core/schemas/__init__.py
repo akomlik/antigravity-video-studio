@@ -13,11 +13,13 @@ from .manifest import (
 from .publishing import FlickrReleaseSpec, ThumbnailSpec, YoutubeChapterSpec, YoutubeMetadataSpec
 from .storyboard_spec import StoryboardTuningSpec
 from .timeline import (
+    ArchivalTreatment,
     BgmPhaseSpec,
     BookendsSpec,
     BoostedDialogSpec,
     CalibrationMediaInTimelineError,
     CharacterBadgeOverlay,
+    ConceptualIllustrationSpec,
     CornerMapOverlay,
     CutSpec,
     FlashbackBadgeOverlay,
@@ -34,11 +36,13 @@ from .timeline import (
 )
 
 __all__ = [
+    "ArchivalTreatment",
     "BgmPhaseSpec",
     "BookendsSpec",
     "BoostedDialogSpec",
     "CalibrationMediaInTimelineError",
     "CharacterBadgeOverlay",
+    "ConceptualIllustrationSpec",
     "CornerMapOverlay",
     "CutSpec",
     "EditorialTelemetry",

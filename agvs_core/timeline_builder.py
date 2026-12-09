@@ -631,7 +631,9 @@ def check_landmark_synchronization_preflight(proj_dir: Path, cuts: list[dict[str
         is_flashback_or_exempt = bool(
             c.get("allow_out_of_order")
             or "flashback" in str(c.get("desc", "")).lower()
-            or src.lower().startswith(("ai_", "bookend_", "dualcam_"))
+            or src.lower().startswith(("ai_", "bookend_", "dualcam_", "nb3_"))
+            or str(c.get("archival_treatment") or "none") != "none"
+            or bool(c.get("conceptual_illustration"))
         )
 
         ed = (item or {}).get("editorial") or {}
@@ -701,6 +703,205 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
         (proj_dir / f"captions.{lang}.srt").write_text(srt_text, encoding="utf-8")
         if lang == "en":
             (proj_dir / "captions.en_US.srt").write_text(srt_text, encoding="utf-8")
+
+
+def resolve_cut_media_path(
+    src: str,
+    *,
+    proj_dir: Path,
+    overlays_dir: Path,
+    raw_dir: Path,
+) -> Path:
+    """Resolves a cut source filename across generated NB3 assets, overlays, raw media, and archival folders."""
+    candidates = (
+        proj_dir / src,
+        proj_dir / "generated" / "nb3" / src,
+        overlays_dir / src,
+        raw_dir / src,
+        raw_dir / "archival" / src,
+        proj_dir / "archival" / src,
+    )
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return raw_dir / src
+
+
+def prepare_nb3_timeline_cuts(
+    cuts_spec: list[dict[str, Any]],
+    *,
+    proj_dir: Path,
+    raw_dir: Path,
+    overlays_dir: Path,
+    skip_render: bool = False,
+    skip_video_encode: bool = False,
+    client: Any = None,
+    cache_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Resolves declarative Nano Banana 3 fields on `cuts_spec`:
+      - `archival_treatment`: `"none" | "memory_dissolve" | "restored_color" | "restored_bw" | "living_parallax"`
+      - `outpaint_16x9`: `bool` (upgrades still cuts to full-bleed `3840x2160` instead of 62% `blur_pillarbox`)
+      - `nb3_era_hint`: `str | None`
+      - `conceptual_illustration`: `{prompt, era_or_style, stamp_label}`
+    Automatically discovers human-approved Lightroom siblings (`<stem>_NB3_Color.jpg`/`.tif`, `_NB3_Restored`,
+    `_NB3_16x9`) in the same folder or `archival/` with zero redundant Gemini API calls.
+    """
+    has_nb3_work = any(
+        (str(c.get("archival_treatment") or "none").strip().lower() != "none")
+        or bool(c.get("outpaint_16x9", False))
+        or bool(c.get("conceptual_illustration"))
+        for c in cuts_spec
+    )
+    if not has_nb3_work:
+        return [dict(c) for c in cuts_spec]
+
+    from agvs_core.nb3_assets import (
+        find_lightroom_nb3_sibling,
+        generate_vintage_story_illustration,
+        outpaint_still_to_16x9,
+        render_living_parallax_clip,
+        render_memory_dissolve_clip,
+        restore_archival_photo,
+    )
+
+    gen_dir = proj_dir / "generated" / "nb3"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    extra_dirs = (raw_dir, raw_dir / "archival", proj_dir, proj_dir / "archival", gen_dir)
+
+    prepared: list[dict[str, Any]] = []
+    for raw_cut in cuts_spec:
+        c = dict(raw_cut)
+        src = str(c.get("source", ""))
+        treatment = str(c.get("archival_treatment") or "none").strip().lower()
+        wants_outpaint = bool(c.get("outpaint_16x9", False))
+        era_hint = c.get("nb3_era_hint")
+        ci_spec = c.get("conceptual_illustration")
+
+        if ci_spec:
+            ci_dict = ci_spec if isinstance(ci_spec, dict) else ci_spec.model_dump()
+            out_illust = gen_dir / f"{Path(src).stem}_nb3_illustration.jpg"
+            if not (skip_render and out_illust.exists()):
+                generate_vintage_story_illustration(
+                    prompt=str(ci_dict["prompt"]),
+                    output_path=out_illust,
+                    era_or_style=ci_dict.get("era_or_style") or era_hint,
+                    stamp_label=ci_dict.get("stamp_label", "AGVS ILLUSTRATED RECONSTRUCTION"),
+                    thinking_level=ci_dict.get("thinking_level", "medium"),
+                    client=client,
+                    cache_dir=cache_dir,
+                )
+            c["source"] = out_illust.name
+            c["is_still"] = True
+            c["framing"] = "full_bleed_16x9"
+            c.setdefault("ken_burns", {"start_scale": 100.0, "end_scale": 103.8})
+            prepared.append(c)
+            continue
+
+        if treatment == "none" and not wants_outpaint:
+            prepared.append(c)
+            continue
+
+        src_path = resolve_cut_media_path(src, proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
+        dur = float(c["dur"])
+        dur_tag = int(round(dur * 100))
+
+        if treatment == "memory_dissolve":
+            out_mp4 = gen_dir / f"{src_path.stem}_memory_dissolve_{dur_tag:05d}.mp4"
+            plan = render_memory_dissolve_clip(
+                src_path,
+                out_mp4,
+                dur,
+                era_hint=era_hint,
+                outpaint_16x9=wants_outpaint,
+                extra_search_dirs=extra_dirs,
+                skip_encode=(skip_render or skip_video_encode),
+                client=client,
+                cache_dir=cache_dir,
+            )
+            c["_nb3_memory_dissolve_plan"] = {
+                **plan,
+                "original_path": str(plan["original_path"]),
+                "color_path": str(plan["color_path"]),
+                "output_mp4": str(plan["output_mp4"]),
+            }
+            c["source"] = out_mp4.name
+            c["is_still"] = False
+            c["src_in"] = 0.0
+            c["framing"] = None
+            c["silent_camera_audio"] = True
+            c["a1_gain"] = -60.0
+            prepared.append(c)
+            continue
+
+        if treatment == "living_parallax":
+            base_still = find_lightroom_nb3_sibling(src_path, kind="color", extra_search_dirs=extra_dirs) or src_path
+            out_mp4 = gen_dir / f"{src_path.stem}_living_parallax_{dur_tag:05d}.mp4"
+            if not (skip_render or skip_video_encode):
+                render_living_parallax_clip(
+                    base_still,
+                    out_mp4,
+                    duration_s=dur,
+                    era_hint=era_hint,
+                    thinking_level="high",
+                    outpaint_16x9=True,
+                    client=client,
+                    cache_dir=cache_dir,
+                )
+            c["source"] = out_mp4.name
+            c["is_still"] = False
+            c["src_in"] = 0.0
+            c["framing"] = None
+            c["silent_camera_audio"] = True
+            c["a1_gain"] = -60.0
+            prepared.append(c)
+            continue
+
+        active_still = src_path
+        if treatment in ("restored_color", "restored_bw"):
+            sib_kind = "color" if treatment == "restored_color" else "restored_bw"
+            sibling = find_lightroom_nb3_sibling(src_path, kind=sib_kind, extra_search_dirs=extra_dirs)
+            if sibling is not None:
+                active_still = sibling
+                c["_nb3_used_lightroom_sibling"] = True
+            else:
+                mode = "restore_and_colorize" if treatment == "restored_color" else "restore_only"
+                active_still = restore_archival_photo(
+                    src_path,
+                    output_dir=gen_dir,
+                    mode=mode,  # type: ignore[arg-type]
+                    era_hint=era_hint,
+                    client=client,
+                    cache_dir=cache_dir,
+                )[0]
+                c["_nb3_used_lightroom_sibling"] = False
+
+        if wants_outpaint:
+            sib_16x9 = (
+                find_lightroom_nb3_sibling(active_still, kind="16x9", extra_search_dirs=extra_dirs)
+                or find_lightroom_nb3_sibling(src_path, kind="16x9", extra_search_dirs=extra_dirs)
+            )
+            if sib_16x9 is not None:
+                active_still = sib_16x9
+            else:
+                out_16x9 = gen_dir / f"{active_still.stem}_NB3_16x9.jpg"
+                res_16x9 = outpaint_still_to_16x9(
+                    active_still,
+                    output_path=out_16x9,
+                    era_hint=era_hint,
+                    client=client,
+                    cache_dir=cache_dir,
+                )
+                assert isinstance(res_16x9, Path)
+                active_still = res_16x9
+            c["framing"] = "full_bleed_16x9"
+            c.setdefault("ken_burns", {"start_scale": 100.0, "end_scale": 104.2})
+
+        c["source"] = active_still.name
+        c["is_still"] = True
+        prepared.append(c)
+
+    return prepared
 
 
 def build_fcproj_document(
@@ -928,8 +1129,8 @@ def build_fcproj_document(
         is_still = bool(cut.get("is_still", False))
         dur = float(cut["dur"])
         src_in = float(cut.get("src_in", 0.0))
-        p = overlays_dir / src if (overlays_dir / src).exists() else raw_dir / src
-        if is_still and cut.get("framing") == "blur_pillarbox" and p.exists():
+        p = resolve_cut_media_path(src, proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
+        if is_still and cut.get("framing") == "blur_pillarbox" and not cut.get("outpaint_16x9", False) and p.exists():
             dim_fn(p, is_still)
             p = ensure_blur_pillarbox_still(p, overlays_dir, seq_w=seq_w, seq_h=seq_h)
             src = p.name
@@ -1086,7 +1287,11 @@ def build_fcproj_document(
                 "frame_hold": None,
                 "scale_to_frame": False,
             })
-        elif not is_still and not (str(src).startswith("bookend_") and not cut.get("allow_bookend_audio", False)):
+        elif (
+            not is_still
+            and not cut.get("silent_camera_audio", False)
+            and not (str(src).startswith("bookend_") and not cut.get("allow_bookend_audio", False))
+        ):
             cid_a1 = next_id
             next_id += 1
             a1_items.append({
@@ -2224,6 +2429,14 @@ def build_project_timeline(
             "overlays": spec.get("overlays"),
             "live_subtitles": spec.get("live_subtitles"),
             "vo_cues": spec.get("vo_cues"),
+            "cuts_nb3": [
+                {
+                    "nb3_era_hint": c.get("nb3_era_hint"),
+                    "conceptual_illustration": c.get("conceptual_illustration"),
+                }
+                for c in (spec.get("cuts") or [])
+                if c.get("nb3_era_hint") or c.get("conceptual_illustration")
+            ],
         },
         context_label=f"{proj_dir.name}/timeline_spec.json",
     )
@@ -2268,6 +2481,13 @@ def build_project_timeline(
     cuts_spec = attach_bookend_cuts_if_needed(spec["cuts"], bookends_cfg, overlays_dir=overlays_dir, raw_dir=raw_dir)
     overlays_spec = spec.get("overlays", [])
     check_landmark_synchronization_preflight(proj_dir, cuts_spec, overlays_spec)
+    cuts_spec = prepare_nb3_timeline_cuts(
+        cuts_spec,
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        skip_render=mux_audio_only,
+    )
 
     total_dur = round(sum(float(c["dur"]) for c in cuts_spec), 2)
     boosted_dialogs = spec.get("boosted_dialogs", [])

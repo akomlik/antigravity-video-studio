@@ -10,6 +10,8 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agvs_core.config import assert_no_private_residence_pii
+
 from .manifest import ProjectManifest, SecuritySchemaError, _check_no_voice_secret, _check_rel_path
 
 
@@ -107,6 +109,36 @@ class SfxCueSpec(BaseModel):
         return _check_rel_path(v) or v
 
 
+ArchivalTreatment = Literal["none", "memory_dissolve", "restored_color", "restored_bw", "living_parallax"]
+
+
+class ConceptualIllustrationSpec(BaseModel):
+    """Declarative Warm Vintage editorial illustration / cutaway infographic for off-camera story beats."""
+
+    model_config = ConfigDict(extra="allow")
+
+    prompt: str
+    era_or_style: Optional[str] = None
+    stamp_label: str = "AGVS ILLUSTRATED RECONSTRUCTION"
+    thinking_level: Literal["minimal", "medium", "high"] = "medium"
+
+    @field_validator("prompt")
+    @classmethod
+    def _val_prompt(cls, v: str) -> str:
+        cleaned = str(v or "").strip()
+        if not cleaned:
+            raise ValueError("conceptual_illustration.prompt must be non-empty.")
+        assert_no_private_residence_pii(cleaned, context_label="conceptual_illustration.prompt")
+        return cleaned
+
+    @field_validator("era_or_style")
+    @classmethod
+    def _val_era_or_style(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            assert_no_private_residence_pii(v, context_label="conceptual_illustration.era_or_style")
+        return v
+
+
 class CutSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -121,6 +153,17 @@ class CutSpec(BaseModel):
     hud: Optional[bool] = None
     allow_out_of_order: bool = False
     ken_burns: Optional[dict[str, Any]] = None
+    archival_treatment: ArchivalTreatment = "none"
+    outpaint_16x9: bool = False
+    nb3_era_hint: Optional[str] = None
+    conceptual_illustration: Optional[ConceptualIllustrationSpec] = None
+
+    @field_validator("nb3_era_hint")
+    @classmethod
+    def _val_era_hint(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None:
+            assert_no_private_residence_pii(v, context_label="cut.nb3_era_hint")
+        return v
 
     @field_validator("source")
     @classmethod
@@ -350,7 +393,9 @@ class TimelineSpec(BaseModel):
             exempt = bool(
                 cut.allow_out_of_order
                 or "flashback" in cut.desc.lower()
-                or src_lower.startswith(("ai_", "bookend_"))
+                or src_lower.startswith(("ai_", "bookend_", "nb3_"))
+                or cut.archival_treatment != "none"
+                or cut.conceptual_illustration is not None
             )
             ed = item.editorial if item else None
             if item and not exempt and ed and ed.in_gpx_ride_window and ed.distance_km is not None:
