@@ -455,6 +455,160 @@ local function partitionUnprocessedPhotos(photos)
     return unprocessed, processedCount
 end
 
+local function extractCleanKeywordSet(photo)
+    local kwSet = {}
+    local rawKws = photo:getRawMetadata("keywords") or {}
+    for _, kw in ipairs(rawKws) do
+        local okN, kwName = pcall(function() return kw:getName() end)
+        local folded = (okN and type(kwName) == "string") and kwName:lower() or ""
+        if folded ~= "" and not EXCLUDED_SOURCE_KEYWORDS[folded] then
+            kwSet[folded] = true
+        end
+    end
+    return kwSet
+end
+
+local function resolveUnderlyingOriginalScan(photo, folderCache)
+    -- If user clicked a collapsed stack whose Position #1 is an already-restored derivative (-NN),
+    -- automatically peel down to the raw archival scan at the bottom of the stack for clean re-restoration.
+    local rawPath = photo:getRawMetadata("path") or ""
+    local folderPath = (rawPath ~= "") and LrPathUtils.parent(rawPath) or ""
+    local folderStems = getFolderImageStems(folderPath, folderCache)
+    if not isDerivativePhoto(photo, folderStems) then
+        return photo
+    end
+    if photo:getRawMetadata("isInStackInFolder") then
+        local members = photo:getRawMetadata("stackInFolderMembers") or {}
+        for idx = #members, 1, -1 do
+            local candidate = members[idx]
+            if candidate and not isDerivativePhoto(candidate, folderStems) then
+                local candPath = candidate:getRawMetadata("path")
+                if candPath and LrFileUtils.exists(candPath) == "file" then
+                    return candidate
+                end
+            end
+        end
+    end
+    return photo
+end
+
+local function getOrInitFolderContinuityPool(catalog, folderPath, continuityPools, folderCache)
+    if continuityPools[folderPath] then
+        return continuityPools[folderPath]
+    end
+    local pool = {
+        kwFreq = {},
+        anchors = {},
+    }
+    continuityPools[folderPath] = pool
+    if not folderPath or folderPath == "" then
+        return pool
+    end
+
+    local folderStems = getFolderImageStems(folderPath, folderCache)
+    local okFolder, lrFolder = pcall(function() return catalog:getFolderByPath(folderPath) end)
+    local folderPhotos = (okFolder and lrFolder) and (lrFolder:getPhotos(false) or {}) or {}
+
+    for _, p in ipairs(folderPhotos) do
+        local kwSet = extractCleanKeywordSet(p)
+        local isDeriv = isDerivativePhoto(p, folderStems)
+        if not isDeriv then
+            for kwName, _ in pairs(kwSet) do
+                pool.kwFreq[kwName] = (pool.kwFreq[kwName] or 0) + 1
+            end
+        else
+            local inStack = p:getRawMetadata("isInStackInFolder")
+            local pos = inStack and p:getRawMetadata("stackPositionInFolder") or 1
+            local pPath = p:getRawMetadata("path")
+            if pos == 1 and pPath and LrFileUtils.exists(pPath) == "file" then
+                local rootFile = resolveRootOriginalFilename(p)
+                local rootStem = (LrPathUtils.removeExtension(rootFile) or ""):lower()
+                local derivStem = (LrPathUtils.removeExtension(LrPathUtils.leafName(pPath) or "") or ""):lower()
+                if rootStem == "" or rootStem == derivStem then
+                    rootStem = derivStem:match("^(.+)%-%d+$") or derivStem
+                end
+                pool.anchors[#pool.anchors + 1] = {
+                    path = pPath,
+                    rootStem = rootStem,
+                    kwSet = kwSet,
+                    order = #pool.anchors + 1,
+                }
+            end
+        end
+    end
+
+    return pool
+end
+
+local function selectWardrobeReferencePaths(
+    catalog,
+    targetPhoto,
+    folderPath,
+    continuityPools,
+    folderCache,
+    explicitSelectedColorPaths
+)
+    local pool = getOrInitFolderContinuityPool(catalog, folderPath, continuityPools, folderCache)
+    if #pool.anchors == 0 then
+        return {}
+    end
+
+    local targetRootFile = resolveRootOriginalFilename(targetPhoto)
+    local targetRootStem = (LrPathUtils.removeExtension(targetRootFile) or ""):lower()
+    local targetKwSet = extractCleanKeywordSet(targetPhoto)
+
+    local scored = {}
+    for _, anchor in ipairs(pool.anchors) do
+        -- Never reference targetPhoto's own earlier -NN derivative when re-running it
+        if anchor.rootStem ~= targetRootStem and LrFileUtils.exists(anchor.path) == "file" then
+            local score = 0.05 -- baseline same-folder lighting/foliage continuity
+            if explicitSelectedColorPaths[anchor.path] then
+                score = score + 1000.0
+            end
+            local sharedSpecificKw = false
+            for kwName, _ in pairs(targetKwSet) do
+                if anchor.kwSet[kwName] then
+                    local freq = math.max(1, pool.kwFreq[kwName] or 1)
+                    -- Inverse folder frequency: rare Person tags (e.g. Vika on 3/16 photos = 3.33)
+                    -- outrank folder-wide event tags (e.g. School_39 on 16/16 photos = 0.62)
+                    score = score + (10.0 / freq)
+                    if freq <= 6 then
+                        sharedSpecificKw = true
+                    end
+                end
+            end
+            scored[#scored + 1] = {
+                path = anchor.path,
+                rootStem = anchor.rootStem,
+                score = score,
+                sharedSpecificKw = sharedSpecificKw,
+                order = anchor.order,
+            }
+        end
+    end
+
+    table.sort(scored, function(a, b)
+        if math.abs(a.score - b.score) > 1e-6 then
+            return a.score > b.score
+        end
+        return a.order > b.order
+    end)
+
+    local chosen = {}
+    local seenRoots = {}
+    local maxRefs = (#scored > 0 and (scored[1].sharedSpecificKw or scored[1].score >= 1000.0)) and 2 or 1
+    for _, cand in ipairs(scored) do
+        if not seenRoots[cand.rootStem] then
+            seenRoots[cand.rootStem] = true
+            chosen[#chosen + 1] = cand.path
+            if #chosen >= maxRefs then
+                break
+            end
+        end
+    end
+    return chosen
+end
+
 LrTasks.startAsyncTask(function()
     local catalog = LrApplication.activeCatalog()
     local targetPhotos = catalog:getTargetPhotos() or {}
@@ -538,16 +692,29 @@ LrTasks.startAsyncTask(function()
     local restoredPhotos = 0
     local importedFiles = 0
     local errors = {}
+    local folderCache = {}
+    local continuityPools = {}
+
+    -- Track any explicitly selected colorized derivatives (e.g. user selected 23-01 anchor + 21 target)
+    local explicitSelectedColorPaths = {}
+    for _, selPhoto in ipairs(targetPhotos) do
+        local selPath = selPhoto:getRawMetadata("path") or ""
+        local selFolder = (selPath ~= "") and LrPathUtils.parent(selPath) or ""
+        if selPath ~= "" and isDerivativePhoto(selPhoto, getFolderImageStems(selFolder, folderCache)) then
+            explicitSelectedColorPaths[selPath] = true
+        end
+    end
 
     local progressScope = LrProgressScope {
         title = "AGVS Archival Restore",
     }
 
-    for i, sourcePhoto in ipairs(photosToProcess) do
+    for i, selectedPhoto in ipairs(photosToProcess) do
         if progressScope:isCanceled() then
             break
         end
 
+        local sourcePhoto = resolveUnderlyingOriginalScan(selectedPhoto, folderCache)
         local rawPath = sourcePhoto:getRawMetadata("path")
         local fileName = sourcePhoto:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath or "") or tostring(i)
         progressScope:setCaption(string.format("AGVS Restore: Processing photo %d of %d (%s)...", i, total, fileName))
@@ -579,6 +746,20 @@ LrTasks.startAsyncTask(function()
                     cliArgs[#cliArgs + 1] = "--era-hint"
                     cliArgs[#cliArgs + 1] = options.eraHint
                 end
+                if options.matchFolderWardrobe and (options.operation == "restore_and_colorize" or options.operation == "colorize_only") then
+                    local refPaths = selectWardrobeReferencePaths(
+                        catalog,
+                        sourcePhoto,
+                        sourceFolder,
+                        continuityPools,
+                        folderCache,
+                        explicitSelectedColorPaths
+                    )
+                    for _, refPath in ipairs(refPaths) do
+                        cliArgs[#cliArgs + 1] = "--reference-image"
+                        cliArgs[#cliArgs + 1] = refPath
+                    end
+                end
 
                 local payload, cliErr = BridgeUtils.runCliJson(cliArgs)
                 if not payload or payload.status ~= "ok" or not payload.outputs or #payload.outputs == 0 then
@@ -590,6 +771,17 @@ LrTasks.startAsyncTask(function()
                     if okImport then
                         restoredPhotos = restoredPhotos + 1
                         importedFiles = importedFiles + (tonumber(countOrErr) or 0)
+                        if options.matchFolderWardrobe and (options.operation == "restore_and_colorize" or options.operation == "colorize_only") then
+                            local pool = getOrInitFolderContinuityPool(catalog, sourceFolder, continuityPools, folderCache)
+                            local rootFile = resolveRootOriginalFilename(sourcePhoto)
+                            local rootStem = (LrPathUtils.removeExtension(rootFile) or ""):lower()
+                            pool.anchors[#pool.anchors + 1] = {
+                                path = payload.outputs[1],
+                                rootStem = rootStem,
+                                kwSet = extractCleanKeywordSet(sourcePhoto),
+                                order = #pool.anchors + 1,
+                            }
+                        end
                     else
                         errors[#errors + 1] = fileName .. ": Catalog stack/import failed (" .. tostring(countOrErr) .. ")"
                     end

@@ -1,6 +1,6 @@
 """
-Offline deterministic unit tests for Nano Banana 3 (`agvs_core.nb3_assets`, `agvs_core.nb3_cli`),
-declarative `TimelineSpec` / V1 `"memory_dissolve"` continuity, and `AGVSRestore.lrplugin`.
+Offline deterministic unit tests for model-agnostic photo restoration (`agvs_core.photo_restore`,
+`agvs_core.restore_cli`), declarative `TimelineSpec` / V1 `"memory_dissolve"` continuity, and `AGVSRestore.lrplugin`.
 """
 
 from __future__ import annotations
@@ -31,11 +31,11 @@ from agvs_core.photo_restore import (
     unpad_restored_image,
     validate_thinking_level,
 )
-from agvs_core.nb3_cli import install_lightroom_plugin, main as nb3_cli_main
+from agvs_core.restore_cli import install_lightroom_plugin, main as restore_cli_main
 from agvs_core.schemas import TimelineSpec
 from agvs_core.timeline_builder import (
     build_fcproj_document,
-    prepare_nb3_timeline_cuts,
+    prepare_timeline_restore_cuts,
     verify_and_repair_v1_continuity,
 )
 
@@ -103,7 +103,7 @@ def test_sha256_content_addressed_cache_prevents_redundant_gemini_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Stub exiftool subprocess for sub-10ms deterministic unit execution
-    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
 
     scan = _make_sample_jpg(tmp_path / "P1983_07.jpg", size=(160, 120))
     cache_dir = tmp_path / "nb3_cache"
@@ -210,7 +210,7 @@ def test_lightroom_sibling_autodiscovery_and_contiguous_memory_dissolve_timeline
         {"cut_num": 3, "source": "clip_after.mp4", "is_still": False, "src_in": 1.0, "dur": 4.0},
     ]
 
-    prepared = prepare_nb3_timeline_cuts(
+    prepared = prepare_timeline_restore_cuts(
         raw_cuts,
         proj_dir=proj_dir,
         raw_dir=raw_dir,
@@ -263,7 +263,7 @@ def test_declarative_schema_outpaint_and_vintage_illustration_with_pii_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
 
     spec = TimelineSpec.model_validate(
         {
@@ -344,7 +344,7 @@ def test_macos_gui_key_resolution_and_cli_json_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("agvs_core.nb3_assets.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(agvs_config, "STUDIO_ROOT", tmp_path)
 
@@ -364,7 +364,7 @@ def test_macos_gui_key_resolution_and_cli_json_contract(
 
     capsys_buf = io.StringIO()
     monkeypatch.setattr("sys.stdout", capsys_buf)
-    rc = nb3_cli_main(
+    rc = restore_cli_main(
         [
             "restore",
             "--input",
@@ -514,9 +514,14 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
             assert res.returncode == 0, f"luac syntax check failed on {lua_file.name}: {res.stderr}"
 
     pyproject_txt = (root / "pyproject.toml").read_text(encoding="utf-8")
-    for bad in ("/" + "Users/", "/" + "Volumes/"):
-        assert bad not in pyproject_txt, f"Forbidden hardcoded path {bad!r} in pyproject.toml"
-    assert 'agvs-restore = "agvs_core.nb3_cli:main"' in pyproject_txt
+    for bad in ("/" + "Users/", "/" + "Volumes/", "nb3"):
+        assert bad not in pyproject_txt, f"Forbidden hardcoded path/model {bad!r} in pyproject.toml"
+    assert 'agvs-restore = "agvs_core.restore_cli:main"' in pyproject_txt
+
+    # Ensure zero hardcoded *nb3* filenames remain in agvs_core, skills, or tests
+    for sub in ("agvs_core", ".agents/skills", "tests"):
+        leaked = [p.name for p in (root / sub).rglob("*.py") if "nb3" in p.name.lower()]
+        assert not leaked, f"Model-hardcoded filename(s) found under {sub}: {leaked}"
 
     restore_menu_txt = (plugin_dir / "RestoreMenuItem.lua").read_text(encoding="utf-8")
     assert '["_agvs_stacked_original"] = true' in restore_menu_txt
@@ -524,7 +529,7 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
 
     # Verify idempotent installer in isolated temp Modules directory (defaults to real local directory copy)
     fake_bridge = tmp_path / "lr_plugin_bridge.json"
-    monkeypatch.setattr("agvs_core.nb3_cli.get_local_lr_plugin_bridge_file", lambda: fake_bridge)
+    monkeypatch.setattr("agvs_core.restore_cli.get_local_lr_plugin_bridge_file", lambda: fake_bridge)
     inst_info = install_lightroom_plugin(modules_dir=tmp_path / "Modules")
     installed_path = Path(inst_info["installed_path"])
     assert installed_path.is_dir() and not installed_path.is_symlink()
@@ -535,3 +540,46 @@ def test_lightroom_plugin_structure_zero_secrets_zero_abs_paths_and_luac_syntax(
 
     inst_sym = install_lightroom_plugin(modules_dir=tmp_path / "ModulesSym", copy_files=False)
     assert Path(inst_sym["installed_path"]).is_symlink()
+
+
+def test_multi_photo_wardrobe_continuity_reference_images_and_cache_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    target_bw = _make_sample_jpg(tmp_path / "7503-trip-21.jpg", size=(120, 120), gray=90)
+    ref_color = _make_sample_jpg(tmp_path / "7503-trip-23-01.jpg", size=(100, 150), gray=60)
+    cache_dir = tmp_path / "cache"
+    mock_client = _MockGenAIClient(size=(120, 120))
+
+    # 1. Isolated restore (no reference)
+    out1 = restore_archival_photo(
+        target_bw,
+        output_dir=tmp_path,
+        mode="restore_and_colorize",
+        target_resolution="match_source",
+        client=mock_client,
+        cache_dir=cache_dir,
+    )
+    assert len(mock_client.interactions.calls) == 1
+    assert out1[0].name == "7503-trip-21-01.jpg"
+
+    # 2. Same photo WITH reference_image_paths must bypass isolated cache, pass 2 images (ref + target), and allocate -02
+    out2 = restore_archival_photo(
+        target_bw,
+        output_dir=tmp_path,
+        mode="restore_and_colorize",
+        target_resolution="match_source",
+        reference_image_paths=[ref_color],
+        client=mock_client,
+        cache_dir=cache_dir,
+    )
+    assert len(mock_client.interactions.calls) == 2
+    assert out2[0].name == "7503-trip-21-02.jpg"
+    second_call_inputs = mock_client.interactions.calls[1]["input"]
+    img_blocks = [item for item in second_call_inputs if isinstance(item, dict) and item.get("type") == "image"]
+    text_blocks = " ".join(
+        item.get("text", "") for item in second_call_inputs if isinstance(item, dict) and item.get("type") == "text"
+    )
+    assert len(img_blocks) == 2
+    assert "MULTI-PHOTO EVENT & WARDROBE COLOR CONTINUITY" in text_blocks

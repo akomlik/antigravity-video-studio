@@ -26,6 +26,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
         props.stackAbove = (prefs.stackAbove == nil) and true or prefs.stackAbove
         props.copyMetadata = (prefs.copyMetadata == nil) and true or prefs.copyMetadata
         props.hideOriginalInSmartFolders = (prefs.hideOriginalInSmartFolders == nil) and true or prefs.hideOriginalInSmartFolders
+        props.matchFolderWardrobe = (prefs.matchFolderWardrobe == nil) and true or prefs.matchFolderWardrobe
         local defaultSkip = (count > 1) and ((prefs.skipAlreadyProcessed == nil) and true or prefs.skipAlreadyProcessed) or false
         props.skipAlreadyProcessed = defaultSkip
 
@@ -205,6 +206,11 @@ function RestoreDialog.present(selectedPhotos, batchStats)
             },
 
             f:checkbox {
+                title = "Match clothing & scene colors across same-folder / same-person photos (Face/Keyword continuity)",
+                value = LrView.bind("matchFolderWardrobe"),
+            },
+
+            f:checkbox {
                 title = string.format(
                     "Skip photos that already have a restored or Photoshop clone (%d unprocessed of %d selected)",
                     unprocessedCount,
@@ -250,6 +256,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
             prefs.stackAbove = props.stackAbove
             prefs.copyMetadata = props.copyMetadata
             prefs.hideOriginalInSmartFolders = props.hideOriginalInSmartFolders
+            prefs.matchFolderWardrobe = props.matchFolderWardrobe
             if count > 1 then
                 prefs.skipAlreadyProcessed = props.skipAlreadyProcessed
             end
@@ -264,6 +271,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                 stackAbove = props.stackAbove and true or false,
                 copyMetadata = props.copyMetadata and true or false,
                 hideOriginalInSmartFolders = props.hideOriginalInSmartFolders and true or false,
+                matchFolderWardrobe = props.matchFolderWardrobe and true or false,
                 skipAlreadyProcessed = (count > 1 and props.skipAlreadyProcessed) and true or false,
             }
         end

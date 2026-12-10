@@ -1,6 +1,6 @@
 # Archival Photo Restoration, Warm Vintage Story Illustrations & Lightroom Classic Plugin (`agvs-restore` / `AGVSRestore.lrplugin`)
 
-Comprehensive user guide and architectural reference for **AGVS Archival Photo Restoration & Visual Storytelling** ([`agvs_core/photo_restore.py`](../agvs_core/photo_restore.py), [`agvs_core/nb3_assets.py`](../agvs_core/nb3_assets.py), [`agvs_core/nb3_cli.py`](../agvs_core/nb3_cli.py), and [`lr_plugins/AGVSRestore.lrplugin/`](../lr_plugins/AGVSRestore.lrplugin/Info.lua)).
+Comprehensive user guide and architectural reference for **AGVS Archival Photo Restoration & Visual Storytelling** ([`agvs_core/photo_restore.py`](../agvs_core/photo_restore.py), [`agvs_core/restore_cli.py`](../agvs_core/restore_cli.py), and [`lr_plugins/AGVSRestore.lrplugin/`](../lr_plugins/AGVSRestore.lrplugin/Info.lua)).
 
 ---
 
@@ -127,6 +127,14 @@ Lightroom's built-in Library Filter has no native *"Unstacked / No Photoshop Clo
    - **Direct Batch Run:** Leave **`[x] Skip photos that already have a restored or Photoshop clone`** checked and click **`Restore Photos (21 new)`** to process *only* the untouched scans (skipping both AGVS stacks and legacy Photoshop `-NN` / `-Edit` clones).
    - **Visual Grid Preview First:** Click **`Select 21 Unprocessed in Grid`** (bottom-left button) to close the dialog and highlight *only* the unprocessed originals directly in Lightroom's Library Grid — handy if you want to `Cmd+Click` to deselect any test/throwaway frames before running the batch.
 
+### 5.2c Same-Folder & Person-Tag Wardrobe Color Continuity (`--reference-image`)
+On panchromatic 1970s/1980s B&W film, dark blue denim and rust-brown corduroy have nearly identical grayscale luminance, so isolated single-image calls can assign different clothing colors to the same person across frames of a single outing.
+
+With **`[x] Match clothing & scene colors across same-folder / same-person photos`** enabled (default):
+- **Scoped Strictly Per Folder:** References are drawn only from the same `LrFolder` (`lrFolder:getPhotos(false)`), so March field-trip coats never bleed into June beach folders.
+- **Inverse-Frequency Person/Face Keyword Matching:** Keywords shared with existing top-of-stack colorized photos in that folder are weighted by `10.0 / folderKeywordFrequency`, so specific Person/Face tags (e.g. `Виктория Дрозд` on `3/16` photos) automatically outrank folder-wide event tags (`School_39` on `16/16` photos) by `> 5x`.
+- **Rolling Batch Memory & 1-Click Re-Match:** During a batch run, each newly colorized output immediately joins the folder's continuity pool for subsequent frames. To fix an existing outfit mismatch, simply select the mismatched photo (even while its stack is collapsed — the plugin automatically peels down to the underlying raw B&W scan at the bottom of the stack and excludes its own older `-NN` derivative!) or select your preferred colorized anchor + target photo together and run `AGVS Restore & Colorize...`.
+
 ### 5.3 Published Smart Folders & Top-of-Stack Hygiene
 Lightroom Classic's Smart Collection / Published Smart Folder engine has **no native `Stack Position == 1` rule**. To ensure only the best top-of-stack restored version publishes to `Best-Pics`, `Last-Year`, or event Smart Folders (while keeping raw scans safely stacked underneath in the folder):
 
@@ -215,10 +223,10 @@ Inside any photo/still cut in `timeline_spec.json` (`agvs_core/schemas/timeline.
 | File | Purpose |
 | :--- | :--- |
 | [`studio.conf`](../studio.conf) | Central `"models": {"image_restore": "..."}` configuration. |
-| [`agvs_core/photo_restore.py`](../agvs_core/photo_restore.py) & [`agvs_core/nb3_assets.py`](../agvs_core/nb3_assets.py) | Core restoration, exact aspect-grid padding/unpadding, `16:9` outpainting, 2.5D parallax, Warm Vintage illustrations, SHA-256 caching, and `exiftool` metadata lineage. |
-| [`agvs_core/restore_cli.py`](../agvs_core/restore_cli.py) & [`agvs_core/nb3_cli.py`](../agvs_core/nb3_cli.py) | `agvs-restore` CLI (`restore`, `illustrate`, `install-lr-plugin`, `store-key`, `doctor`). |
+| [`agvs_core/photo_restore.py`](../agvs_core/photo_restore.py) | Core restoration, exact aspect-grid padding/unpadding, multi-photo wardrobe reference conditioning, `16:9` outpainting, 2.5D parallax, Warm Vintage illustrations, SHA-256 caching, and `exiftool` metadata lineage. |
+| [`agvs_core/restore_cli.py`](../agvs_core/restore_cli.py) | `agvs-restore` CLI (`restore`, `illustrate`, `install-lr-plugin`, `store-key`, `doctor`). |
 | [`agvs_core/vintage_cards.py`](../agvs_core/vintage_cards.py) | `apply_illustrated_reconstruction_stamp` & `apply_archive_badge_stamp` (Cyrillic/Latin safe). |
 | [`agvs_core/schemas/timeline.py`](../agvs_core/schemas/timeline.py) & [`agvs_core/timeline_builder.py`](../agvs_core/timeline_builder.py) | Pydantic v2 `ArchivalTreatment` & `ConceptualIllustrationSpec` + `memory_dissolve` timeline builder. |
 | [`lr_plugins/AGVSRestore.lrplugin/`](../lr_plugins/AGVSRestore.lrplugin/Info.lua) | Native Lightroom Classic Lua plugin (`Info.lua`, `BridgeUtils.lua`, `MetadataDefinition.lua`, `Tagset.lua`, `RestoreDialog.lua`, `RestoreMenuItem.lua`, `SyncStackMenuItem.lua`, `PluginInfoProvider.lua`). |
-| [`.agents/skills/restore-photos/`](../.agents/skills/restore-photos/SKILL.md) | `/restore-photos` slash-command skill & `<= 40`-line CLI shim. |
-| [`tests/test_nb3_assets.py`](../tests/test_nb3_assets.py) | Offline deterministic regression tests (cache hashing, `thinking_level="low"` rejection, non-standard scan fiducial `0%` stretch verification, `<Stem>-NN` 2nd-gen `PreservedFileName` lineage, `memory_dissolve` timeline expansion, `luac -p` syntax & zero-hardcoded-path/secret audit). |
+| [`.agents/skills/restore-photos/`](../.agents/skills/restore-photos/SKILL.md) | `/restore-photos` slash-command skill & `<= 40`-line CLI shim (`run_photo_restore.py`). |
+| [`tests/test_photo_restore.py`](../tests/test_photo_restore.py) | Offline deterministic regression tests (cache hashing, multi-photo wardrobe reference isolation, `thinking_level="low"` rejection, non-standard scan fiducial `0%` stretch verification, `<Stem>-NN` 2nd-gen `PreservedFileName` lineage, `memory_dissolve` timeline expansion, `luac -p` syntax & zero-hardcoded-path/secret/model-filename audit). |
