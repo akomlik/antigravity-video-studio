@@ -7,8 +7,20 @@ local LrPrefs = import 'LrPrefs'
 local LrProgressScope = import 'LrProgressScope'
 local LrTasks = import 'LrTasks'
 
-local BridgeUtils = require 'BridgeUtils'
-local RestoreDialog = require 'RestoreDialog'
+local function loadFreshModule(fileName, moduleName)
+    -- Lightroom's AgSandbox memoizes require() per _toolkit even across Reload Plug-in;
+    -- dofile() loads fresh module code from _PLUGIN.path on every invocation without restarting LR.
+    if _PLUGIN and _PLUGIN.path then
+        local fullPath = LrPathUtils.child(_PLUGIN.path, fileName)
+        if LrFileUtils.exists(fullPath) == "file" then
+            return dofile(fullPath)
+        end
+    end
+    return require(moduleName)
+end
+
+local BridgeUtils = loadFreshModule("BridgeUtils.lua", "BridgeUtils")
+local RestoreDialog = loadFreshModule("RestoreDialog.lua", "RestoreDialog")
 
 local WRITE_ACCESS_TIMEOUT = { timeout = 30 }
 

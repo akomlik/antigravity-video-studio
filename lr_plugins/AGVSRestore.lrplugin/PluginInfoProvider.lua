@@ -1,9 +1,16 @@
 local LrDialogs = import 'LrDialogs'
+local LrFileUtils = import 'LrFileUtils'
+local LrPathUtils = import 'LrPathUtils'
 local LrPrefs = import 'LrPrefs'
 local LrTasks = import 'LrTasks'
 local LrView = import 'LrView'
 
-local BridgeUtils = require 'BridgeUtils'
+local BridgeUtils
+if _PLUGIN and _PLUGIN.path and LrFileUtils.exists(LrPathUtils.child(_PLUGIN.path, "BridgeUtils.lua")) == "file" then
+    BridgeUtils = dofile(LrPathUtils.child(_PLUGIN.path, "BridgeUtils.lua"))
+else
+    BridgeUtils = require 'BridgeUtils'
+end
 
 local PluginInfoProvider = {}
 
