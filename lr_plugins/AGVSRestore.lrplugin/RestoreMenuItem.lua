@@ -775,7 +775,14 @@ LrTasks.startAsyncTask(function()
 
                 local payload, cliErr = BridgeUtils.runCliJson(cliArgs)
                 if not payload or payload.status ~= "ok" or not payload.outputs or #payload.outputs == 0 then
-                    errors[#errors + 1] = fileName .. ": " .. tostring(cliErr or (payload and payload.error) or "No output generated")
+                    local rawErr = tostring(cliErr or (payload and payload.error) or "No output generated")
+                    local lowerErr = rawErr:lower()
+                    if lowerErr:find("prohibited_content", 1, true) or lowerErr:find("image_safety", 1, true) then
+                        errors[#errors + 1] = fileName ..
+                            ": Blocked by Google Cloud safety filter (non-configurable cloud false positive on family nursing/infant nudity — existing local stack/PS copy preserved)."
+                    else
+                        errors[#errors + 1] = fileName .. ": " .. rawErr
+                    end
                 else
                     local okImport, countOrErr = LrTasks.pcall(function()
                         return importAndCatalogOutputs(catalog, sourcePhoto, payload.outputs, options, activeCollectionEntries)
@@ -833,10 +840,16 @@ LrTasks.startAsyncTask(function()
         if #errors > 5 then
             previewErrors[#previewErrors + 1] = string.format("...and %d more error(s).", #errors - 5)
         end
+        local joinedLower = prefs.lastRunError:lower()
+        local footerTip = ""
+        if joinedLower:find("gemini_api_key", 1, true) or joinedLower:find("unauthenticated", 1, true) or joinedLower:find("api key", 1, true) then
+            footerTip = "\n\nTip: If GEMINI_API_KEY authentication failed, run 'agvs-restore store-key' once in Terminal."
+        elseif joinedLower:find("safety filter", 1, true) or joinedLower:find("prohibited_content", 1, true) then
+            footerTip = "\n\nNote: Cloud generative APIs enforce non-configurable blocks on infant/nursing skin. Existing local Photoshop copies on those stacks remain untouched."
+        end
         LrDialogs.message(
             "AGVS Restore & Colorize Completed with Errors",
-            summary .. "\n\n" .. table.concat(previewErrors, "\n") ..
-            "\n\nTip: If GEMINI_API_KEY authentication failed, run 'agvs-nb3 store-key' once in Terminal.",
+            summary .. "\n\n" .. table.concat(previewErrors, "\n") .. footerTip,
             "warning"
         )
     else

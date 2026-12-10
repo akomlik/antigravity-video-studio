@@ -280,7 +280,7 @@ def create_nb3_client(
     if not resolved_key:
         raise RuntimeError(
             "GEMINI_API_KEY not found in environment, .env, macOS Keychain ('AGVS_GEMINI_API_KEY'), or 1Password. "
-            "Run `agvs-nb3 store-key` once in Terminal so Finder-launched Lightroom Classic can authenticate."
+            "Run `agvs-restore store-key` once in Terminal so Finder-launched Lightroom Classic can authenticate."
         )
     if genai is None:
         raise RuntimeError("google-genai SDK is not installed in the active Python environment.")
