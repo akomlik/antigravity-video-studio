@@ -12,14 +12,16 @@ import base64
 import datetime as dt
 import hashlib
 import io
+import json
 import math
 import mimetypes
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -44,7 +46,8 @@ except ImportError:
 
 ThinkingLevel = Literal["minimal", "medium", "high"]
 RestoreMode = Literal["restore_and_colorize", "restore_only", "colorize_only"]
-TargetResolution = Literal["match_source", "2K", "4K"]
+BatchRestoreMode = Literal["restore_and_colorize", "restore_only", "colorize_only", "outpaint_16x9"]
+TargetResolution = Literal["match_source", "match_source_2k_cap", "1K", "2K", "4K"]
 OutputFormat = Literal["jpg", "tif"]
 
 NB3_MIN_TIMEOUT_MS = 300_000
@@ -260,14 +263,41 @@ def compute_target_dimensions(
     target_resolution: TargetResolution,
 ) -> tuple[int, int]:
     """Computes exact output pixel dimensions preserving the source scan's true aspect ratio."""
-    if target_resolution == "match_source" or src_w <= 0 or src_h <= 0:
+    if target_resolution in ("match_source", "match_source_2k_cap") or src_w <= 0 or src_h <= 0:
         return (max(1, src_w), max(1, src_h))
-    target_long_edge = 3840 if target_resolution == "4K" else 2048
+    if target_resolution == "1K":
+        target_long_edge = 1024
+    elif target_resolution == "4K":
+        target_long_edge = 3840
+    else:
+        target_long_edge = 2048
     src_long = max(src_w, src_h)
     scale = target_long_edge / float(src_long)
     out_w = max(2, int(round(src_w * scale)))
     out_h = max(2, int(round(src_h * scale)))
     return (out_w, out_h)
+
+
+def select_api_image_size(
+    out_dims: tuple[int, int],
+    target_resolution: TargetResolution,
+) -> str:
+    """
+    Maps output pixel dimensions & resolution preset to the optimal Gemini API `image_size` billing tier (`1K`, `2K`, `4K`):
+      - Explicit `"1K"` (`1,120` output tokens), `"2K"` (`1,680`), `"4K"` (`2,520`) -> exact requested tier.
+      - `"match_source_2k_cap"` -> `"1K"` when long edge <= 1280px, else `"2K"` (never escalates to `"4K"` billing,
+        ideal for high-DPI flatbed scans of soft historical paper prints).
+      - `"match_source"` -> `"1K"` when long edge <= 1280px, `"2K"` when 1281..2560px (avoiding expensive `"4K"` jumps
+        on 2050-2560px scans), and `"4K"` only above 2560px.
+    """
+    if target_resolution in ("1K", "2K", "4K"):
+        return target_resolution
+    long_edge = max(int(out_dims[0]), int(out_dims[1]))
+    if long_edge <= 1280:
+        return "1K"
+    if target_resolution == "match_source_2k_cap" or long_edge <= 2560:
+        return "2K"
+    return "4K"
 
 
 def create_nb3_client(
@@ -331,6 +361,18 @@ def _extract_image_from_generate_content(response: Any) -> Optional[Image.Image]
     return None
 
 
+_REF_CONTINUITY_HEADER_TEXT = (
+    "REFERENCE COLOR CONTINUITY PHOTO(S) FROM THE SAME EVENT/ROLL "
+    "(use ONLY to match recurring people's exact clothing, jacket, pants, sweater, hat, and shoe colors "
+    "plus outdoor foliage/lighting palette — DO NOT copy pose, framing, crop, or background geometry from reference):"
+)
+_TARGET_RESTORE_HEADER_TEXT = (
+    "TARGET ARCHIVAL SCAN TO FULLY DE-SCRATCH, REMOVE ALL DUST/EMULSION LINES, AND COLORIZE IN-PLACE "
+    "(your output image MUST be a strict 1:1 pixel-registered, scratch-free restoration of THIS target image ONLY, "
+    "preserving 100% of its exact pose, framing, borders, and facial proportions):"
+)
+
+
 def _load_reference_image_rgb(ref_path: Path, max_side: int = 1024) -> tuple[Image.Image, bytes]:
     """Loads a color reference image upright and downscales to `<= max_side` for fast multimodal context."""
     with Image.open(ref_path) as raw_ref:
@@ -340,6 +382,20 @@ def _load_reference_image_rgb(ref_path: Path, max_side: int = 1024) -> tuple[Ima
     buf = io.BytesIO()
     im.save(buf, format="JPEG", quality=92, subsampling=0)
     return im, buf.getvalue()
+
+
+def _encode_image_bytes_and_mime(image_path: Path) -> tuple[bytes, str]:
+    """Reads `image_path` into web-safe multimodal `(bytes, mime_type)` (re-encoding TIFF/BMP to high-quality JPEG)."""
+    raw_bytes = image_path.read_bytes()
+    guessed_mime, _ = mimetypes.guess_type(str(image_path))
+    mime_type = guessed_mime or "image/jpeg"
+    if mime_type not in ("image/jpeg", "image/png", "image/webp"):
+        buf = io.BytesIO()
+        with Image.open(image_path) as im:
+            ImageOps.exif_transpose(im).convert("RGB").save(buf, format="JPEG", quality=96, subsampling=0)
+        raw_bytes = buf.getvalue()
+        mime_type = "image/jpeg"
+    return raw_bytes, mime_type
 
 
 def _invoke_nb3_image(
@@ -367,33 +423,14 @@ def _invoke_nb3_image(
     has_interactions = hasattr(client, "interactions") and hasattr(client.interactions, "create")
     has_models = hasattr(client, "models") and hasattr(client.models, "generate_content")
 
-    ref_header_text = (
-        "REFERENCE COLOR CONTINUITY PHOTO(S) FROM THE SAME EVENT/ROLL "
-        "(use ONLY to match recurring people's exact clothing, jacket, pants, sweater, hat, and shoe colors "
-        "plus outdoor foliage/lighting palette — DO NOT copy pose, framing, crop, or background geometry from reference):"
-    )
-    target_header_text = (
-        "TARGET ARCHIVAL SCAN TO FULLY DE-SCRATCH, REMOVE ALL DUST/EMULSION LINES, AND COLORIZE IN-PLACE "
-        "(your output image MUST be a strict 1:1 pixel-registered, scratch-free restoration of THIS target image ONLY, "
-        "preserving 100% of its exact pose, framing, borders, and facial proportions):"
-    )
-
     last_err: Optional[Exception] = None
     if has_interactions:
         try:
             if source_image_path is not None:
-                raw_bytes = source_image_path.read_bytes()
-                guessed_mime, _ = mimetypes.guess_type(str(source_image_path))
-                mime_type = guessed_mime or "image/jpeg"
-                if mime_type not in ("image/jpeg", "image/png", "image/webp", "image/tiff"):
-                    buf = io.BytesIO()
-                    with Image.open(source_image_path) as im:
-                        ImageOps.exif_transpose(im).convert("RGB").save(buf, format="JPEG", quality=96, subsampling=0)
-                    raw_bytes = buf.getvalue()
-                    mime_type = "image/jpeg"
+                raw_bytes, mime_type = _encode_image_bytes_and_mime(source_image_path)
                 input_items: list[dict[str, Any]] = []
                 if valid_refs:
-                    input_items.append({"type": "text", "text": ref_header_text})
+                    input_items.append({"type": "text", "text": _REF_CONTINUITY_HEADER_TEXT})
                     for ref_p in valid_refs:
                         _, ref_bytes = _load_reference_image_rgb(ref_p)
                         input_items.append(
@@ -403,7 +440,7 @@ def _invoke_nb3_image(
                                 "mime_type": "image/jpeg",
                             }
                         )
-                    input_items.append({"type": "text", "text": target_header_text})
+                    input_items.append({"type": "text", "text": _TARGET_RESTORE_HEADER_TEXT})
                 input_items.append(
                     {
                         "type": "image",
@@ -438,11 +475,11 @@ def _invoke_nb3_image(
     if has_models:
         contents: list[Any] = []
         if source_image_path is not None and valid_refs:
-            contents.append(ref_header_text)
+            contents.append(_REF_CONTINUITY_HEADER_TEXT)
             for ref_p in valid_refs:
                 ref_im, _ = _load_reference_image_rgb(ref_p)
                 contents.append(ref_im)
-            contents.append(target_header_text)
+            contents.append(_TARGET_RESTORE_HEADER_TEXT)
         if source_image_path is not None:
             with Image.open(source_image_path) as im:
                 contents.append(ImageOps.exif_transpose(im).convert("RGB"))
@@ -772,6 +809,7 @@ def allocate_derivative_output_paths(
     count: int = 1,
     *,
     reuse_first_if_present: bool = False,
+    reserved_paths: Optional[set[Path]] = None,
 ) -> list[Path]:
     """
     Allocates generic, model- and mode-agnostic Photoshop-style derivative filenames (`<OrigStem>-01.<ext>`,
@@ -782,7 +820,10 @@ def allocate_derivative_output_paths(
     clean_ext = ext.lstrip(".").lower() or "jpg"
     num = max(1, int(count))
     if reuse_first_if_present and num == 1:
-        return [dest_dir / f"{orig_stem}-01.{clean_ext}"]
+        first_p = dest_dir / f"{orig_stem}-01.{clean_ext}"
+        if reserved_paths is not None:
+            reserved_paths.add(first_p.resolve())
+        return [first_p]
 
     seq_re = re.compile(rf"^{re.escape(orig_stem)}-(\d+)$", re.IGNORECASE)
     existing_seqs: list[int] = []
@@ -792,9 +833,20 @@ def allocate_derivative_output_paths(
                 m = seq_re.match(entry.stem)
                 if m:
                     existing_seqs.append(int(m.group(1)))
+    if reserved_paths:
+        resolved_dest = dest_dir.resolve()
+        for r_path in reserved_paths:
+            if r_path.parent == resolved_dest:
+                m = seq_re.match(r_path.stem)
+                if m:
+                    existing_seqs.append(int(m.group(1)))
 
     start_seq = (max(existing_seqs) + 1) if existing_seqs else 1
-    return [dest_dir / f"{orig_stem}-{start_seq + idx:02d}.{clean_ext}" for idx in range(num)]
+    allocated = [dest_dir / f"{orig_stem}-{start_seq + idx:02d}.{clean_ext}" for idx in range(num)]
+    if reserved_paths is not None:
+        for p in allocated:
+            reserved_paths.add(p.resolve())
+    return allocated
 
 
 # ---------------------------------------------------------------------------
@@ -856,8 +908,13 @@ def restore_archival_photo(
     padded_im, aspect_label, pad_dims, crop_fracs = pad_image_for_exact_aspect(upright)
     has_padding = pad_dims != (src_w, src_h)
     out_dims = compute_target_dimensions(src_w, src_h, cfg.target_resolution)
-    api_size = "2K" if cfg.target_resolution == "2K" else ("4K" if max(out_dims) > 2048 else "2K")
-    res_token = f"{cfg.target_resolution}:{out_dims[0]}x{out_dims[1]}:pad{pad_dims[0]}x{pad_dims[1]}"
+    api_size = select_api_image_size(out_dims, cfg.target_resolution)
+    cache_res_mode = (
+        "match_source"
+        if (cfg.target_resolution == "match_source_2k_cap" and max(out_dims) <= 2560)
+        else cfg.target_resolution
+    )
+    res_token = f"{cache_res_mode}:{out_dims[0]}x{out_dims[1]}:pad{pad_dims[0]}x{pad_dims[1]}"
     src_sha = sha256_file(src)
     if resolved_refs:
         ref_digest = ",".join(sha256_file(r)[:16] for r in resolved_refs)
@@ -936,6 +993,677 @@ def restore_archival_photo(
             outputs.append(out_file)
 
     return outputs
+
+
+# ---------------------------------------------------------------------------
+# Capability 1b: 50%-Off Gemini Batch API Bulk Archival Restoration
+# ---------------------------------------------------------------------------
+class BatchRestoreItem(BaseModel):
+    """Single photo specification inside a multi-photo Gemini Batch API job (`client.batches.create` — 50% off)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str
+    source_path: str
+    original_metadata_source: Optional[str] = None
+    output_dir: Optional[str] = None
+    mode: BatchRestoreMode = "restore_and_colorize"
+    era_hint: Optional[str] = None
+    num_candidates: int = Field(default=1, ge=1, le=3)
+    target_resolution: TargetResolution = "match_source"
+    output_format: OutputFormat = "jpg"
+    thinking_level: ThinkingLevel = "minimal"
+    reference_image_paths: list[str] = Field(default_factory=list)
+    apply_archive_badge: bool = False
+    archive_badge_label: str = "ARCHIVE · COLORIZED"
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _validate_level(cls, v: Any) -> Any:
+        return validate_thinking_level(str(v))
+
+
+def _build_batch_jsonl_line(
+    *,
+    req_key: str,
+    prompt: str,
+    source_image_path: Path,
+    reference_image_paths: Sequence[Path],
+    aspect_ratio: str,
+    api_image_size: str,
+    thinking_level: ThinkingLevel,
+    ref_b64_cache: dict[Path, str],
+) -> dict[str, Any]:
+    """Builds a canonical ProtoJSON `batchGenerateContent` JSONL row for `client.files.upload(..., mime_type='jsonl')`."""
+    parts: list[dict[str, Any]] = []
+    valid_refs = [Path(p) for p in reference_image_paths if Path(p).is_file()][:3]
+    if valid_refs:
+        parts.append({"text": _REF_CONTINUITY_HEADER_TEXT})
+        for ref_p in valid_refs:
+            resolved_ref = ref_p.resolve()
+            ref_b64 = ref_b64_cache.get(resolved_ref)
+            if ref_b64 is None:
+                _, ref_bytes = _load_reference_image_rgb(resolved_ref)
+                ref_b64 = base64.b64encode(ref_bytes).decode("ascii")
+                ref_b64_cache[resolved_ref] = ref_b64
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": ref_b64}})
+        parts.append({"text": _TARGET_RESTORE_HEADER_TEXT})
+
+    src_bytes, src_mime = _encode_image_bytes_and_mime(source_image_path)
+    parts.append(
+        {
+            "inlineData": {
+                "mimeType": src_mime,
+                "data": base64.b64encode(src_bytes).decode("ascii"),
+            }
+        }
+    )
+    parts.append({"text": prompt})
+
+    return {
+        "key": req_key,
+        "request": {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "thinkingConfig": {"thinkingLevel": validate_thinking_level(thinking_level).upper()},
+                "imageConfig": {
+                    "aspectRatio": aspect_ratio,
+                    "imageSize": api_image_size,
+                },
+            },
+        },
+    }
+
+
+def _extract_image_or_error_from_batch_entry(entry: dict[str, Any]) -> tuple[Optional[Image.Image], Optional[str]]:
+    """Extracts `(pil_image, error_str)` from a parsed `result.jsonl` row returned by Gemini Batch API."""
+    if entry.get("error"):
+        err_obj = entry["error"]
+        if isinstance(err_obj, dict):
+            code = err_obj.get("code", "")
+            status = err_obj.get("status", "")
+            msg = err_obj.get("message", str(err_obj))
+            return None, f"Error {code} ({status}): {msg}".strip()
+        return None, str(err_obj)
+
+    resp = entry.get("response")
+    if not isinstance(resp, dict):
+        return None, "Empty batch response entry"
+
+    prompt_fb = resp.get("promptFeedback") or resp.get("prompt_feedback") or {}
+    if isinstance(prompt_fb, dict) and (prompt_fb.get("blockReason") or prompt_fb.get("block_reason")):
+        reason = prompt_fb.get("blockReason") or prompt_fb.get("block_reason")
+        return None, f"Input blocked by safety policy ({reason} / prohibited_content)"
+
+    candidates = resp.get("candidates") or []
+    if not candidates:
+        return None, f"Batch response returned zero candidates ({json.dumps(resp)[:240]})"
+
+    cand0 = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = cand0.get("content") or {}
+    parts = content.get("parts") or []
+    for part in parts:
+        if isinstance(part, dict):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data"):
+                return _decode_pil_from_bytes_or_b64(inline["data"]), None
+
+    finish_reason = cand0.get("finishReason") or cand0.get("finish_reason") or "NO_IMAGE_PART"
+    finish_msg = cand0.get("finishMessage") or cand0.get("finish_message") or ""
+    return None, f"No image generated (finishReason={finish_reason} {finish_msg})".strip()
+
+
+def _write_batch_status_file(status_file: Optional[Path], payload: dict[str, Any]) -> None:
+    if status_file is None:
+        return
+    try:
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_status = status_file.with_suffix(".tmp")
+        tmp_status.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp_status.replace(status_file)
+    except OSError:
+        pass
+
+
+def restore_archival_photos_batch(
+    items: Sequence[BatchRestoreItem | dict[str, Any]],
+    *,
+    client: Optional[Any] = None,
+    cache_dir: Optional[Path] = None,
+    model_id: Optional[str] = None,
+    poll_interval_s: float = 5.0,
+    max_requests_per_job: int = 80,
+    status_file: Optional[Path | str] = None,
+    cancel_flag_file: Optional[Path | str] = None,
+    progress_callback: Optional[Callable[[dict[str, Any]], None]] = None,
+) -> dict[str, Any]:
+    """
+    Executes multi-photo archival restoration / colorization / 16:9 outpainting via Google's
+    Gemini Batch API (`client.batches.create` with JSONL Files API upload — **50% token cost discount**):
+      1. Pre-checks content-addressed SHA-256 disk cache so cached items incur zero API requests.
+      2. Uploads uncached multimodal requests in a `.jsonl` file via `client.files.upload(..., mime_type='jsonl')`
+         (avoiding the 20MB inline HTTP request/response cap on high-res image batches).
+      3. Polls `client.batches.get` while updating `status_file` / `progress_callback` and honoring
+         instant cancellation via `cancel_flag_file` (`client.batches.cancel`).
+      4. Writes generated images atomically into the SHA-256 disk cache, unpads/formats outputs,
+         copies EXIF/IPTC metadata via `exiftool`, isolates per-photo safety/API errors without aborting
+         healthy photos, and cleans up temporary cloud files.
+    """
+    parsed_items = [
+        it if isinstance(it, BatchRestoreItem) else BatchRestoreItem.model_validate(it)
+        for it in items
+    ]
+    eff_model = (model_id or "").strip() or get_image_restore_model_id()
+    eff_cache_dir = Path(cache_dir).expanduser().resolve() if cache_dir else get_nb3_cache_dir()
+    eff_cache_dir.mkdir(parents=True, exist_ok=True)
+    status_path = Path(status_file).expanduser().resolve() if status_file else None
+    cancel_path = Path(cancel_flag_file).expanduser().resolve() if cancel_flag_file else None
+
+    if not parsed_items:
+        return {
+            "status": "ok",
+            "batch_api": True,
+            "model_id": eff_model,
+            "canceled": False,
+            "total_items": 0,
+            "succeeded_items": 0,
+            "failed_items": 0,
+            "cache_hits": 0,
+            "submitted_requests": 0,
+            "outputs": [],
+            "items": [],
+        }
+
+    reserved_paths: set[Path] = set()
+    ref_b64_cache: dict[Path, str] = {}
+    item_states: list[dict[str, Any]] = []
+    pending_tasks: list[dict[str, Any]] = []
+    cache_hits = 0
+
+    with tempfile.TemporaryDirectory(prefix="agvs_batch_restore_") as tmp_work_str:
+        tmp_work_dir = Path(tmp_work_str)
+
+        def _emit_status(state: str, caption: str, **extra: Any) -> None:
+            info = {"state": state, "caption": caption, **extra}
+            _write_batch_status_file(status_path, info)
+            if progress_callback is not None:
+                progress_callback(info)
+
+        _emit_status(
+            "PREPARING",
+            f"AGVS Batch API (50% off): Preparing {len(parsed_items)} photo(s)...",
+            total_items=len(parsed_items),
+        )
+
+        # 1. Prepare geometry, SHA-256 cache keys, and output slot reservations for every item
+        for item_idx, item in enumerate(parsed_items):
+            src = Path(item.source_path).expanduser().resolve()
+            if not src.exists():
+                item_states.append(
+                    {
+                        "item_id": item.item_id,
+                        "status": "error",
+                        "error": f"Source archival photo not found: {src}",
+                        "outputs": [],
+                        "candidate_slots": [],
+                    }
+                )
+                continue
+
+            meta_src = Path(item.original_metadata_source).expanduser().resolve() if item.original_metadata_source else src
+            dest_dir = Path(item.output_dir).expanduser().resolve() if item.output_dir else meta_src.parent
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            _, orig_stem = resolve_root_original_source(meta_src, dest_dir)
+            ext = "tif" if item.output_format == "tif" else "jpg"
+            allocated_paths = allocate_derivative_output_paths(
+                dest_dir,
+                orig_stem,
+                ext=ext,
+                count=item.num_candidates,
+                reserved_paths=reserved_paths,
+            )
+
+            if item.mode == "outpaint_16x9":
+                era_clause = ""
+                if item.era_hint and item.era_hint.strip():
+                    assert_no_private_residence_pii(item.era_hint, context_label="era_hint")
+                    era_clause = f" Period & environment context: {item.era_hint.strip()}."
+                src_sha = sha256_file(src)
+                cand_slots: list[dict[str, Any]] = []
+                for c_idx in range(item.num_candidates):
+                    var_clause = f" Subtle background extension variation #{c_idx + 1}." if c_idx > 0 else ""
+                    prompt = (
+                        "Adapt and outpaint this photograph to a full widescreen 16:9 composition by naturally extending "
+                        "the surrounding environmental context on the sides (matching exact stone walls, sky, architecture, "
+                        "café tables, foliage, lighting direction, lens depth-of-field, and film grain). "
+                        "CRITICAL SUBJECT & FACE LOCK: Keep the entire central photograph, every human face, expression, "
+                        "posture, clothing, and foreground geometry 100% untouched and uncropped."
+                        f"{era_clause}{var_clause}"
+                    )
+                    mode_token = "outpaint_16x9" if c_idx == 0 else f"outpaint_16x9#v{c_idx + 1}"
+                    cache_key = compute_restore_cache_key(
+                        source_file_sha256=src_sha,
+                        mode=mode_token,
+                        prompt=prompt,
+                        aspect_ratio="16:9",
+                        resolution="3840x2160",
+                        model_id=eff_model,
+                    )
+                    req_key = f"item_{item_idx}_cand_{c_idx}"
+                    cached_png = eff_cache_dir / f"{cache_key}.png"
+                    slot = {
+                        "req_key": req_key,
+                        "cache_key": cache_key,
+                        "cached_png": cached_png,
+                        "out_file": allocated_paths[c_idx],
+                        "meta_src": meta_src,
+                        "is_outpaint": True,
+                        "out_dims": (3840, 2160),
+                        "output_format": item.output_format,
+                        "apply_archive_badge": False,
+                        "archive_badge_label": item.archive_badge_label,
+                        "mode": item.mode,
+                        "gen_im": None,
+                        "error": None,
+                    }
+                    if cached_png.exists() and cached_png.stat().st_size > 0:
+                        with Image.open(cached_png) as cim:
+                            cim.load()
+                            slot["gen_im"] = cim.copy()
+                        cache_hits += 1
+                    else:
+                        pending_tasks.append(
+                            {
+                                "slot": slot,
+                                "jsonl_row": _build_batch_jsonl_line(
+                                    req_key=req_key,
+                                    prompt=prompt,
+                                    source_image_path=src,
+                                    reference_image_paths=[],
+                                    aspect_ratio="16:9",
+                                    api_image_size="4K",
+                                    thinking_level=item.thinking_level,
+                                    ref_b64_cache=ref_b64_cache,
+                                ),
+                            }
+                        )
+                    cand_slots.append(slot)
+                item_states.append(
+                    {
+                        "item_id": item.item_id,
+                        "status": "pending",
+                        "error": None,
+                        "outputs": [],
+                        "candidate_slots": cand_slots,
+                    }
+                )
+                continue
+
+            # Standard archival restore / colorize modes
+            resolved_refs: list[Path] = []
+            if item.reference_image_paths and item.mode in ("restore_and_colorize", "colorize_only"):
+                seen_refs: set[Path] = set()
+                for rp in item.reference_image_paths:
+                    cand = Path(rp).expanduser().resolve()
+                    if cand.is_file() and cand != src and cand != meta_src and cand not in seen_refs:
+                        seen_refs.add(cand)
+                        resolved_refs.append(cand)
+                    if len(resolved_refs) >= 3:
+                        break
+
+            with Image.open(src) as raw_im:
+                upright = ImageOps.exif_transpose(raw_im).convert("RGB")
+                src_w, src_h = upright.size
+
+            padded_im, aspect_label, pad_dims, crop_fracs = pad_image_for_exact_aspect(upright)
+            has_padding = pad_dims != (src_w, src_h)
+            out_dims = compute_target_dimensions(src_w, src_h, item.target_resolution)
+            api_size = select_api_image_size(out_dims, item.target_resolution)
+            cache_res_mode = (
+                "match_source"
+                if (item.target_resolution == "match_source_2k_cap" and max(out_dims) <= 2560)
+                else item.target_resolution
+            )
+            res_token = f"{cache_res_mode}:{out_dims[0]}x{out_dims[1]}:pad{pad_dims[0]}x{pad_dims[1]}"
+            src_sha = sha256_file(src)
+            if resolved_refs:
+                ref_digest = ",".join(sha256_file(r)[:16] for r in resolved_refs)
+                src_sha = f"{src_sha}|refs:{ref_digest}"
+
+            api_input_path = src
+            if has_padding:
+                api_input_path = tmp_work_dir / f"pad_{item_idx}_{src.stem}.png"
+                padded_im.save(api_input_path, "PNG", compress_level=1)
+
+            cand_slots = []
+            for c_idx in range(item.num_candidates):
+                prompt = build_restoration_prompt(
+                    item.mode,
+                    era_hint=item.era_hint,
+                    candidate_index=c_idx,
+                    has_aspect_padding=has_padding,
+                    has_reference_images=bool(resolved_refs),
+                )
+                mode_token = f"{item.mode}_v2pad" if c_idx == 0 else f"{item.mode}_v2pad#v{c_idx + 1}"
+                cache_key = compute_restore_cache_key(
+                    source_file_sha256=src_sha,
+                    mode=mode_token,
+                    prompt=prompt,
+                    aspect_ratio=aspect_label,
+                    resolution=res_token,
+                    model_id=eff_model,
+                )
+                req_key = f"item_{item_idx}_cand_{c_idx}"
+                cached_png = eff_cache_dir / f"{cache_key}.png"
+                slot = {
+                    "req_key": req_key,
+                    "cache_key": cache_key,
+                    "cached_png": cached_png,
+                    "out_file": allocated_paths[c_idx],
+                    "meta_src": meta_src,
+                    "is_outpaint": False,
+                    "pad_dims": pad_dims,
+                    "crop_fracs": crop_fracs,
+                    "out_dims": out_dims,
+                    "output_format": item.output_format,
+                    "apply_archive_badge": item.apply_archive_badge,
+                    "archive_badge_label": item.archive_badge_label,
+                    "mode": item.mode,
+                    "gen_im": None,
+                    "error": None,
+                }
+                if cached_png.exists() and cached_png.stat().st_size > 0:
+                    with Image.open(cached_png) as cim:
+                        cim.load()
+                        slot["gen_im"] = cim.copy()
+                    cache_hits += 1
+                else:
+                    pending_tasks.append(
+                        {
+                            "slot": slot,
+                            "jsonl_row": _build_batch_jsonl_line(
+                                req_key=req_key,
+                                prompt=prompt,
+                                source_image_path=api_input_path,
+                                reference_image_paths=resolved_refs,
+                                aspect_ratio=aspect_label,
+                                api_image_size=api_size,
+                                thinking_level=item.thinking_level,
+                                ref_b64_cache=ref_b64_cache,
+                            ),
+                        }
+                    )
+                cand_slots.append(slot)
+
+            item_states.append(
+                {
+                    "item_id": item.item_id,
+                    "status": "pending",
+                    "error": None,
+                    "outputs": [],
+                    "candidate_slots": cand_slots,
+                }
+            )
+
+        # 2. Submit uncached requests via Gemini Batch API in chunks
+        was_canceled = False
+        if pending_tasks:
+            active_client = client if client is not None else create_nb3_client()
+            chunk_size = max(1, int(max_requests_per_job))
+            chunks = [pending_tasks[i : i + chunk_size] for i in range(0, len(pending_tasks), chunk_size)]
+            terminal_states = {
+                "JOB_STATE_SUCCEEDED",
+                "JOB_STATE_FAILED",
+                "JOB_STATE_CANCELLED",
+                "JOB_STATE_EXPIRED",
+            }
+
+            for chunk_idx, chunk in enumerate(chunks):
+                if cancel_path is not None and cancel_path.exists():
+                    was_canceled = True
+                    break
+
+                chunk_label = f" (chunk {chunk_idx + 1}/{len(chunks)})" if len(chunks) > 1 else ""
+                jsonl_file = tmp_work_dir / f"batch_requests_{chunk_idx}.jsonl"
+                with jsonl_file.open("w", encoding="utf-8") as jf:
+                    for task in chunk:
+                        jf.write(json.dumps(task["jsonl_row"], ensure_ascii=False) + "\n")
+
+                slot_by_key = {task["slot"]["req_key"]: task["slot"] for task in chunk}
+                uploaded_file: Any = None
+                batch_job: Any = None
+                t_start = time.monotonic()
+
+                try:
+                    _emit_status(
+                        "UPLOADING",
+                        f"AGVS Batch API (50% off): Uploading {len(chunk)} request(s){chunk_label}...",
+                        submitted_requests=len(pending_tasks),
+                        cache_hits=cache_hits,
+                    )
+                    upload_cfg = (
+                        types.UploadFileConfig(display_name=f"agvs-restore-batch-{chunk_idx}", mime_type="jsonl")
+                        if (types is not None and hasattr(types, "UploadFileConfig"))
+                        else {"display_name": f"agvs-restore-batch-{chunk_idx}", "mime_type": "jsonl"}
+                    )
+                    uploaded_file = active_client.files.upload(file=str(jsonl_file), config=upload_cfg)
+                    batch_job = active_client.batches.create(
+                        model=eff_model,
+                        src=uploaded_file.name,
+                        config={"display_name": f"agvs-restore-batch-{chunk_idx}"},
+                    )
+                    job_name = batch_job.name
+                    state_name = getattr(batch_job.state, "name", str(batch_job.state))
+
+                    while state_name not in terminal_states:
+                        if cancel_path is not None and cancel_path.exists():
+                            was_canceled = True
+                            try:
+                                active_client.batches.cancel(name=job_name)
+                            except Exception:
+                                pass
+                            break
+
+                        elapsed_s = int(round(time.monotonic() - t_start))
+                        mins, secs = divmod(elapsed_s, 60)
+                        elapsed_str = f"{mins}m {secs:02d}s" if mins > 0 else f"{secs}s"
+                        short_state = state_name.replace("JOB_STATE_", "")
+                        _emit_status(
+                            state_name,
+                            f"AGVS Batch API (50% off): {len(chunk)} photo(s){chunk_label} — {short_state} ({elapsed_str} elapsed)...",
+                            job_name=job_name,
+                            elapsed_s=elapsed_s,
+                            submitted_requests=len(pending_tasks),
+                            cache_hits=cache_hits,
+                        )
+                        time.sleep(max(0.01, float(poll_interval_s)))
+                        batch_job = active_client.batches.get(name=job_name)
+                        state_name = getattr(batch_job.state, "name", str(batch_job.state))
+
+                    if was_canceled:
+                        for slot in slot_by_key.values():
+                            slot["error"] = "Canceled by user"
+                        break
+
+                    if state_name == "JOB_STATE_SUCCEEDED":
+                        dest = getattr(batch_job, "dest", None)
+                        result_file_name = getattr(dest, "file_name", None) if dest is not None else None
+                        inlined_resps = getattr(dest, "inlined_responses", None) if dest is not None else None
+
+                        if result_file_name:
+                            _emit_status(
+                                "DOWNLOADING",
+                                f"AGVS Batch API (50% off): Downloading {len(chunk)} restored image(s){chunk_label}...",
+                            )
+                            raw_bytes = active_client.files.download(file=result_file_name)
+                            raw_text = raw_bytes.decode("utf-8") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+                            for line in raw_text.splitlines():
+                                stripped = line.strip()
+                                if not stripped:
+                                    continue
+                                row = json.loads(stripped)
+                                r_key = str(row.get("key") or "")
+                                target_slot = slot_by_key.get(r_key)
+                                if target_slot is None:
+                                    continue
+                                pil_im, err_msg = _extract_image_or_error_from_batch_entry(row)
+                                if pil_im is not None:
+                                    tmp_png = eff_cache_dir / f".tmp_{target_slot['cache_key']}.png"
+                                    pil_im.save(tmp_png, "PNG", compress_level=1)
+                                    tmp_png.replace(target_slot["cached_png"])
+                                    target_slot["gen_im"] = pil_im
+                                else:
+                                    target_slot["error"] = err_msg or "Unknown batch item failure"
+                        elif inlined_resps:
+                            ordered_slots = [task["slot"] for task in chunk]
+                            for idx_r, inline_r in enumerate(inlined_resps):
+                                if idx_r >= len(ordered_slots):
+                                    break
+                                target_slot = ordered_slots[idx_r]
+                                resp_obj = getattr(inline_r, "response", None)
+                                err_obj = getattr(inline_r, "error", None)
+                                if resp_obj is not None:
+                                    pil_im = _extract_image_from_generate_content(resp_obj)
+                                    if pil_im is not None:
+                                        tmp_png = eff_cache_dir / f".tmp_{target_slot['cache_key']}.png"
+                                        pil_im.save(tmp_png, "PNG", compress_level=1)
+                                        tmp_png.replace(target_slot["cached_png"])
+                                        target_slot["gen_im"] = pil_im
+                                    else:
+                                        target_slot["error"] = "No image part in inline batch response"
+                                else:
+                                    target_slot["error"] = str(err_obj or "Empty inline batch response")
+
+                        for slot in slot_by_key.values():
+                            if slot["gen_im"] is None and not slot["error"]:
+                                slot["error"] = "Missing response entry in Batch API output file"
+                    else:
+                        job_err = getattr(batch_job, "error", None) or f"Batch job ended in state {state_name}"
+                        for slot in slot_by_key.values():
+                            slot["error"] = str(job_err)
+                finally:
+                    if uploaded_file is not None and getattr(uploaded_file, "name", None):
+                        try:
+                            active_client.files.delete(name=uploaded_file.name)
+                        except Exception:
+                            pass
+                    if batch_job is not None and getattr(batch_job, "name", None) and not was_canceled:
+                        try:
+                            active_client.batches.delete(name=batch_job.name)
+                        except Exception:
+                            pass
+
+        # 3. Post-process unpadding, stamps, JPEG/TIFF output formatting, and EXIF/IPTC lineage
+        all_outputs: list[str] = []
+        item_results: list[dict[str, Any]] = []
+        succeeded_count = 0
+        failed_count = 0
+
+        _emit_status(
+            "FINALIZING",
+            f"AGVS Batch API: Saving & embedding EXIF/IPTC metadata for {len(parsed_items)} photo(s)...",
+        )
+
+        for st in item_states:
+            if st["status"] == "error":
+                failed_count += 1
+                item_results.append(
+                    {
+                        "item_id": st["item_id"],
+                        "status": "error",
+                        "error": st["error"],
+                        "outputs": [],
+                    }
+                )
+                continue
+
+            saved_paths: list[str] = []
+            slot_errors: list[str] = []
+            for slot in st["candidate_slots"]:
+                gen_im = slot["gen_im"]
+                if gen_im is None:
+                    slot_errors.append(str(slot["error"] or "No output generated"))
+                    continue
+
+                out_file = Path(slot["out_file"])
+                if slot["is_outpaint"]:
+                    _save_formatted_output(
+                        gen_im,
+                        out_file,
+                        target_dims=(3840, 2160),
+                        output_format=slot["output_format"],
+                    )
+                else:
+                    restored_exact = unpad_restored_image(
+                        gen_im,
+                        slot["pad_dims"],
+                        slot["crop_fracs"],
+                        slot["out_dims"],
+                    )
+                    if slot["apply_archive_badge"] and slot["mode"] in ("restore_and_colorize", "colorize_only"):
+                        stamped = composite_vintage_corner_stamp(
+                            restored_exact,
+                            label=slot["archive_badge_label"],
+                            position="top_right",
+                            accent_color=COLOR_FOREST_GREEN,
+                        )
+                        assert isinstance(stamped, Image.Image)
+                        _save_formatted_output(
+                            stamped,
+                            out_file,
+                            target_dims=slot["out_dims"],
+                            output_format=slot["output_format"],
+                            allow_center_crop=False,
+                        )
+                    else:
+                        _save_formatted_output(
+                            restored_exact,
+                            out_file,
+                            target_dims=slot["out_dims"],
+                            output_format=slot["output_format"],
+                            allow_center_crop=False,
+                        )
+                copy_archival_exif_metadata(slot["meta_src"], out_file)
+                saved_paths.append(str(out_file))
+                all_outputs.append(str(out_file))
+
+            if saved_paths:
+                succeeded_count += 1
+                item_results.append(
+                    {
+                        "item_id": st["item_id"],
+                        "status": "ok",
+                        "error": "; ".join(slot_errors) if slot_errors else None,
+                        "outputs": saved_paths,
+                    }
+                )
+            else:
+                failed_count += 1
+                item_results.append(
+                    {
+                        "item_id": st["item_id"],
+                        "status": "canceled" if was_canceled else "error",
+                        "error": "; ".join(slot_errors) if slot_errors else ("Canceled by user" if was_canceled else "Failed"),
+                        "outputs": [],
+                    }
+                )
+
+        overall_status = "canceled" if was_canceled else ("ok" if (succeeded_count > 0 or failed_count == 0) else "error")
+        return {
+            "status": overall_status,
+            "batch_api": True,
+            "model_id": eff_model,
+            "canceled": was_canceled,
+            "total_items": len(parsed_items),
+            "succeeded_items": succeeded_count,
+            "failed_items": failed_count,
+            "cache_hits": cache_hits,
+            "submitted_requests": len(pending_tasks),
+            "outputs": all_outputs,
+            "items": item_results,
+            "error": item_results[0]["error"] if (overall_status == "error" and item_results) else None,
+        }
 
 
 # ---------------------------------------------------------------------------

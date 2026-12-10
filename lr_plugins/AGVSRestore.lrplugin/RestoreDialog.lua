@@ -29,6 +29,8 @@ function RestoreDialog.present(selectedPhotos, batchStats)
         props.matchFolderWardrobe = (prefs.matchFolderWardrobe == nil) and true or prefs.matchFolderWardrobe
         local defaultSkip = (count > 1) and ((prefs.skipAlreadyProcessed == nil) and true or prefs.skipAlreadyProcessed) or false
         props.skipAlreadyProcessed = defaultSkip
+        local defaultBatchApi = (count > 1) and ((prefs.useBatchApi == nil) and false or prefs.useBatchApi) or false
+        props.useBatchApi = defaultBatchApi
 
         local f = LrView.osFactory()
         local selectionSummary
@@ -161,9 +163,11 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                 },
                 f:popup_menu {
                     value = LrView.bind("targetResolution"),
-                    width = 270,
+                    width = 410,
                     items = {
-                        { title = "Match Source Scan Dimensions (Exact 1:1)", value = "match_source" },
+                        { title = "Match Source Scan (Smart 1K / 2K / 4K API Tier)", value = "match_source" },
+                        { title = "Match Source Scan — Cap API at 2K (Best Print Cost/Quality)", value = "match_source_2k_cap" },
+                        { title = "1K Economy (1024px long edge — lowest token cost)", value = "1K" },
                         { title = "2K Proportional (2048px long edge)", value = "2K" },
                         { title = "4K Master (3840px long edge)", value = "4K" },
                     },
@@ -219,6 +223,11 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                 value = LrView.bind("skipAlreadyProcessed"),
                 enabled = (count > 1 and alreadyProcessedCount > 0),
             },
+
+            f:checkbox {
+                title = "Use Gemini Batch API — 50% token discount (parallel async queue, ~2–10 min turnaround for bulk folders)",
+                value = LrView.bind("useBatchApi"),
+            },
         }
 
         local runLabel = "Restore Photo"
@@ -259,6 +268,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
             prefs.matchFolderWardrobe = props.matchFolderWardrobe
             if count > 1 then
                 prefs.skipAlreadyProcessed = props.skipAlreadyProcessed
+                prefs.useBatchApi = props.useBatchApi
             end
 
             resultOptions = {
@@ -273,6 +283,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                 hideOriginalInSmartFolders = props.hideOriginalInSmartFolders and true or false,
                 matchFolderWardrobe = props.matchFolderWardrobe and true or false,
                 skipAlreadyProcessed = (count > 1 and props.skipAlreadyProcessed) and true or false,
+                useBatchApi = props.useBatchApi and true or false,
             }
         end
     end)

@@ -30,11 +30,13 @@ from agvs_core.config import (
     store_gemini_api_key_in_keychain,
 )
 from agvs_core.photo_restore import (
+    BatchRestoreItem,
     find_lightroom_restored_sibling,
     generate_vintage_story_illustration,
     outpaint_still_to_16x9,
     render_living_parallax_clip,
     restore_archival_photo,
+    restore_archival_photos_batch,
     validate_thinking_level,
 )
 
@@ -159,6 +161,33 @@ def _slugify(text: str, max_len: int = 36) -> str:
 
 def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]:
     validate_thinking_level(args.thinking_level)
+
+    manifest_arg = getattr(args, "batch_manifest", None)
+    if manifest_arg:
+        manifest_path = Path(manifest_arg).expanduser().resolve()
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Batch manifest JSON not found: {manifest_path}")
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_items = raw_manifest["items"] if isinstance(raw_manifest, dict) else raw_manifest
+        if not isinstance(manifest_items, list):
+            raise ValueError("Batch manifest must be a JSON list of items or {'items': [...]}")
+
+        def _cli_progress(info: dict[str, Any]) -> None:
+            if not args.json:
+                print(info.get("caption") or info.get("state", ""), flush=True)
+
+        return restore_archival_photos_batch(
+            manifest_items,
+            client=client,
+            poll_interval_s=float(getattr(args, "poll_interval", 5.0) or 5.0),
+            status_file=getattr(args, "status_file", None),
+            cancel_flag_file=getattr(args, "cancel_flag_file", None),
+            progress_callback=None if args.json else _cli_progress,
+        )
+
+    if not getattr(args, "input", None):
+        raise ValueError("Either --input or --batch-manifest is required for 'agvs-restore restore'.")
+
     in_path = Path(args.input).expanduser().resolve()
     if not in_path.exists():
         raise FileNotFoundError(f"Input path does not exist: {in_path}")
@@ -172,6 +201,8 @@ def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]
         all_stems = {p.stem.casefold() for p in raw_imgs}
         targets = [p for p in raw_imgs if not _is_batch_derivative(p.stem, all_stems)]
     else:
+        raw_imgs = []
+        all_stems = set()
         targets = [in_path]
 
     if not targets:
@@ -190,6 +221,89 @@ def _cmd_restore(args: argparse.Namespace, client: Any = None) -> dict[str, Any]
                 existing_sib = find_lightroom_restored_sibling(orig_cand, kind="color")
                 if existing_sib is not None and existing_sib not in rolling_batch_refs:
                     rolling_batch_refs.append(existing_sib)
+
+    if getattr(args, "batch_api", False):
+        if args.mode == "living_parallax":
+            raise ValueError("--batch-api is supported for still-image modes only, not 'living_parallax'.")
+
+        seed_outputs: list[str] = []
+        remaining_targets = list(targets)
+        if (
+            in_path.is_dir()
+            and len(remaining_targets) > 1
+            and not getattr(args, "no_batch_continuity", False)
+            and not explicit_refs
+            and not rolling_batch_refs
+            and args.mode in ("restore_and_colorize", "colorize_only")
+        ):
+            # Restore 1 fast seed anchor first so the remaining folder batch shares event/wardrobe palette
+            seed_src = remaining_targets.pop(0)
+            seed_out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else seed_src.parent
+            seed_paths = restore_archival_photo(
+                seed_src,
+                output_dir=seed_out_dir,
+                mode=args.mode,
+                era_hint=args.era_hint,
+                num_candidates=args.candidates,
+                target_resolution=args.resolution,
+                output_format=args.format,
+                thinking_level=args.thinking_level,
+                original_metadata_source=seed_src,
+                apply_archive_badge=args.archive_badge,
+                client=client,
+            )
+            if seed_paths:
+                rolling_batch_refs.append(Path(seed_paths[0]))
+                seed_outputs.extend(str(p) for p in seed_paths)
+                if not args.json:
+                    print(f"[Anchor 1/{len(targets)}] {seed_src.name} -> {', '.join(Path(p).name for p in seed_paths)}")
+
+        active_refs_str = [str(p) for p in (explicit_refs if explicit_refs else rolling_batch_refs[-2:])]
+        batch_items: list[BatchRestoreItem] = []
+        for idx, src_file in enumerate(remaining_targets):
+            orig_meta = (
+                Path(args.original_source).expanduser().resolve()
+                if (args.original_source and len(targets) == 1)
+                else src_file
+            )
+            out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else orig_meta.parent
+            batch_items.append(
+                BatchRestoreItem(
+                    item_id=str(idx),
+                    source_path=str(src_file),
+                    original_metadata_source=str(orig_meta),
+                    output_dir=str(out_dir),
+                    mode=args.mode,
+                    era_hint=args.era_hint,
+                    num_candidates=args.candidates,
+                    target_resolution=args.resolution,
+                    output_format=args.format,
+                    thinking_level=args.thinking_level,
+                    reference_image_paths=active_refs_str,
+                    apply_archive_badge=bool(args.archive_badge),
+                )
+            )
+
+        def _folder_progress(info: dict[str, Any]) -> None:
+            if not args.json:
+                print(info.get("caption") or info.get("state", ""), flush=True)
+
+        batch_res = restore_archival_photos_batch(
+            batch_items,
+            client=client,
+            poll_interval_s=float(getattr(args, "poll_interval", 5.0) or 5.0),
+            status_file=getattr(args, "status_file", None),
+            cancel_flag_file=getattr(args, "cancel_flag_file", None),
+            progress_callback=None if args.json else _folder_progress,
+        )
+        combined_outputs = seed_outputs + list(batch_res.get("outputs") or [])
+        return {
+            **batch_res,
+            "mode": args.mode,
+            "input_count": len(targets),
+            "count": len(combined_outputs),
+            "outputs": combined_outputs,
+        }
 
     all_outputs: list[str] = []
     for idx, src_file in enumerate(targets):
@@ -320,7 +434,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_res = sub.add_parser("restore", help="Restore/colorize/outpaint archival photo(s)")
-    p_res.add_argument("--input", required=True, help="Input photo file or batch directory")
+    p_res.add_argument("--input", help="Input photo file or batch directory")
+    p_res.add_argument("--batch-manifest", help="JSON manifest file of BatchRestoreItem entries (50%%-off Batch API)")
+    p_res.add_argument(
+        "--batch-api",
+        action="store_true",
+        help="Use async Gemini Batch API (50%% token cost discount) for bulk image restoration",
+    )
+    p_res.add_argument("--status-file", help="Optional JSON file path for live Batch API status updates")
+    p_res.add_argument("--cancel-flag-file", help="Optional flag file path that triggers clean Batch API cancellation")
+    p_res.add_argument("--poll-interval", type=float, default=5.0, help="Batch API poll interval in seconds")
     p_res.add_argument("--original-source", help="Original catalog photo path for EXIF & naming stem")
     p_res.add_argument("--output-dir", help="Destination directory (defaults to original photo's folder)")
     p_res.add_argument(
@@ -341,7 +464,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--era-hint", help="Optional era/subject context (e.g. '1983 university students')")
     p_res.add_argument("--candidates", type=int, default=1, choices=[1, 2, 3])
     p_res.add_argument("--format", default="jpg", choices=["jpg", "tif"])
-    p_res.add_argument("--resolution", default="match_source", choices=["match_source", "2K", "4K"])
+    p_res.add_argument(
+        "--resolution",
+        default="match_source",
+        choices=["match_source", "match_source_2k_cap", "1K", "2K", "4K"],
+    )
     p_res.add_argument("--thinking-level", default="minimal")
     p_res.add_argument("--duration", type=float, default=4.5, help="Duration in seconds for living_parallax")
     p_res.add_argument("--archive-badge", action="store_true", help="Composite subtle ARCHIVE · COLORIZED badge")

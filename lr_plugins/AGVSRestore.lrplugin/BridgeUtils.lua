@@ -178,6 +178,83 @@ parseValue = function(str, idx)
     error("Unexpected JSON token at position " .. tostring(idx))
 end
 
+local function escapeJsonString(s)
+    local replacements = {
+        ['\\'] = '\\\\',
+        ['"'] = '\\"',
+        ['\b'] = '\\b',
+        ['\f'] = '\\f',
+        ['\n'] = '\\n',
+        ['\r'] = '\\r',
+        ['\t'] = '\\t',
+    }
+    return '"' .. tostring(s):gsub('[%z\1-\31\\"]', function(c)
+        return replacements[c] or string.format('\\u%04x', string.byte(c))
+    end) .. '"'
+end
+
+local function isJsonArray(tbl)
+    local maxIdx = 0
+    local count = 0
+    for k, _ in pairs(tbl) do
+        if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+            return false, 0
+        end
+        if k > maxIdx then
+            maxIdx = k
+        end
+        count = count + 1
+    end
+    if maxIdx ~= count then
+        return false, 0
+    end
+    return true, maxIdx
+end
+
+function BridgeUtils.encodeJson(val)
+    local t = type(val)
+    if val == nil then
+        return "null"
+    elseif t == "boolean" then
+        return val and "true" or "false"
+    elseif t == "number" then
+        if val ~= val or val == math.huge or val == -math.huge then
+            return "null"
+        end
+        return tostring(val)
+    elseif t == "string" then
+        return escapeJsonString(val)
+    elseif t == "table" then
+        local isArr, len = isJsonArray(val)
+        if isArr then
+            local parts = {}
+            for i = 1, len do
+                parts[i] = BridgeUtils.encodeJson(val[i])
+            end
+            return "[" .. table.concat(parts, ",") .. "]"
+        else
+            local parts = {}
+            for k, v in pairs(val) do
+                if type(k) == "string" and v ~= nil then
+                    parts[#parts + 1] = escapeJsonString(k) .. ":" .. BridgeUtils.encodeJson(v)
+                end
+            end
+            return "{" .. table.concat(parts, ",") .. "}"
+        end
+    end
+    return "null"
+end
+
+function BridgeUtils.writeFile(filePath, content)
+    local fh, err = io.open(filePath, "wb")
+    if not fh then
+        return false, tostring(err or "Unable to open file for writing")
+    end
+    fh:write(tostring(content or ""))
+    fh:close()
+    return true, nil
+end
+
 function BridgeUtils.decodeJson(text)
     if type(text) ~= "string" then
         return nil, "Empty JSON payload"
@@ -301,7 +378,7 @@ function BridgeUtils.runCliJson(argsList)
         return parsed, detail
     end
     if not parsed then
-        return nil, "Failed to parse agvs-nb3 JSON output: " .. tostring(jsonErr) .. " (" .. tostring(stderrText) .. ")"
+        return nil, "Failed to parse agvs-restore JSON output: " .. tostring(jsonErr) .. " (" .. tostring(stderrText) .. ")"
     end
     return parsed, nil
 end

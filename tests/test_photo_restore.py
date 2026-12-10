@@ -22,12 +22,15 @@ from agvs_core.photo_restore import (
     NB3RequestConfig,
     allocate_derivative_output_paths,
     compute_restore_cache_key,
+    compute_target_dimensions,
     copy_archival_exif_metadata,
     find_lightroom_restored_sibling,
     generate_vintage_story_illustration,
     outpaint_still_to_16x9,
     pad_image_for_exact_aspect,
     restore_archival_photo,
+    restore_archival_photos_batch,
+    select_api_image_size,
     unpad_restored_image,
     validate_thinking_level,
 )
@@ -583,3 +586,280 @@ def test_multi_photo_wardrobe_continuity_reference_images_and_cache_isolation(
     )
     assert len(img_blocks) == 2
     assert "MULTI-PHOTO EVENT & WARDROBE COLOR CONTINUITY" in text_blocks
+
+
+def test_smart_1k_2k_4k_api_resolution_tiering_and_2k_cap_cache_sharing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+
+    # 1. Pure tier selection matrix
+    assert select_api_image_size((703, 908), "match_source") == "1K"
+    assert select_api_image_size((1280, 960), "match_source") == "1K"
+    assert select_api_image_size((1281, 960), "match_source") == "2K"
+    assert select_api_image_size((2200, 1650), "match_source") == "2K"
+    assert select_api_image_size((2560, 1920), "match_source") == "2K"
+    assert select_api_image_size((2561, 1920), "match_source") == "4K"
+
+    # 2K-capped match_source keeps 1:1 dimensions but never bills 4K even on 3600px flatbed scans
+    assert select_api_image_size((900, 700), "match_source_2k_cap") == "1K"
+    assert select_api_image_size((3600, 2700), "match_source_2k_cap") == "2K"
+    assert compute_target_dimensions(3600, 2700, "match_source_2k_cap") == (3600, 2700)
+    assert compute_target_dimensions(2000, 1500, "1K") == (1024, 768)
+    assert select_api_image_size((1024, 768), "1K") == "1K"
+
+    # 2. End-to-end call verification & cache sharing between match_source and match_source_2k_cap (<=2560px)
+    small_scan = _make_sample_jpg(tmp_path / "7503-small.jpg", size=(703, 908))
+    cache_dir = tmp_path / "tier_cache"
+    mock_client = _MockGenAIClient(size=(896, 1200))
+
+    out_a = restore_archival_photo(
+        small_scan,
+        output_dir=tmp_path / "out_a",
+        target_resolution="match_source",
+        thinking_level="minimal",
+        client=mock_client,
+        cache_dir=cache_dir,
+    )
+    assert mock_client.call_count == 1
+    assert mock_client.interactions.calls[0]["response_format"]["image_size"] == "1K"
+    with Image.open(out_a[0]) as im_a:
+        assert im_a.size == (703, 908)
+
+    # Re-running under match_source_2k_cap reuses the exact same SHA-256 cached restoration
+    out_b = restore_archival_photo(
+        small_scan,
+        output_dir=tmp_path / "out_b",
+        target_resolution="match_source_2k_cap",
+        thinking_level="minimal",
+        client=_NeverCallClient(),
+        cache_dir=cache_dir,
+    )
+    assert out_b[0].exists()
+    with Image.open(out_b[0]) as im_b:
+        assert im_b.size == (703, 908)
+
+
+class _MockBatchFilesAndJobsClient:
+    """Deterministic offline mock of `google-genai` Files API + Batch API (`files.upload`, `batches.create`, `files.download`)."""
+
+    def __init__(self, *, blocked_keys: set[str] | None = None, cancel_on_poll: Path | None = None) -> None:
+        self.blocked_keys = blocked_keys or set()
+        self.cancel_on_poll = cancel_on_poll
+        self.uploaded_jsonl_rows: list[dict[str, Any]] = []
+        self.deleted_files: list[str] = []
+        self.deleted_batches: list[str] = []
+        self.canceled_batches: list[str] = []
+        self._result_jsonl = ""
+        self._polls = 0
+        self._state = "JOB_STATE_PENDING"
+        self.files = self
+        self.batches = self
+
+    def upload(self, *, file: str, config: Any = None) -> Any:
+        rows = [json.loads(line) for line in Path(file).read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.uploaded_jsonl_rows.extend(rows)
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 240), (140, 170, 120)).save(buf, format="JPEG", quality=92)
+        b64_img = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        out_lines: list[str] = []
+        for r in rows:
+            k = r["key"]
+            if k in self.blocked_keys:
+                out_lines.append(
+                    json.dumps(
+                        {
+                            "key": k,
+                            "error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "prohibited_content"},
+                        }
+                    )
+                )
+            else:
+                out_lines.append(
+                    json.dumps(
+                        {
+                            "key": k,
+                            "response": {
+                                "candidates": [
+                                    {
+                                        "content": {
+                                            "parts": [
+                                                {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}}
+                                            ]
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                )
+        self._result_jsonl = "\n".join(out_lines) + "\n"
+        return SimpleNamespace(name="files/mock_input_123")
+
+    def create(self, *, model: str, src: str, config: Any = None) -> Any:
+        assert src == "files/mock_input_123"
+        self._polls = 0
+        self._state = "JOB_STATE_RUNNING"
+        return SimpleNamespace(name="batches/mock_job_456", state=SimpleNamespace(name=self._state), dest=None)
+
+    def get(self, *, name: str) -> Any:
+        self._polls += 1
+        if self.cancel_on_poll is not None:
+            self.cancel_on_poll.write_text("1", encoding="utf-8")
+            return SimpleNamespace(name=name, state=SimpleNamespace(name="JOB_STATE_RUNNING"), dest=None)
+        self._state = "JOB_STATE_SUCCEEDED"
+        return SimpleNamespace(
+            name=name,
+            state=SimpleNamespace(name=self._state),
+            dest=SimpleNamespace(file_name="files/batch_result_handle_long_id", inlined_responses=None),
+        )
+
+    def download(self, *, file: str) -> bytes:
+        assert file == "files/batch_result_handle_long_id"
+        return self._result_jsonl.encode("utf-8")
+
+    def cancel(self, *, name: str) -> None:
+        self.canceled_batches.append(name)
+
+    def delete(self, *, name: str) -> None:
+        if name.startswith("files/"):
+            self.deleted_files.append(name)
+        else:
+            self.deleted_batches.append(name)
+
+
+def test_gemini_batch_api_50pct_discount_pipeline_cache_isolation_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agvs_core.photo_restore.copy_archival_exif_metadata", lambda *_a, **_kw: True)
+    cache_dir = tmp_path / "batch_cache"
+    monkeypatch.setenv("AGVS_NB3_CACHE_DIR", str(cache_dir))
+
+    folder = tmp_path / "1985_era"
+    p1 = _make_sample_jpg(folder / "85oct-01.jpg", size=(800, 600), gray=100)
+    p2_blocked = _make_sample_jpg(folder / "85oct-02.jpg", size=(800, 600), gray=115)
+    p3 = _make_sample_jpg(folder / "85oct-03.jpg", size=(2200, 1650), gray=130)
+    ref_anchor = _make_sample_jpg(folder / "85oct-00-01.jpg", size=(400, 300), gray=75)
+
+    status_file = tmp_path / "batch_status.json"
+    batch_client = _MockBatchFilesAndJobsClient(blocked_keys={"item_1_cand_0"})
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "item_id": "id_1",
+                        "source_path": str(p1),
+                        "original_metadata_source": str(p1),
+                        "output_dir": str(folder),
+                        "mode": "restore_and_colorize",
+                        "target_resolution": "match_source",
+                        "thinking_level": "minimal",
+                        "reference_image_paths": [str(ref_anchor)],
+                    },
+                    {
+                        "item_id": "id_2",
+                        "source_path": str(p2_blocked),
+                        "original_metadata_source": str(p2_blocked),
+                        "output_dir": str(folder),
+                        "mode": "restore_and_colorize",
+                        "target_resolution": "match_source",
+                        "thinking_level": "minimal",
+                    },
+                    {
+                        "item_id": "id_3",
+                        "source_path": str(p3),
+                        "original_metadata_source": str(p3),
+                        "output_dir": str(folder),
+                        "mode": "restore_only",
+                        "target_resolution": "match_source",
+                        "thinking_level": "minimal",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out_buf)
+    rc = restore_cli_main(
+        [
+            "restore",
+            "--batch-manifest",
+            str(manifest_path),
+            "--status-file",
+            str(status_file),
+            "--poll-interval",
+            "0.01",
+            "--json",
+        ],
+        client=batch_client,
+    )
+    assert rc == 0
+    res = json.loads(out_buf.getvalue().strip())
+    assert res["status"] == "ok"
+    assert res["batch_api"] is True
+    assert res["succeeded_items"] == 2
+    assert res["failed_items"] == 1
+    assert len(batch_client.uploaded_jsonl_rows) == 3
+
+    # Verify smart tiering inside Batch API JSONL: 800x600 -> 1K, 2200x1650 -> 2K (NOT 4K!)
+    row0_cfg = batch_client.uploaded_jsonl_rows[0]["request"]["generationConfig"]
+    row2_cfg = batch_client.uploaded_jsonl_rows[2]["request"]["generationConfig"]
+    assert row0_cfg["imageConfig"]["imageSize"] == "1K"
+    assert row0_cfg["thinkingConfig"]["thinkingLevel"] == "MINIMAL"
+    assert row2_cfg["imageConfig"]["imageSize"] == "2K"
+
+    # Verify per-item isolation & cleanup
+    assert res["items"][0]["status"] == "ok"
+    assert Path(res["items"][0]["outputs"][0]).name == "85oct-01-01.jpg"
+    assert res["items"][1]["status"] == "error"
+    assert "prohibited_content" in (res["items"][1]["error"] or "")
+    assert res["items"][2]["status"] == "ok"
+    assert Path(res["items"][2]["outputs"][0]).name == "85oct-03-01.jpg"
+    with Image.open(res["items"][2]["outputs"][0]) as im3:
+        assert im3.size == (2200, 1650)
+    assert batch_client.deleted_files == ["files/mock_input_123"]
+    assert batch_client.deleted_batches == ["batches/mock_job_456"]
+    assert status_file.exists()
+
+    # Re-running the two succeeded items via Batch API hits the SHA-256 disk cache with ZERO new cloud calls
+    cached_res = restore_archival_photos_batch(
+        [
+            {
+                "item_id": "id_1_cached",
+                "source_path": str(p1),
+                "output_dir": str(tmp_path / "cached_out"),
+                "mode": "restore_and_colorize",
+                "target_resolution": "match_source",
+                "thinking_level": "minimal",
+                "reference_image_paths": [str(ref_anchor)],
+            }
+        ],
+        client=_NeverCallClient(),
+        cache_dir=cache_dir,
+    )
+    assert cached_res["status"] == "ok"
+    assert cached_res["cache_hits"] == 1
+    assert cached_res["submitted_requests"] == 0
+
+    # Verify clean user cancellation via cancel_flag_file
+    cancel_flag = tmp_path / "cancel.flag"
+    cancel_client = _MockBatchFilesAndJobsClient(cancel_on_poll=cancel_flag)
+    unprocessed_scan = _make_sample_jpg(tmp_path / "uncached_cancel.jpg", size=(640, 480), gray=80)
+    cancel_res = restore_archival_photos_batch(
+        [{"item_id": "c1", "source_path": str(unprocessed_scan), "output_dir": str(tmp_path / "cancel_out")}],
+        client=cancel_client,
+        cache_dir=cache_dir,
+        cancel_flag_file=cancel_flag,
+        poll_interval_s=0.01,
+    )
+    assert cancel_res["status"] == "canceled"
+    assert cancel_res["canceled"] is True
+    assert cancel_client.canceled_batches == ["batches/mock_job_456"]

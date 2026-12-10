@@ -106,11 +106,17 @@ Because Lightroom Classic is normally launched from Finder/Dock (which does not 
    - **Operation:** `Restore + Colorize (35mm Film)` | `Restore Only (Keep B&W)` | `Colorize Only` | `Outpaint to 16:9 4K Video Frame`
    - **Era / Context Hint:** e.g., `"1975 school friends"` or `"1982 university classmates"`
    - **Candidates:** `1`, `2`, or `3` variations
-   - **Output Format & Resolution:** `JPEG` or `16-bit TIFF`; `Match Source Dimensions` (default), `2K`, or `4K`
+   - **Output Format & Resolution (Smart `1K / 2K / 4K` API Cost Tiering):**
+     - `Match Source Scan (Smart 1K / 2K / 4K API Tier)` *(default)*: Preserves exact `1:1` scan pixel dimensions while automatically billing the cheapest sufficient API tier (`1K` for scans `<= 1280px`, `2K` for `1281..2560px`, and `4K` only above `2560px`).
+     - `Match Source Scan — Cap API at 2K (Best Print Cost/Quality)`: Preserves exact `1:1` pixel dimensions on disk while strictly capping API billing at `2K` even on high-DPI `3000–4800px` flatbed scans of soft paper prints.
+     - `1K Economy (1024px long edge)`, `2K Proportional (2048px)`, or `4K Master (3840px)`.
    - **Face & Detail Fidelity:**
-     - `Strict Optical Lock — Best Face & Proportion Fidelity (Default)` (`thinking_level="minimal"`)
-     - `Balanced Restoration` (`thinking_level="medium"`)
-     - `Deep Creative Reconstruction` (`thinking_level="high"`)
+     - `Strict Optical Lock — Best Face & Proportion Fidelity (Default)` (`thinking_level="minimal"` — lowest thinking token cost and strictest facial identity preservation)
+     - `Balanced Reconstruction` (`thinking_level="medium"`)
+     - `Deep Damage Repair` (`thinking_level="high"`)
+   - **50%-Off Gemini Batch API (`[ ] Use Gemini Batch API — 50% token discount`):**
+     - Submits multi-photo selections asynchronously via Google's Gemini Batch API (`client.batches.create` + JSONL Files API upload) at **50% off** standard token pricing (~2–10 min parallel turnaround).
+     - Preserves same-folder / same-person wardrobe color continuity by running unanchored seed photos first (interactively when `<= 3` anchors, or as Wave 1 Batch API when `>= 4` anchors) before submitting all remaining photos in parallel with their colorized references, updating Lightroom's top-left progress bar live and supporting clean `×` cancellation (`client.batches.cancel`).
    - **Stacking & Smart-Folder Options:**
      - `Stack restored photo ON TOP of original` (enabled by default; always anchors above the current Top-of-Stack so `-02` lands at Position `#1` above `-01` and the raw scan)
      - `Copy Rating, Pick, Caption, GPS, Keywords & Collections` (enabled by default)
@@ -158,6 +164,14 @@ Lightroom Classic's Smart Collection / Published Smart Folder engine has **no na
   --era-hint "1980s university classmates" \
   --resolution match_source \
   --thinking-level minimal
+
+# Bulk folder restoration at 50% token cost discount via Gemini Batch API + 2K API billing cap
+./.venv/bin/agvs-restore restore \
+  --input "/path/to/1985_folder" \
+  --mode restore_and_colorize \
+  --resolution match_source_2k_cap \
+  --thinking-level minimal \
+  --batch-api
 
 # Monochrome B&W physical scratch/dust restoration only
 ./.venv/bin/agvs-restore restore --input "/path/to/scan.jpg" --mode restore_only

@@ -718,108 +718,399 @@ LrTasks.startAsyncTask(function()
     end
 
     local progressScope = LrProgressScope {
-        title = "AGVS Archival Restore",
+        title = options.useBatchApi and "AGVS Batch Restore (50% Off)" or "AGVS Archival Restore",
     }
 
-    for i, selectedPhoto in ipairs(photosToProcess) do
-        if progressScope:isCanceled() then
-            break
-        end
+    local isColorizingOp = (options.operation == "restore_and_colorize" or options.operation == "colorize_only")
 
+    local function formatPhotoError(fileName, rawErr)
+        local text = tostring(rawErr or "No output generated")
+        local lowerErr = text:lower()
+        if lowerErr:find("prohibited_content", 1, true) or lowerErr:find("image_safety", 1, true) then
+            return fileName ..
+                ": Blocked by Google Cloud safety filter (non-configurable cloud false positive on family nursing/infant nudity — existing local stack/PS copy preserved)."
+        end
+        return fileName .. ": " .. text
+    end
+
+    local function registerContinuityOutput(sourcePhoto, sourceFolder, firstOutputPath)
+        if options.matchFolderWardrobe and isColorizingOp and firstOutputPath and firstOutputPath ~= "" then
+            local pool = getOrInitFolderContinuityPool(catalog, sourceFolder, continuityPools, folderCache)
+            local rootFile = resolveRootOriginalFilename(sourcePhoto)
+            local rootStem = (LrPathUtils.removeExtension(rootFile) or ""):lower()
+            pool.anchors[#pool.anchors + 1] = {
+                path = firstOutputPath,
+                rootStem = rootStem,
+                kwSet = extractCleanKeywordSet(sourcePhoto),
+                order = #pool.anchors + 1,
+            }
+        end
+    end
+
+    local function runInteractivePhoto(selectedPhoto, idxNum, totalNum, phasePrefix)
         local sourcePhoto = resolveUnderlyingOriginalScan(selectedPhoto, folderCache)
         local rawPath = sourcePhoto:getRawMetadata("path")
-        local fileName = sourcePhoto:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath or "") or tostring(i)
-        progressScope:setCaption(string.format("AGVS Restore: Processing photo %d of %d (%s)...", i, total, fileName))
-        progressScope:setPortionComplete(i - 1, total)
+        local fileName = sourcePhoto:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath or "") or tostring(idxNum)
+        local prefix = (phasePrefix and phasePrefix ~= "") and (phasePrefix .. " ") or ""
+        progressScope:setCaption(string.format("AGVS Restore: %sPhoto %d of %d (%s)...", prefix, idxNum, totalNum, fileName))
 
         if not rawPath or LrFileUtils.exists(rawPath) ~= "file" then
             errors[#errors + 1] = fileName .. ": Original file is offline or missing on disk."
-        else
-            local sourceFolder = LrPathUtils.parent(rawPath)
-            local tempExportDir = BridgeUtils.makeTempWorkDir()
-            local tempRenderedPath, exportErr = exportDevelopedIntermediate(sourcePhoto, tempExportDir, options.outputFormat)
-
-            if not tempRenderedPath then
-                errors[#errors + 1] = fileName .. ": " .. tostring(exportErr)
-            else
-                local cliArgs = {
-                    "restore",
-                    "--input", tempRenderedPath,
-                    "--original-source", rawPath,
-                    "--output-dir", sourceFolder,
-                    "--mode", options.operation,
-                    "--candidates", tostring(options.numCandidates),
-                    "--format", options.outputFormat,
-                    "--resolution", options.targetResolution,
-                    "--thinking-level", options.thinkingLevel or "minimal",
-                    "--json",
-                }
-                if options.eraHint and options.eraHint ~= "" then
-                    cliArgs[#cliArgs + 1] = "--era-hint"
-                    cliArgs[#cliArgs + 1] = options.eraHint
-                end
-                if options.matchFolderWardrobe and (options.operation == "restore_and_colorize" or options.operation == "colorize_only") then
-                    local refPaths = selectWardrobeReferencePaths(
-                        catalog,
-                        sourcePhoto,
-                        sourceFolder,
-                        continuityPools,
-                        folderCache,
-                        explicitSelectedColorPaths
-                    )
-                    for _, refPath in ipairs(refPaths) do
-                        cliArgs[#cliArgs + 1] = "--reference-image"
-                        cliArgs[#cliArgs + 1] = refPath
-                    end
-                end
-
-                local payload, cliErr = BridgeUtils.runCliJson(cliArgs)
-                if not payload or payload.status ~= "ok" or not payload.outputs or #payload.outputs == 0 then
-                    local rawErr = tostring(cliErr or (payload and payload.error) or "No output generated")
-                    local lowerErr = rawErr:lower()
-                    if lowerErr:find("prohibited_content", 1, true) or lowerErr:find("image_safety", 1, true) then
-                        errors[#errors + 1] = fileName ..
-                            ": Blocked by Google Cloud safety filter (non-configurable cloud false positive on family nursing/infant nudity — existing local stack/PS copy preserved)."
-                    else
-                        errors[#errors + 1] = fileName .. ": " .. rawErr
-                    end
-                else
-                    local okImport, countOrErr = LrTasks.pcall(function()
-                        return importAndCatalogOutputs(catalog, sourcePhoto, payload.outputs, options, activeCollectionEntries)
-                    end)
-                    if okImport then
-                        restoredPhotos = restoredPhotos + 1
-                        importedFiles = importedFiles + (tonumber(countOrErr) or 0)
-                        if options.matchFolderWardrobe and (options.operation == "restore_and_colorize" or options.operation == "colorize_only") then
-                            local pool = getOrInitFolderContinuityPool(catalog, sourceFolder, continuityPools, folderCache)
-                            local rootFile = resolveRootOriginalFilename(sourcePhoto)
-                            local rootStem = (LrPathUtils.removeExtension(rootFile) or ""):lower()
-                            pool.anchors[#pool.anchors + 1] = {
-                                path = payload.outputs[1],
-                                rootStem = rootStem,
-                                kwSet = extractCleanKeywordSet(sourcePhoto),
-                                order = #pool.anchors + 1,
-                            }
-                        end
-                    else
-                        errors[#errors + 1] = fileName .. ": Catalog stack/import failed (" .. tostring(countOrErr) .. ")"
-                    end
-                end
-
-                pcall(LrFileUtils.delete, tempRenderedPath)
-            end
-            pcall(LrFileUtils.delete, tempExportDir)
+            return
         end
 
-        progressScope:setPortionComplete(i, total)
+        local sourceFolder = LrPathUtils.parent(rawPath)
+        local tempExportDir = BridgeUtils.makeTempWorkDir()
+        local tempRenderedPath, exportErr = exportDevelopedIntermediate(sourcePhoto, tempExportDir, options.outputFormat)
+
+        if not tempRenderedPath then
+            errors[#errors + 1] = fileName .. ": " .. tostring(exportErr)
+        else
+            local cliArgs = {
+                "restore",
+                "--input", tempRenderedPath,
+                "--original-source", rawPath,
+                "--output-dir", sourceFolder,
+                "--mode", options.operation,
+                "--candidates", tostring(options.numCandidates),
+                "--format", options.outputFormat,
+                "--resolution", options.targetResolution,
+                "--thinking-level", options.thinkingLevel or "minimal",
+                "--json",
+            }
+            if options.eraHint and options.eraHint ~= "" then
+                cliArgs[#cliArgs + 1] = "--era-hint"
+                cliArgs[#cliArgs + 1] = options.eraHint
+            end
+            if options.matchFolderWardrobe and isColorizingOp then
+                local refPaths = selectWardrobeReferencePaths(
+                    catalog,
+                    sourcePhoto,
+                    sourceFolder,
+                    continuityPools,
+                    folderCache,
+                    explicitSelectedColorPaths
+                )
+                for _, refPath in ipairs(refPaths) do
+                    cliArgs[#cliArgs + 1] = "--reference-image"
+                    cliArgs[#cliArgs + 1] = refPath
+                end
+            end
+
+            local payload, cliErr = BridgeUtils.runCliJson(cliArgs)
+            if not payload or payload.status ~= "ok" or not payload.outputs or #payload.outputs == 0 then
+                local rawErr = tostring(cliErr or (payload and payload.error) or "No output generated")
+                errors[#errors + 1] = formatPhotoError(fileName, rawErr)
+            else
+                local okImport, countOrErr = LrTasks.pcall(function()
+                    return importAndCatalogOutputs(catalog, sourcePhoto, payload.outputs, options, activeCollectionEntries)
+                end)
+                if okImport then
+                    restoredPhotos = restoredPhotos + 1
+                    importedFiles = importedFiles + (tonumber(countOrErr) or 0)
+                    registerContinuityOutput(sourcePhoto, sourceFolder, payload.outputs[1])
+                else
+                    errors[#errors + 1] = fileName .. ": Catalog stack/import failed (" .. tostring(countOrErr) .. ")"
+                end
+            end
+
+            pcall(LrFileUtils.delete, tempRenderedPath)
+        end
+        pcall(LrFileUtils.delete, tempExportDir)
+    end
+
+    local function partitionContinuityWaves(photosList)
+        if not (options.matchFolderWardrobe and isColorizingOp) or #photosList <= 1 then
+            return photosList, {}
+        end
+
+        local folderCounts = {}
+        local folderAnchoredKw = {}
+        local folderBatchKwCounts = {}
+        local resolvedInfos = {}
+
+        for idx, selPhoto in ipairs(photosList) do
+            local srcPhoto = resolveUnderlyingOriginalScan(selPhoto, folderCache)
+            local rawPath = srcPhoto:getRawMetadata("path") or ""
+            local folder = (rawPath ~= "") and LrPathUtils.parent(rawPath) or ""
+            local kwSet = extractCleanKeywordSet(srcPhoto)
+            resolvedInfos[idx] = {
+                selectedPhoto = selPhoto,
+                sourcePhoto = srcPhoto,
+                folder = folder,
+                kwSet = kwSet,
+            }
+            if folder ~= "" then
+                folderCounts[folder] = (folderCounts[folder] or 0) + 1
+                if not folderAnchoredKw[folder] then
+                    local pool = getOrInitFolderContinuityPool(catalog, folder, continuityPools, folderCache)
+                    local anchored = {}
+                    for _, anc in ipairs(pool.anchors) do
+                        for kwName, _ in pairs(anc.kwSet) do
+                            if (pool.kwFreq[kwName] or 1) <= 6 then
+                                anchored[kwName] = true
+                            end
+                        end
+                    end
+                    folderAnchoredKw[folder] = anchored
+                    folderBatchKwCounts[folder] = {}
+                end
+                local pool = getOrInitFolderContinuityPool(catalog, folder, continuityPools, folderCache)
+                local bCounts = folderBatchKwCounts[folder]
+                for kwName, _ in pairs(kwSet) do
+                    if (pool.kwFreq[kwName] or 1) <= 6 then
+                        bCounts[kwName] = (bCounts[kwName] or 0) + 1
+                    end
+                end
+            end
+        end
+
+        local wave1 = {}
+        local wave2 = {}
+        local folderHasSeed = {}
+        for folder, _ in pairs(folderCounts) do
+            local pool = getOrInitFolderContinuityPool(catalog, folder, continuityPools, folderCache)
+            folderHasSeed[folder] = (#pool.anchors > 0)
+        end
+
+        for _, info in ipairs(resolvedInfos) do
+            local folder = info.folder
+            local needsAnchor = false
+            if folder ~= "" then
+                local pool = getOrInitFolderContinuityPool(catalog, folder, continuityPools, folderCache)
+                local anchored = folderAnchoredKw[folder]
+                local bCounts = folderBatchKwCounts[folder]
+                if not folderHasSeed[folder] and (folderCounts[folder] or 0) >= 2 then
+                    needsAnchor = true
+                end
+                for kwName, _ in pairs(info.kwSet) do
+                    if (pool.kwFreq[kwName] or 1) <= 6 and not anchored[kwName] and (bCounts[kwName] or 0) >= 2 then
+                        needsAnchor = true
+                    end
+                end
+                if needsAnchor then
+                    folderHasSeed[folder] = true
+                    for kwName, _ in pairs(info.kwSet) do
+                        if (pool.kwFreq[kwName] or 1) <= 6 then
+                            anchored[kwName] = true
+                        end
+                    end
+                end
+            end
+            if needsAnchor then
+                wave1[#wave1 + 1] = info.selectedPhoto
+            else
+                wave2[#wave2 + 1] = info.selectedPhoto
+            end
+        end
+
+        if #wave2 == 0 or #wave1 == 0 then
+            return photosList, {}
+        end
+        return wave1, wave2
+    end
+
+    local function runBatchApiWave(wavePhotos, waveLabel, completedOffset, grandTotal)
+        if #wavePhotos == 0 or progressScope:isCanceled() then
+            return
+        end
+
+        local batchWorkDir = BridgeUtils.makeTempWorkDir()
+        local tempSubDirs = {}
+        local preparedEntries = {}
+        local manifestItems = {}
+
+        for idx, selectedPhoto in ipairs(wavePhotos) do
+            if progressScope:isCanceled() then
+                break
+            end
+            local sourcePhoto = resolveUnderlyingOriginalScan(selectedPhoto, folderCache)
+            local rawPath = sourcePhoto:getRawMetadata("path")
+            local fileName = sourcePhoto:getFormattedMetadata("fileName") or LrPathUtils.leafName(rawPath or "") or tostring(idx)
+            progressScope:setCaption(
+                string.format("AGVS Batch API (50%% off): Staging %sphoto %d of %d (%s)...", waveLabel, idx, #wavePhotos, fileName)
+            )
+            progressScope:setPortionComplete(completedOffset + ((idx - 1) * 0.25), grandTotal)
+
+            if not rawPath or LrFileUtils.exists(rawPath) ~= "file" then
+                errors[#errors + 1] = fileName .. ": Original file is offline or missing on disk."
+            else
+                local sourceFolder = LrPathUtils.parent(rawPath)
+                local subExportDir = BridgeUtils.makeTempWorkDir()
+                tempSubDirs[#tempSubDirs + 1] = subExportDir
+                local tempRenderedPath, exportErr = exportDevelopedIntermediate(sourcePhoto, subExportDir, options.outputFormat)
+                if not tempRenderedPath then
+                    errors[#errors + 1] = fileName .. ": " .. tostring(exportErr)
+                else
+                    local refPaths = {}
+                    if options.matchFolderWardrobe and isColorizingOp then
+                        refPaths = selectWardrobeReferencePaths(
+                            catalog,
+                            sourcePhoto,
+                            sourceFolder,
+                            continuityPools,
+                            folderCache,
+                            explicitSelectedColorPaths
+                        )
+                    end
+                    local itemId = "item_" .. tostring(#manifestItems + 1)
+                    preparedEntries[itemId] = {
+                        sourcePhoto = sourcePhoto,
+                        sourceFolder = sourceFolder,
+                        fileName = fileName,
+                        tempRenderedPath = tempRenderedPath,
+                    }
+                    local itemSpec = {
+                        item_id = itemId,
+                        source_path = tempRenderedPath,
+                        original_metadata_source = rawPath,
+                        output_dir = sourceFolder,
+                        mode = options.operation,
+                        num_candidates = options.numCandidates,
+                        target_resolution = options.targetResolution,
+                        output_format = options.outputFormat,
+                        thinking_level = options.thinkingLevel or "minimal",
+                        reference_image_paths = refPaths,
+                    }
+                    if options.eraHint and options.eraHint ~= "" then
+                        itemSpec.era_hint = options.eraHint
+                    end
+                    manifestItems[#manifestItems + 1] = itemSpec
+                end
+            end
+        end
+
+        if #manifestItems > 0 and not progressScope:isCanceled() then
+            local manifestPath = LrPathUtils.child(batchWorkDir, "batch_manifest.json")
+            local statusPath = LrPathUtils.child(batchWorkDir, "batch_status.json")
+            local cancelFlagPath = LrPathUtils.child(batchWorkDir, "cancel.flag")
+
+            local okWrite, writeErr = BridgeUtils.writeFile(manifestPath, BridgeUtils.encodeJson({ items = manifestItems }))
+            if not okWrite then
+                errors[#errors + 1] = "Batch manifest write failed: " .. tostring(writeErr)
+            else
+                progressScope:setCaption(
+                    string.format("AGVS Batch API (50%% off): Submitting %s%d photo(s)...", waveLabel, #manifestItems)
+                )
+                local watcherState = { done = false }
+                LrTasks.startAsyncTask(function()
+                    while not watcherState.done do
+                        if progressScope:isCanceled() and LrFileUtils.exists(cancelFlagPath) ~= "file" then
+                            BridgeUtils.writeFile(cancelFlagPath, "1")
+                        end
+                        if LrFileUtils.exists(statusPath) == "file" then
+                            local okRead, rawStatus = pcall(LrFileUtils.readFile, statusPath)
+                            if okRead and rawStatus then
+                                local parsedStatus, _ = BridgeUtils.decodeJson(rawStatus)
+                                if parsedStatus and type(parsedStatus.caption) == "string" and parsedStatus.caption ~= "" then
+                                    progressScope:setCaption(parsedStatus.caption)
+                                end
+                            end
+                        end
+                        LrTasks.sleep(1.5)
+                    end
+                end)
+
+                local payload, cliErr = BridgeUtils.runCliJson({
+                    "restore",
+                    "--batch-manifest", manifestPath,
+                    "--status-file", statusPath,
+                    "--cancel-flag-file", cancelFlagPath,
+                    "--json",
+                })
+                watcherState.done = true
+
+                if not payload or (payload.status ~= "ok" and payload.status ~= "canceled") then
+                    local rawErr = tostring(cliErr or (payload and payload.error) or "Batch API job failed")
+                    errors[#errors + 1] = "Batch API: " .. rawErr
+                elseif payload.items then
+                    progressScope:setCaption(
+                        string.format("AGVS Batch API: Stacking & cataloging %d restored photo(s)...", #manifestItems)
+                    )
+                    for rIdx, itemRes in ipairs(payload.items) do
+                        local entry = preparedEntries[tostring(itemRes.item_id or "")]
+                        if entry then
+                            if itemRes.status == "ok" and itemRes.outputs and #itemRes.outputs > 0 then
+                                local okImport, countOrErr = LrTasks.pcall(function()
+                                    return importAndCatalogOutputs(
+                                        catalog,
+                                        entry.sourcePhoto,
+                                        itemRes.outputs,
+                                        options,
+                                        activeCollectionEntries
+                                    )
+                                end)
+                                if okImport then
+                                    restoredPhotos = restoredPhotos + 1
+                                    importedFiles = importedFiles + (tonumber(countOrErr) or 0)
+                                    registerContinuityOutput(entry.sourcePhoto, entry.sourceFolder, itemRes.outputs[1])
+                                else
+                                    errors[#errors + 1] = entry.fileName .. ": Catalog stack/import failed (" .. tostring(countOrErr) .. ")"
+                                end
+                            elseif itemRes.status ~= "canceled" then
+                                errors[#errors + 1] = formatPhotoError(entry.fileName, itemRes.error)
+                            end
+                        end
+                        progressScope:setPortionComplete(
+                            completedOffset + (#wavePhotos * 0.75) + (rIdx / math.max(1, #payload.items)) * (#wavePhotos * 0.25),
+                            grandTotal
+                        )
+                    end
+                end
+            end
+        end
+
+        for _, entry in pairs(preparedEntries) do
+            if entry.tempRenderedPath then
+                pcall(LrFileUtils.delete, entry.tempRenderedPath)
+            end
+        end
+        for _, subDir in ipairs(tempSubDirs) do
+            pcall(LrFileUtils.delete, subDir)
+        end
+        pcall(LrFileUtils.delete, batchWorkDir)
+    end
+
+    if options.useBatchApi then
+        local wave1, wave2 = partitionContinuityWaves(photosToProcess)
+        if #wave2 == 0 then
+            runBatchApiWave(wave1, "", 0, total)
+        else
+            -- If Wave 1 has <= 3 seed anchors, run them interactively in ~15-25s so Wave 2 avoids a second async batch wait
+            if #wave1 <= 3 then
+                for idx, anchorPhoto in ipairs(wave1) do
+                    if progressScope:isCanceled() then
+                        break
+                    end
+                    progressScope:setPortionComplete(idx - 1, total)
+                    runInteractivePhoto(anchorPhoto, idx, #wave1, "[Wardrobe Anchor]")
+                    progressScope:setPortionComplete(idx, total)
+                end
+            else
+                runBatchApiWave(wave1, "Wave 1/2 (Anchors) ", 0, total)
+            end
+            if not progressScope:isCanceled() then
+                runBatchApiWave(wave2, "Wave 2/2 ", #wave1, total)
+            end
+        end
+    else
+        for i, selectedPhoto in ipairs(photosToProcess) do
+            if progressScope:isCanceled() then
+                break
+            end
+            progressScope:setPortionComplete(i - 1, total)
+            runInteractivePhoto(selectedPhoto, i, total, "")
+            progressScope:setPortionComplete(i, total)
+        end
     end
 
     local wasCanceled = progressScope:isCanceled()
     progressScope:done()
 
     local stackNote = options.stackAbove and "Stacked on top of originals." or "Imported beside originals."
+    local batchTag = options.useBatchApi and " [Gemini Batch API — 50% discount]" or ""
     local summary = string.format(
-        "Restored %d of %d photo%s (%d file%s, %d error%s)%s. %s",
+        "Restored %d of %d photo%s (%d file%s, %d error%s)%s%s. %s",
         restoredPhotos,
         total,
         (total == 1) and "" or "s",
@@ -827,6 +1118,7 @@ LrTasks.startAsyncTask(function()
         (importedFiles == 1) and "" or "s",
         #errors,
         (#errors == 1) and "" or "s",
+        batchTag,
         wasCanceled and " [Canceled early]" or "",
         stackNote
     )

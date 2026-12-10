@@ -28,11 +28,19 @@ Use this skill whenever Alexander wants to:
 
 ### 2. Archival Photo Restoration, Colorization & 16:9 Outpainting
 ```bash
-# Restore + period-authentic 35mm colorize (exact 1:1 source dimensions, strict optical face lock)
+# Restore + period-authentic 35mm colorize (exact 1:1 source dimensions, smart 1K/2K/4K API tiering)
 ./.venv/bin/agvs-restore restore \
   --input "<photo_or_folder>" \
   --mode restore_and_colorize \
   --era-hint "1980s university classmates, natural 35mm film tones"
+
+# Bulk folder restoration at 50% off via Gemini Batch API + 2K API billing cap
+./.venv/bin/agvs-restore restore \
+  --input "<folder>" \
+  --mode restore_and_colorize \
+  --resolution match_source_2k_cap \
+  --thinking-level minimal \
+  --batch-api
 
 # Restore physical scratches/dust ONLY while preserving original monochrome B&W
 ./.venv/bin/agvs-restore restore --input "<photo>" --mode restore_only
