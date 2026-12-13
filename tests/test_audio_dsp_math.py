@@ -177,3 +177,23 @@ def test_source_in_keyframe_anchor_and_dynamic_intro_lift(tmp_path: Path):
     assert len(lift_pts) >= 4
     assert lift_pts[0][1] >= 4.0  # Quiet intro lifted substantially
     assert lift_pts[-1][1] <= 1.0  # Loud chorus untouched
+
+
+def test_auto_extend_clipped_speech_tail_prevents_mid_sentence_cutoff(tmp_path: Path):
+    from agvs_core.audio_dsp import _auto_extend_clipped_speech_tail
+
+    # Speech active from 1.0s..3.6s, followed by clean silence 3.6s..4.8s
+    speech_wav = _write_synthetic_wav(
+        tmp_path / "live_speech_take.wav",
+        lambda t: (0.28 * math.sin(2.0 * math.pi * 440.0 * t) + 0.14 * math.sin(2.0 * math.pi * 920.0 * t))
+        if 1.0 <= t <= 3.6
+        else 0.001,
+        dur_s=4.8,
+    )
+    # Sloppy cut ending at 0.8 + 2.2 = 3.0s (mid-sentence!) must auto-extend past 3.6s into the quiet valley
+    rescued_dur = _auto_extend_clipped_speech_tail(speech_wav, src_in=0.8, dur=2.2)
+    assert rescued_dur >= 2.85  # 0.8 + 2.85 = 3.65s (sentence completed cleanly!)
+
+    # Already clean cut ending at 0.8 + 3.2 = 4.0s (in silence) remains untouched
+    clean_dur = _auto_extend_clipped_speech_tail(speech_wav, src_in=0.8, dur=3.2)
+    assert clean_dur == pytest.approx(3.2, abs=0.01)

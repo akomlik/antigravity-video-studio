@@ -37,6 +37,15 @@ from agvs_core.config import (
 )
 from agvs_core.filmcraft_env import verify_filmcraft_environment
 from agvs_core.schemas import CalibrationMediaInTimelineError, RouteContinuityError
+from agvs_core.still_choreography import (
+    STILL_PREROLL_S,
+    build_ken_burns_keyframes,
+    choose_ken_burns_style,
+    detect_still_subjects_batch,
+    extract_story_anchors,
+    is_static_chart_or_card,
+    plan_v1_transitions,
+)
 from agvs_core.vintage_cards import render_declarative_overlays, strip_unicode_emojis
 
 TICKS_PER_SEC = 254016000000
@@ -1125,7 +1134,10 @@ def build_fcproj_document(
     cuts_media_ids: dict[int, int] = {}
     cuts_dims: dict[int, tuple[int, int]] = {}
     cuts_resolved_names: dict[int, str] = {}
+    cuts_resolved_paths: dict[int, Path] = {}
+    cuts_file_durs: dict[int, float] = {}
     cuts_src_in_override: dict[int, float] = {}
+    still_paths_for_vision: list[Path] = []
     for cut in cuts_spec:
         cnum = int(cut["cut_num"])
         src = str(cut["source"])
@@ -1137,7 +1149,9 @@ def build_fcproj_document(
         dur = float(cut["dur"])
         src_in = float(cut.get("src_in", 0.0))
         p = resolve_cut_media_path(src, proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
-        if is_still and cut.get("framing") == "blur_pillarbox" and not cut.get("outpaint_16x9", False) and p.exists():
+        # Never box photographic stills into vertical blur-pillarbox cutouts unless blur_pillarbox_strict is explicitly requested;
+        # subject-aware full-bleed 16:9 Ken Burns choreography uses the extra vertical headroom natively!
+        if is_still and cut.get("framing") == "blur_pillarbox_strict" and not cut.get("outpaint_16x9", False) and p.exists():
             dim_fn(p, is_still)
             p = ensure_blur_pillarbox_still(p, overlays_dir, seq_w=seq_w, seq_h=seq_h)
             src = p.name
@@ -1155,10 +1169,27 @@ def build_fcproj_document(
         w, h = dim_fn(p, is_still)
         cuts_dims[cnum] = (w, h)
         cuts_resolved_names[cnum] = src
+        cuts_resolved_paths[cnum] = p
         if is_still:
-            cuts_media_ids[cnum] = register_media(p, "Still", width=w, height=h, dur_s=dur)
+            still_paths_for_vision.append(p)
+            cuts_file_durs[cnum] = dur + STILL_PREROLL_S + 4.0
+            cuts_media_ids[cnum] = register_media(p, "Still", width=w, height=h, dur_s=dur + STILL_PREROLL_S + 4.0)
         else:
-            cuts_media_ids[cnum] = register_media(p, "Movie", width=w, height=h, dur_s=src_in + dur + 10.0)
+            real_m_dur = (
+                max(src_in + dur, dur_fn(p))
+                if (duration_lookup is None and p.exists())
+                else (src_in + dur + 10.0)
+            )
+            cuts_file_durs[cnum] = real_m_dur
+            cuts_media_ids[cnum] = register_media(p, "Movie", width=w, height=h, dur_s=max(real_m_dur, src_in + dur + 10.0))
+
+    still_vision_map = detect_still_subjects_batch(
+        still_paths_for_vision,
+        cache_file=overlays_dir / ".vision_saliency_cache.json",
+        enable_vision=(duration_lookup is None),
+    )
+    recent_kb_styles: list[str] = []
+    still_seq_idx = 0
 
     ticks_per_frame = TICKS_PER_SEC // 30
     v1_items: list[dict[str, Any]] = []
@@ -1185,7 +1216,7 @@ def build_fcproj_document(
         cut_start_s = curr_frame / 30.0
         start_ticks = curr_frame * ticks_per_frame
         dur_ticks = dur_frames * ticks_per_frame
-        in_ticks = int(round(src_in * 30)) * ticks_per_frame
+        in_ticks = int(round((STILL_PREROLL_S if is_still and not cut.get("ken_burns") else src_in) * 30)) * ticks_per_frame
         mid = cuts_media_ids[cnum]
         w, h = cuts_dims[cnum]
         if cnum in bd_by_cut:
@@ -1206,13 +1237,8 @@ def build_fcproj_document(
                         )
                     )
 
-        if is_still and (cut.get("ken_burns") or cut.get("framing") == "blur_pillarbox"):
-            kb = cut.get("ken_burns") or {
-                "start_scale": 100.0,
-                "end_scale": 103.2,
-                "start_pos": [seq_w / 2.0, seq_h / 2.0],
-                "end_pos": [seq_w / 2.0, seq_h / 2.0],
-            }
+        if is_still and cut.get("ken_burns"):
+            kb = cut["ken_burns"]
             clip_effects = [
                 make_motion_ken_burns(
                     dur,
@@ -1227,9 +1253,26 @@ def build_fcproj_document(
                 )
             ]
             clip_scale_to_frame = False
+        elif is_still and cut.get("framing") == "blur_pillarbox_strict":
+            clip_effects = [
+                make_motion_ken_burns(
+                    dur,
+                    w,
+                    h,
+                    seq_w,
+                    seq_h,
+                    start_pos=[seq_w / 2.0, seq_h / 2.0],
+                    end_pos=[seq_w / 2.0, seq_h / 2.0],
+                    start_scale=100.0,
+                    end_scale=103.5,
+                )
+            ]
+            in_ticks = 0
+            clip_scale_to_frame = False
         elif cut.get("framing") == "x3_left_viewport":
             vp_scale = round(max(1154.0 / max(1, w), 2050.0 / max(1, h)) * 100.0, 3)
             clip_effects = [make_static_motion(w, h, seq_w, seq_h, scale=vp_scale, pos=(686.0, 1080.0))]
+            in_ticks = 0
             clip_scale_to_frame = False
         elif cut.get("motion"):
             mot = cut["motion"]
@@ -1242,6 +1285,58 @@ def build_fcproj_document(
                     pos=(float(m_pos[0]), float(m_pos[1])) if m_pos else None,
                 )
             ]
+            clip_scale_to_frame = False
+        elif is_still:
+            p_still = cuts_resolved_paths[cnum]
+            if is_static_chart_or_card(src, w, h, seq_w=seq_w, seq_h=seq_h):
+                kb_eff, _ = build_ken_burns_keyframes(
+                    "chart_focus_push",
+                    {"kind": "chart", "primary": (0.56, 0.46), "secondary": (0.50, 0.50)},
+                    dur,
+                    w,
+                    h,
+                    seq_w=seq_w,
+                    seq_h=seq_h,
+                    source_in_s=STILL_PREROLL_S,
+                )
+            else:
+                det = still_vision_map.get(str(p_still), {})
+                anchors = extract_story_anchors(det, w, h)
+                if cut.get("ken_burns_focus"):
+                    fu, fv = cut["ken_burns_focus"]
+                    anchors["primary"] = (float(fu), float(fv))
+                if cut.get("ken_burns_start"):
+                    su, sv = cut["ken_burns_start"]
+                    anchors["secondary"] = (float(su), float(sv))
+                    anchors["explicit_start"] = True
+                if cut.get("ken_burns_zoom_start") is not None:
+                    anchors["zoom_start"] = float(cut["ken_burns_zoom_start"])
+                if cut.get("ken_burns_zoom_end") is not None:
+                    anchors["zoom_end"] = float(cut["ken_burns_zoom_end"])
+                if cut.get("ken_burns_target_xy"):
+                    tx, ty = cut["ken_burns_target_xy"]
+                    anchors["target_screen_xy"] = (float(tx), float(ty))
+                chosen_style = choose_ken_burns_style(
+                    anchors,
+                    w,
+                    h,
+                    recent_kb_styles,
+                    cut_index=still_seq_idx,
+                    explicit_style=cut.get("ken_burns_style"),
+                )
+                recent_kb_styles.append(chosen_style)
+                still_seq_idx += 1
+                kb_eff, _ = build_ken_burns_keyframes(
+                    chosen_style,
+                    anchors,
+                    dur,
+                    w,
+                    h,
+                    seq_w=seq_w,
+                    seq_h=seq_h,
+                    source_in_s=STILL_PREROLL_S,
+                )
+            clip_effects = [kb_eff]
             clip_scale_to_frame = False
         else:
             clip_effects = [make_static_motion(w, h, seq_w, seq_h)]
@@ -1657,9 +1752,28 @@ def build_fcproj_document(
     }
 
     # FilmCraft's Rust timeline evaluator uses binary search (`partition_point`) over track items:
-    # EVERY video and audio track MUST be strictly sorted by `start` ticks!
+    # EVERY video and audio track MUST be strictly sorted by `start` ticks, and overlay tracks
+    # (V2/V3/V4) must never suffer 1-frame rounding overlaps!
     for trk_list in (v2_items, v3_items, v4_items, a1_items, a2_items, a3_items, a4_items, a5_items):
         trk_list.sort(key=lambda x: int(x.get("start", 0)))
+    for ov_list in (v2_items, v3_items, v4_items):
+        cleaned_ov: list[dict[str, Any]] = []
+        for it in ov_list:
+            if cleaned_ov and cleaned_ov[-1]["start"] + cleaned_ov[-1]["duration"] > it["start"]:
+                avail = it["start"] - cleaned_ov[-1]["start"]
+                if avail >= ticks_per_frame:
+                    cleaned_ov[-1]["duration"] = avail
+                else:
+                    continue
+            cleaned_ov.append(it)
+        ov_list[:] = cleaned_ov
+
+    v1_transitions, next_id = plan_v1_transitions(
+        cuts_spec=cuts_spec,
+        v1_items=v1_items,
+        file_durations_s=cuts_file_durs,
+        next_id_start=next_id,
+    )
 
     seq_id = next_id
     next_id += 1
@@ -1702,7 +1816,7 @@ def build_fcproj_document(
         },
         "start_timecode": 0,
         "video_tracks": [
-            make_track(1, "Video", "Video 1", v1_items),
+            make_track(1, "Video", "Video 1", v1_items, transitions=v1_transitions),
             make_track(2, "Video", "V2 (Overlays / Badges)", v2_items),
             make_track(3, "Video", f"V3 ({edition.upper()} Speech Cards)" if edition != "en" else "V3 (English Speech Cards)", v3_items),
             make_track(4, "Video", "V4 (Live Metric Telemetry HUD)" if edition != "en" else "V4 (Live Imperial Telemetry HUD)", v4_items),
@@ -1931,14 +2045,27 @@ def polish_and_render_project(
         seq.setdefault("settings", {})["height"] = seq_h
         seq.setdefault("settings", {})["preset"] = f"{seq_w}x{seq_h} 30"
 
+        ticks_per_frame = TICKS_PER_SEC // 30
         for ov_track in video_tracks[1:]:
-            for ov_it in ov_track.get("items", []):
+            ov_its = ov_track.get("items", [])
+            ov_its.sort(key=lambda x: int(x.get("start", 0)))
+            cleaned_ov_its: list[dict[str, Any]] = []
+            for ov_it in ov_its:
                 ov_it["scale_to_frame"] = True
                 for eff in ov_it.get("effects", []):
                     if eff.get("effect") == "motion":
                         eff["params"]["position"] = {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}}
+                if cleaned_ov_its and cleaned_ov_its[-1]["start"] + cleaned_ov_its[-1]["duration"] > ov_it["start"]:
+                    avail = ov_it["start"] - cleaned_ov_its[-1]["start"]
+                    if avail >= ticks_per_frame:
+                        cleaned_ov_its[-1]["duration"] = avail
+                    else:
+                        continue
+                cleaned_ov_its.append(ov_it)
+            ov_track["items"] = cleaned_ov_its
 
-        still_zoom_toggle = True
+        legacy_recent_styles: list[str] = []
+        legacy_still_idx = 0
         for it in all_v1_items:
             has_custom_viewport = (
                 it.get("scale_to_frame") is False
@@ -1997,8 +2124,15 @@ def polish_and_render_project(
                 has_custom_kb = any(e.get("effect") == "motion" and "keyframes" in e.get("params", {}).get("scale", {}) for e in effects)
                 if not has_custom_kb:
                     effects = [e for e in effects if e.get("effect") != "motion"]
-                    effects.insert(0, make_motion_ken_burns(dur_s, src_w, src_h, seq_w, seq_h, zoom_in=still_zoom_toggle))
-                    still_zoom_toggle = not still_zoom_toggle
+                    src_in_s = float(it.get("source_in", 0)) / TICKS_PER_SEC
+                    anc = {"kind": "scenic_vista", "primary": (0.48, 0.44), "secondary": (0.64, 0.58)}
+                    st_choice = choose_ken_burns_style(anc, src_w, src_h, legacy_recent_styles, cut_index=legacy_still_idx)
+                    legacy_recent_styles.append(st_choice)
+                    legacy_still_idx += 1
+                    kb_eff, _ = build_ken_burns_keyframes(
+                        st_choice, anc, dur_s, src_w, src_h, seq_w=seq_w, seq_h=seq_h, source_in_s=src_in_s, handle_pad_s=0.0
+                    )
+                    effects.insert(0, kb_eff)
                     it["effects"] = effects
             elif is_static_graphic:
                 it["scale_to_frame"] = True
@@ -2015,8 +2149,9 @@ def polish_and_render_project(
 
         last_clip = all_v1_items[-1]
         last_end_ticks = last_clip["start"] + last_clip["duration"]
-        fade_ticks = int(1.5 * TICKS_PER_SEC)
-        v1["transitions"] = [{
+        fade_ticks = min(int(1.5 * TICKS_PER_SEC), max(ticks_per_frame * 6, last_clip["duration"] // 2))
+        kept_v1_transitions = [tr for tr in v1.get("transitions", []) if tr.get("to") is not None]
+        kept_v1_transitions.append({
             "id": next_id,
             "effect": {"effect": "dip_to_black", "enabled": True, "params": {}},
             "start": max(last_clip["start"], last_end_ticks - fade_ticks),
@@ -2025,7 +2160,8 @@ def polish_and_render_project(
             "to": None,
             "align": "EndAtCut",
             "reverse": False,
-        }]
+        })
+        v1["transitions"] = kept_v1_transitions
         next_id += 1
 
         audio_tracks = seq.get("audio_tracks", [])

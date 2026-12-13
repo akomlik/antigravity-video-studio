@@ -1,0 +1,948 @@
+"""Subject-aware Ken Burns choreography (Apple Neural Engine Vision) and varied GPU video transitions for FilmCraft v17."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageFilter, ImageOps
+
+from agvs_core.config import get_cache_dir
+
+TICKS_PER_SEC = 254016000000
+STILL_PREROLL_S = 1.2
+STILL_HANDLE_PAD_S = 0.62
+
+KEN_BURNS_STYLES: tuple[str, ...] = (
+    "tilt_up_reveal",
+    "pull_out_from_subject",
+    "push_in_to_subject",
+    "pan_left_to_right",
+    "pan_right_to_left",
+    "tilt_down_discover",
+    "diagonal_reveal_in",
+)
+
+_SWIFT_VISION_SRC = r"""
+import Foundation
+import Vision
+
+struct BBox: Codable {
+    let x: Double
+    let y: Double
+    let w: Double
+    let h: Double
+    let area: Double
+    let label: String?
+}
+
+struct ImageResult: Codable {
+    let faces: [BBox]
+    let humans: [BBox]
+    let objects: [BBox]
+    let attention: [BBox]
+    let signs: [BBox]
+}
+
+func toTopLeft(_ r: CGRect, label: String? = nil) -> BBox {
+    let x = Double(r.midX)
+    let y = Double(1.0 - r.midY)
+    let w = Double(r.width)
+    let h = Double(r.height)
+    return BBox(x: x, y: y, w: w, h: h, area: w * h, label: label)
+}
+
+var output: [String: ImageResult] = [:]
+let args = Array(CommandLine.arguments.dropFirst())
+
+for path in args {
+    let url = URL(fileURLWithPath: path)
+    let handler = VNImageRequestHandler(url: url, options: [:])
+    let faceReq = VNDetectFaceRectanglesRequest()
+    let humanReq = VNDetectHumanRectanglesRequest()
+    humanReq.upperBodyOnly = false
+    let attnReq = VNGenerateAttentionBasedSaliencyImageRequest()
+    let objReq = VNGenerateObjectnessBasedSaliencyImageRequest()
+    let txtReq = VNRecognizeTextRequest()
+    txtReq.recognitionLevel = .fast
+    txtReq.usesLanguageCorrection = false
+
+    do {
+        try handler.perform([faceReq, humanReq, attnReq, objReq, txtReq])
+    } catch {
+        output[path] = ImageResult(faces: [], humans: [], objects: [], attention: [], signs: [])
+        continue
+    }
+
+    let faces = (faceReq.results ?? [])
+        .map { toTopLeft($0.boundingBox) }
+        .sorted { $0.area > $1.area }
+    let humans = (humanReq.results ?? [])
+        .map { toTopLeft($0.boundingBox) }
+        .sorted { $0.area > $1.area }
+    let attn = (attnReq.results?.first?.salientObjects ?? [])
+        .map { toTopLeft($0.boundingBox) }
+        .sorted { $0.area > $1.area }
+    let objs = Array((objReq.results?.first?.salientObjects ?? [])
+        .map { toTopLeft($0.boundingBox) }
+        .sorted { $0.area > $1.area }
+        .prefix(4))
+
+    var signs: [BBox] = []
+    for obs in (txtReq.results ?? []) {
+        guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.55 else { continue }
+        let s = cand.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonSpace = s.unicodeScalars.filter { !CharacterSet.whitespaces.contains($0) }
+        let alphaCount = nonSpace.filter { CharacterSet.alphanumerics.contains($0) }.count
+        let ratio = nonSpace.isEmpty ? 0.0 : Double(alphaCount) / Double(nonSpace.count)
+        if alphaCount >= 4 && ratio >= 0.78 && obs.boundingBox.height >= 0.018 {
+            signs.append(toTopLeft(obs.boundingBox, label: s))
+        }
+    }
+    signs.sort { $0.area > $1.area }
+
+    output[path] = ImageResult(
+        faces: faces,
+        humans: humans,
+        objects: objs,
+        attention: attn,
+        signs: Array(signs.prefix(4))
+    )
+}
+
+let enc = JSONEncoder()
+if let data = try? enc.encode(output), let str = String(data: data, encoding: .utf8) {
+    print(str)
+} else {
+    print("{}")
+}
+"""
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def is_static_chart_or_card(name: str, src_w: int, src_h: int, seq_w: int = 3840, seq_h: int = 2160) -> bool:
+    low = name.lower()
+    if any(tok in low for tok in ("-4k.", "graphic", "card", "xert-", "windsock", "screenshot")):
+        return True
+    if src_w == seq_w and src_h == seq_h and "strava" in low:
+        return True
+    return False
+
+
+def _ensure_vision_binary() -> Path | None:
+    try:
+        cache_dir = get_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        cache_dir = Path("/tmp/agvs_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+    bin_path = cache_dir / "agvs_vision_saliency_v2"
+    src_path = cache_dir / "agvs_vision_saliency_v2.swift"
+    if bin_path.exists() and bin_path.stat().st_size > 10_000:
+        return bin_path
+    try:
+        src_path.write_text(_SWIFT_VISION_SRC, encoding="utf-8")
+        subprocess.run(
+            ["swiftc", "-O", str(src_path), "-o", str(bin_path)],
+            check=True,
+            capture_output=True,
+            timeout=45,
+        )
+        return bin_path if bin_path.exists() else None
+    except Exception:
+        return None
+
+
+def _pil_edge_saliency_fallback(img_path: Path) -> dict[str, Any]:
+    """Lightweight offline edge-density saliency fallback when Apple Vision is unavailable."""
+    empty = {"faces": [], "humans": [], "objects": [], "attention": [], "signs": []}
+    try:
+        if not img_path.exists() or img_path.stat().st_size < 2048:
+            return empty
+        with Image.open(img_path) as raw:
+            im = ImageOps.exif_transpose(raw).convert("L").resize((96, 72), Image.Resampling.BILINEAR)
+        edges = im.filter(ImageFilter.FIND_EDGES)
+        px = edges.load()
+        total_w = 0.0
+        sum_x = 0.0
+        sum_y = 0.0
+        for y in range(6, 66):
+            for x in range(6, 90):
+                w = float(px[x, y])
+                if w > 28.0:
+                    total_w += w
+                    sum_x += w * ((x + 0.5) / 96.0)
+                    sum_y += w * ((y + 0.5) / 72.0)
+        if total_w > 0:
+            cx = _clamp(sum_x / total_w, 0.20, 0.80)
+            cy = _clamp(sum_y / total_w, 0.20, 0.80)
+            return {
+                "faces": [],
+                "humans": [],
+                "objects": [],
+                "attention": [{"x": round(cx, 3), "y": round(cy, 3), "w": 0.45, "h": 0.45, "area": 0.2025}],
+                "signs": [],
+            }
+    except Exception:
+        pass
+    return empty
+
+
+def detect_still_subjects_batch(
+    image_paths: list[Path],
+    cache_file: Path | None = None,
+    enable_vision: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """
+    Detect faces, human bodies, salient objects, attention centers, and landmark signage
+    across a batch of still images using Apple Neural Engine Vision (cached on disk).
+    """
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_file and cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+        except Exception:
+            cache = {}
+
+    results: dict[str, dict[str, Any]] = {}
+    to_query: list[tuple[Path, str]] = []
+    for p in image_paths:
+        p_str = str(p)
+        if not enable_vision or not p.exists():
+            results[p_str] = {"faces": [], "humans": [], "objects": [], "attention": [], "signs": []}
+            continue
+        try:
+            st = p.stat()
+            if st.st_size < 4096:
+                results[p_str] = {"faces": [], "humans": [], "objects": [], "attention": [], "signs": []}
+                continue
+            ckey = f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
+        except Exception:
+            results[p_str] = {"faces": [], "humans": [], "objects": [], "attention": [], "signs": []}
+            continue
+
+        if ckey in cache:
+            results[p_str] = cache[ckey]
+        else:
+            to_query.append((p, ckey))
+
+    if to_query:
+        vbin = _ensure_vision_binary()
+        queried_ok = False
+        if vbin is not None:
+            try:
+                cmd = [str(vbin)] + [str(p) for p, _ in to_query]
+                proc = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+                parsed = json.loads(proc.stdout.strip() or "{}")
+                for p, ckey in to_query:
+                    det = parsed.get(str(p)) or _pil_edge_saliency_fallback(p)
+                    cache[ckey] = det
+                    results[str(p)] = det
+                queried_ok = True
+            except Exception:
+                queried_ok = False
+        if not queried_ok:
+            for p, ckey in to_query:
+                det = _pil_edge_saliency_fallback(p)
+                cache[ckey] = det
+                results[str(p)] = det
+
+        if cache_file is not None:
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    return results
+
+
+def extract_story_anchors(det: dict[str, Any], src_w: int, src_h: int) -> dict[str, Any]:
+    """
+    Derive `primary` (u1, v1) and `secondary` (u0, v0) normalized [0..1] story anchors
+    from Vision detections so Ken Burns motion reveals subjects naturally (e.g., Bike -> Face,
+    Tripod -> Camera Screen, Couple Faces -> Trail Sign, Wine Glasses -> Resort Pool).
+    """
+    faces = det.get("faces") or []
+    humans = det.get("humans") or []
+    objs = det.get("objects") or []
+    attn = det.get("attention") or []
+    signs = det.get("signs") or []
+
+    # 1. Multiple faces -> Couple / Group Portrait
+    if len(faces) >= 2:
+        tot_a = sum(max(1e-4, float(f.get("area", 0.01))) for f in faces)
+        uf = sum(float(f["x"]) * max(1e-4, float(f.get("area", 0.01))) for f in faces) / tot_a
+        vf = sum(float(f["y"]) * max(1e-4, float(f.get("area", 0.01))) for f in faces) / tot_a
+        min_left = min(float(f["x"]) - float(f.get("w", 0.04)) * 0.5 for f in faces)
+        max_right = max(float(f["x"]) + float(f.get("w", 0.04)) * 0.5 for f in faces)
+        face_top = min(float(f["y"]) - float(f.get("h", 0.06)) * 1.45 for f in faces)
+        if humans:
+            face_top = min(face_top, min(float(h["y"]) - float(h.get("h", 0.4)) * 0.50 for h in humans))
+        sec_u = _clamp(0.55 if uf < 0.48 else 0.45, 0.30, 0.70)
+        sec_v = _clamp(vf + 0.14, 0.45, 0.66)
+        return {
+            "kind": "group_faces",
+            "primary": (_clamp(uf, 0.20, 0.80), _clamp(vf + 0.03, 0.16, 0.68)),
+            "secondary": (sec_u, sec_v),
+            "face_top_v": max(0.0, face_top),
+            "group_span_w": max(0.10, max_right - min_left),
+        }
+
+    # 2. Single face -> Rider / Selfie / Portrait (often with bike, trail sign, or pavilion below!)
+    if len(faces) == 1:
+        f = faces[0]
+        fx, fy = float(f["x"]), float(f["y"])
+        fh = float(f.get("h", 0.07))
+        # Account for forehead + cycling helmet/hat above Vision's eyebrow-to-chin box!
+        face_top = max(0.0, fy - fh * 1.45)
+        body_bottom = fy + fh * 2.0
+        sec_u = 0.54 if fx <= 0.5 else 0.46
+        if humans:
+            hm = humans[0]
+            hm_top = max(0.0, float(hm["y"]) - float(hm.get("h", 0.4)) * 0.50)
+            face_top = min(face_top, hm_top)
+            body_bottom = max(body_bottom, float(hm["y"]) + float(hm.get("h", 0.4)) * 0.5)
+            sec_u = float(hm["x"])
+        if objs:
+            ob = objs[0]
+            body_bottom = max(body_bottom, float(ob["y"]) + float(ob.get("h", 0.4)) * 0.45)
+            # Bias secondary anchor toward companion object (e.g., bicycle beside rider!)
+            sec_u = _clamp(0.45 * sec_u + 0.55 * float(ob["x"]) + 0.35 * (float(ob["x"]) - fx), 0.24, 0.76)
+
+        has_lower_story = (body_bottom - fy) >= 0.32 or fy <= 0.28
+        prim_v = _clamp(fy + 0.07, 0.17, 0.55)
+        sec_v = _clamp(max(fy + 0.44, min(0.76, body_bottom - 0.16)), 0.54, 0.78) if has_lower_story else _clamp(0.52, 0.40, 0.65)
+        return {
+            "kind": "single_person_full" if has_lower_story else "single_person_close",
+            "primary": (_clamp(fx, 0.20, 0.80), prim_v),
+            "secondary": (_clamp(sec_u, 0.24, 0.76), sec_v),
+            "face_top_v": face_top,
+            "group_span_w": float(f.get("w", 0.06)),
+        }
+
+    # 3. Two distinct objects separated vertically (e.g., IMG_9894: camera head on top of rescued mini-tripod!)
+    if len(objs) >= 2:
+        top_ob, bot_ob = sorted(objs[:2], key=lambda o: float(o["y"]))
+        if abs(float(bot_ob["y"]) - float(top_ob["y"])) >= 0.25:
+            return {
+                "kind": "dual_objects_vertical",
+                "primary": (_clamp(float(top_ob["x"]), 0.22, 0.78), _clamp(float(top_ob["y"]) + 0.05, 0.18, 0.46)),
+                "secondary": (_clamp(float(bot_ob["x"]), 0.24, 0.76), _clamp(float(bot_ob["y"]) + 0.03, 0.54, 0.78)),
+                "face_top_v": None,
+                "group_span_w": 0.0,
+            }
+
+    # 4. Prominent readable landmark sign (when objectness isn't tightly focused elsewhere)
+    if signs:
+        sg = signs[0]
+        sx, sy = float(sg["x"]), float(sg["y"])
+        opp_x = _clamp(0.62 if sx < 0.45 else (0.38 if sx > 0.55 else 0.50), 0.28, 0.72)
+        opp_y = _clamp(0.56 if sy < 0.45 else 0.42, 0.34, 0.66)
+        return {
+            "kind": "landmark_sign",
+            "primary": (_clamp(sx, 0.18, 0.82), _clamp(sy, 0.22, 0.74)),
+            "secondary": (opp_x, opp_y),
+            "face_top_v": None,
+            "group_span_w": 0.0,
+        }
+
+    # 5. Distinct off-center salient foreground/midground object (e.g., wine glasses, Red Jeep, golf carts)
+    if objs:
+        ob = objs[0]
+        ox, oy = float(ob["x"]), float(ob["y"])
+        ob_area = float(ob.get("area", 0.25))
+        if ob_area <= 0.42 or abs(ox - 0.5) >= 0.10 or abs(oy - 0.5) >= 0.10:
+            ax = float(attn[0]["x"]) if attn else 0.50
+            ay = float(attn[0]["y"]) if attn else 0.46
+            sec_x = _clamp(0.66 if ox < 0.46 else (0.34 if ox > 0.54 else ax), 0.26, 0.74)
+            sec_y = _clamp(0.38 if oy > 0.55 else (0.62 if oy < 0.45 else ay), 0.32, 0.68)
+            return {
+                "kind": "salient_object",
+                "primary": (_clamp(ox, 0.20, 0.80), _clamp(oy, 0.22, 0.76)),
+                "secondary": (sec_x, sec_y),
+                "face_top_v": None,
+                "group_span_w": 0.0,
+            }
+
+    # 6. Wide scenic / architectural vista
+    ax = float(attn[0]["x"]) if attn else 0.50
+    ay = float(attn[0]["y"]) if attn else 0.46
+    sec_x = 0.66 if ax <= 0.50 else 0.34
+    sec_y = _clamp(0.60 if ay <= 0.48 else 0.38, 0.32, 0.68)
+    return {
+        "kind": "scenic_vista",
+        "primary": (_clamp(ax, 0.24, 0.76), _clamp(ay, 0.28, 0.68)),
+        "secondary": (sec_x, sec_y),
+        "face_top_v": None,
+        "group_span_w": 0.0,
+    }
+
+
+def solve_viewport_for_focus(
+    u: float,
+    v: float,
+    zoom_mult: float,
+    src_w: int,
+    src_h: int,
+    seq_w: int = 3840,
+    seq_h: int = 2160,
+    target_screen_xy: tuple[float, float] = (0.50, 0.50),
+    face_top_v: float | None = None,
+) -> tuple[float, tuple[float, float]]:
+    """
+    Convert normalized photo point (u, v) in [0..1]^2 and `zoom_mult >= 1.005` into
+    FilmCraft `(scale_pct, (pos_x, pos_y))` guaranteed to cover `[0..seq_w] x [0..seq_h]`
+    edge-to-edge with ZERO 1px black borders while protecting head/helmet clearance.
+    """
+    min_cover_scale = max(seq_w / max(1, src_w), seq_h / max(1, src_h)) * 100.0
+    scale_pct = round(min_cover_scale * max(1.006, float(zoom_mult)), 2)
+    k = scale_pct / 100.0
+    wr = src_w * k
+    hr = src_h * k
+
+    tx, ty = float(target_screen_xy[0]) * seq_w, float(target_screen_xy[1]) * seq_h
+    pos_x = tx - k * (float(u) - 0.5) * src_w
+    pos_y = ty - k * (float(v) - 0.5) * src_h
+
+    # Ensure top of face/helmet has >= 8.5% screen headroom (sky/space above helmet!) whenever possible within photo bounds
+    if face_top_v is not None:
+        head_screen_y = pos_y + k * (float(face_top_v) - 0.5) * src_h
+        min_head_y = 0.085 * seq_h
+        if head_screen_y < min_head_y:
+            pos_y += (min_head_y - head_screen_y)
+
+    min_px = seq_w - wr / 2.0
+    max_px = wr / 2.0
+    min_py = seq_h - hr / 2.0
+    max_py = hr / 2.0
+
+    pos_x = round(_clamp(pos_x, min_px, max_px), 1)
+    pos_y = round(_clamp(pos_y, min_py, max_py), 1)
+    return scale_pct, (pos_x, pos_y)
+
+
+def choose_ken_burns_style(
+    anchors: dict[str, Any],
+    src_w: int,
+    src_h: int,
+    recent_styles: list[str],
+    cut_index: int = 0,
+    explicit_style: str | None = None,
+) -> str:
+    """Rank the 7 Ken Burns styles for this still's subject geometry while forbidding consecutive repeats."""
+    if explicit_style and explicit_style in KEN_BURNS_STYLES:
+        return explicit_style
+
+    kind = anchors.get("kind", "scenic_vista")
+    u1, v1 = anchors["primary"]
+    u0, v0 = anchors["secondary"]
+    aspect = src_w / max(1.0, float(src_h))
+    has_tall_headroom = aspect <= 1.62  # 4:3 (1.33), 3:2 (1.50), 16:10 (1.60), or 3:4 portrait (0.75)
+
+    scores: dict[str, float] = {s: 1.0 for s in KEN_BURNS_STYLES}
+
+    if kind == "single_person_full":
+        scores["tilt_up_reveal"] += 9.0
+        scores["pull_out_from_subject"] += 5.5
+        scores["diagonal_reveal_in"] += 4.0
+    elif kind == "dual_objects_vertical":
+        scores["tilt_up_reveal"] += 8.5
+        scores["tilt_down_discover"] += 6.5
+        scores["pull_out_from_subject"] += 5.0
+    elif kind == "group_faces":
+        scores["pull_out_from_subject"] += 8.5
+        scores["push_in_to_subject"] += 6.0
+        scores["pan_left_to_right"] += 4.5
+    elif kind == "landmark_sign":
+        scores["push_in_to_subject"] += 7.5
+        scores["pull_out_from_subject"] += 6.5
+        scores["diagonal_reveal_in"] += 6.0
+    elif kind == "salient_object":
+        if u1 < 0.44:
+            scores["pan_left_to_right"] += 7.0
+            scores["diagonal_reveal_in"] += 7.2
+            scores["push_in_to_subject"] += 6.2
+        elif u1 > 0.56:
+            scores["pan_right_to_left"] += 7.0
+            scores["push_in_to_subject"] += 6.8
+            scores["pull_out_from_subject"] += 5.8
+        else:
+            scores["push_in_to_subject"] += 6.8
+            scores["pull_out_from_subject"] += 6.4
+            if has_tall_headroom:
+                scores["tilt_down_discover"] += 6.2
+                scores["tilt_up_reveal"] += 5.8
+    else:  # scenic_vista
+        if cut_index % 2 == 0:
+            scores["pan_right_to_left"] += 6.8
+            scores["pan_left_to_right"] += 6.2
+        else:
+            scores["pan_left_to_right"] += 6.8
+            scores["pan_right_to_left"] += 6.2
+        if has_tall_headroom:
+            scores["tilt_down_discover"] += 6.4
+            scores["tilt_up_reveal"] += 5.6
+        scores["push_in_to_subject"] += 5.2
+        scores["pull_out_from_subject"] += 5.0
+
+    if not has_tall_headroom and abs(v1 - v0) < 0.18:
+        # 16:9 native stills have less raw vertical room unless zoomed in; slightly favor push/pull/pan
+        scores["tilt_up_reveal"] -= 1.5
+        scores["tilt_down_discover"] -= 1.5
+
+    # Small deterministic tie-breaker rotation across cut_index so equal-type scenes vary organically
+    rot_bonus_style = KEN_BURNS_STYLES[cut_index % len(KEN_BURNS_STYLES)]
+    scores[rot_bonus_style] += 0.85
+
+    # Strict Anti-Repetition Penalty: forbid last style (-100) and strongly penalize 2nd-last (-6.5)
+    if recent_styles:
+        scores[recent_styles[-1]] -= 100.0
+    if len(recent_styles) >= 2:
+        scores[recent_styles[-2]] -= 6.5
+    if len(recent_styles) >= 3:
+        scores[recent_styles[-3]] -= 2.5
+
+    return max(KEN_BURNS_STYLES, key=lambda s: scores[s])
+
+
+def build_ken_burns_keyframes(
+    style: str,
+    anchors: dict[str, Any],
+    duration_s: float,
+    src_w: int,
+    src_h: int,
+    seq_w: int = 3840,
+    seq_h: int = 2160,
+    source_in_s: float = STILL_PREROLL_S,
+    handle_pad_s: float = STILL_HANDLE_PAD_S,
+) -> tuple[dict[str, Any], str]:
+    """
+    Build a FilmCraft `motion` effect dict with full-bleed 16:9 edge-to-edge subject choreography
+    and extended pre/post transition handles so movement glides seamlessly across dissolves.
+    """
+    u1, v1 = anchors["primary"]
+    u0, v0 = anchors["secondary"]
+    face_top_v = anchors.get("face_top_v")
+    group_span_w = float(anchors.get("group_span_w", 0.0) or 0.0)
+    aspect = src_w / max(1.0, float(src_h))
+    is_tall = aspect <= 1.62
+
+    # Cap max zoom to calm documentary cadence (1.18x default) so outer faces never clip and stills never whip,
+    # unless an explicit director zoom target (`zoom_end`) is requested on a high-res frame.
+    max_close_z = 1.18
+    if group_span_w > 0.35:
+        max_close_z = max(1.08, min(1.16, 0.78 / max(0.35, group_span_w)))
+    if anchors.get("zoom_end") is not None:
+        max_close_z = max(1.02, float(anchors["zoom_end"]))
+    z_start_override = float(anchors["zoom_start"]) if anchors.get("zoom_start") is not None else None
+    target_xy_override = anchors.get("target_screen_xy")
+
+    if style == "chart_focus_push":
+        s0, p0 = solve_viewport_for_focus(0.50, 0.50, 1.006, src_w, src_h, seq_w, seq_h)
+        s1, p1 = solve_viewport_for_focus(0.56, 0.46, 1.075, src_w, src_h, seq_w, seq_h)
+    elif style == "tilt_up_reveal":
+        low_v = max(v0, 0.72 if is_tall else 0.64)
+        high_v = min(v1, 0.22 if is_tall else 0.30)
+        z_start = 1.24 if is_tall else 1.26
+        if face_top_v is not None and face_top_v < 0.09:
+            # Waist-up portrait reveal: zoom IN slightly at top so the sky margin above the helmet
+            # is magnified cleanly (never squeezed thin against the top bezel!)
+            z_end = 1.44 if is_tall else 1.26
+            end_tx = 0.45 if u1 < 0.42 else (0.55 if u1 > 0.58 else 0.50)
+            end_ty = 0.34
+        else:
+            z_end = 1.05 if is_tall else 1.12
+            end_tx = 0.50
+            end_ty = 0.40
+        s0, p0 = solve_viewport_for_focus(u0, low_v, z_start, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.54))
+        s1, p1 = solve_viewport_for_focus(
+            u1, high_v, z_end, src_w, src_h, seq_w, seq_h, target_screen_xy=(end_tx, end_ty), face_top_v=face_top_v
+        )
+    elif style == "tilt_down_discover":
+        high_v = min(v0 if v0 < v1 else 0.26, 0.30)
+        low_v = min(0.58, max(v1 if v1 > 0.46 else 0.56, 0.52))
+        z_start = 1.16 if is_tall else 1.22
+        z_end = 1.06 if is_tall else 1.10
+        s0, p0 = solve_viewport_for_focus(
+            u0, high_v, z_start, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.42), face_top_v=face_top_v
+        )
+        s1, p1 = solve_viewport_for_focus(
+            u1, low_v, z_end, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.52), face_top_v=face_top_v
+        )
+    elif style == "pull_out_from_subject":
+        s0, p0 = solve_viewport_for_focus(
+            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.44), face_top_v=face_top_v
+        )
+        mid_u = 0.5 * u1 + 0.5 * 0.50
+        mid_v = _clamp(0.55 * v1 + 0.45 * 0.50, 0.28, 0.62)
+        s1, p1 = solve_viewport_for_focus(
+            mid_u, mid_v, 1.015, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.48), face_top_v=face_top_v
+        )
+    elif style == "push_in_to_subject":
+        push_u0 = u0 if anchors.get("explicit_start") else (0.5 * u0 + 0.5 * 0.50)
+        push_v0 = v0 if anchors.get("explicit_start") else _clamp(v0, 0.34, 0.62)
+        push_z0 = z_start_override if z_start_override is not None else 1.02
+        push_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.45)
+        s0, p0 = solve_viewport_for_focus(
+            push_u0, push_v0, push_z0, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+        )
+        s1, p1 = solve_viewport_for_focus(
+            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=push_txy, face_top_v=face_top_v
+        )
+    elif style == "pan_left_to_right":
+        left_u = min(0.36, u1 if u1 < 0.48 else u0)
+        right_u = max(0.64, u0 if u1 < 0.48 else u1)
+        left_v = v1 if u1 <= u0 else v0
+        right_v = v0 if u1 <= u0 else v1
+        s0, p0 = solve_viewport_for_focus(
+            left_u, _clamp(left_v, 0.30, 0.65), 1.14, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+        )
+        s1, p1 = solve_viewport_for_focus(
+            right_u, _clamp(right_v, 0.30, 0.65), 1.08, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+        )
+    elif style == "pan_right_to_left":
+        right_u = max(0.64, u1 if u1 > 0.52 else u0)
+        left_u = min(0.36, u0 if u1 > 0.52 else u1)
+        right_v = v1 if u1 >= u0 else v0
+        left_v = v0 if u1 >= u0 else v1
+        s0, p0 = solve_viewport_for_focus(
+            right_u, _clamp(right_v, 0.30, 0.65), 1.14, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+        )
+        s1, p1 = solve_viewport_for_focus(
+            left_u, _clamp(left_v, 0.30, 0.65), 1.08, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+        )
+    else:  # diagonal_reveal_in
+        start_u = _clamp(0.72 if u1 < 0.50 else 0.28, 0.22, 0.78)
+        start_v = _clamp(0.66 if v1 < 0.50 else 0.34, 0.26, 0.72)
+        s0, p0 = solve_viewport_for_focus(start_u, start_v, 1.06, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v)
+        s1, p1 = solve_viewport_for_focus(
+            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.45), face_top_v=face_top_v
+        )
+
+    # 5-Keyframe Smooth Reveal + Mandatory Post-Reveal Landing Hold:
+    # 1) Brief start settle (`start_hold_s`) so viewer registers initial anchor after incoming dissolve;
+    # 2) Main travel (`74%` of move duration covering `90%` of distance);
+    # 3) Fluid-head deceleration (`26%` of move duration settling smoothly onto `(p1, s1)`);
+    # 4) Mandatory Post-Reveal Landing Hold (`36%` of clip duration, `1.30s..3.80s`) so revealed faces/landmarks
+    #    never cut away abruptly upon arrival, with zero spline overshoot!
+    dur_f = max(1.2, float(duration_s))
+    start_hold_s = _clamp(dur_f * 0.08, 0.18, 0.42)
+    end_hold_s = _clamp(dur_f * 0.36, 1.30, 3.80) if dur_f >= 3.0 else max(0.85, dur_f * 0.33)
+    t_pre_s = max(0.0, float(source_in_s) - float(handle_pad_s))
+    t_launch_s = float(source_in_s) + start_hold_s
+    t_arrive_s = float(source_in_s) + max(start_hold_s + 0.95, dur_f - end_hold_s)
+    t_decel_s = t_launch_s + 0.74 * (t_arrive_s - t_launch_s)
+    t_post_s = float(source_in_s) + dur_f + float(handle_pad_s)
+
+    s_mid = round(s0 + 0.90 * (s1 - s0), 2)
+    k_mid = s_mid / 100.0
+    wr_mid, hr_mid = src_w * k_mid, src_h * k_mid
+    p_mid = (
+        round(_clamp(p0[0] + 0.90 * (p1[0] - p0[0]), seq_w - wr_mid / 2.0, wr_mid / 2.0), 1),
+        round(_clamp(p0[1] + 0.90 * (p1[1] - p0[1]), seq_h - hr_mid / 2.0, hr_mid / 2.0), 1),
+    )
+
+    knot_list = [
+        (int(round(t_pre_s * TICKS_PER_SEC)), p0, s0),
+        (int(round(t_launch_s * TICKS_PER_SEC)), p0, s0),
+        (int(round(t_decel_s * TICKS_PER_SEC)), p_mid, s_mid),
+        (int(round(t_arrive_s * TICKS_PER_SEC)), p1, s1),
+        (int(round(t_post_s * TICKS_PER_SEC)), p1, s1),
+    ]
+    pos_keyframes = [
+        {"time": tt, "value": {"Vec2": {"x": float(pp[0]), "y": float(pp[1])}}, "interp": "Linear", "in_influence": 1 / 3, "out_influence": 1 / 3}
+        for tt, pp, _ss in knot_list
+    ]
+    scale_keyframes = [
+        {"time": tt, "value": {"Float": float(ss)}, "interp": "Linear", "in_influence": 1 / 3, "out_influence": 1 / 3}
+        for tt, _pp, ss in knot_list
+    ]
+    effect = {
+        "effect": "motion",
+        "enabled": True,
+        "params": {
+            "position": {"value": {"Vec2": {"x": float(p0[0]), "y": float(p0[1])}}, "keyframes": pos_keyframes},
+            "scale": {"value": {"Float": float(s0)}, "keyframes": scale_keyframes},
+            "scale_width": {"value": {"Float": 100.0}},
+            "uniform_scale": {"value": {"Bool": True}},
+            "rotation": {"value": {"Float": 0.0}},
+            "anchor": {"value": {"Vec2": {"x": src_w / 2.0, "y": src_h / 2.0}}},
+            "anti_flicker": {"value": {"Float": 0.0}},
+        },
+    }
+    return effect, style
+
+
+def _is_flashback_cut(cut: dict[str, Any]) -> bool:
+    if cut.get("is_flashback"):
+        return True
+    desc = str(cut.get("desc") or "").lower()
+    src = str(cut.get("source") or "")
+    if "flashback" in desc or any(yr in desc for yr in ("2021", "2020", "197", "198", "199")):
+        return True
+    if src.startswith(("P11", "76", "80", "81", "82", "83", "84")):
+        return True
+    return False
+
+
+def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
+    """Return FilmCraft v17 native GPU VideoTransition effect payload."""
+    if kind == "light_leak":
+        return {
+            "effect": "light_leak",
+            "enabled": True,
+            "params": {
+                "amount": {"value": {"Float": 62.0}},
+                "color": {"value": {"Color": [1.0, 0.62, 0.24, 1.0]}},
+                "seed": {"value": {"Float": float(1 + (seed_idx % 7))}},
+            },
+        }
+    if kind == "luma_fade":
+        return {
+            "effect": "luma_fade",
+            "enabled": True,
+            "params": {
+                "source": {"value": {"Choice": seed_idx % 2}},
+                "softness": {"value": {"Float": 34.0}},
+                "invert": {"value": {"Bool": False}},
+            },
+        }
+    if kind == "blur_dissolve":
+        return {
+            "effect": "blur_dissolve",
+            "enabled": True,
+            "params": {"blur": {"value": {"Float": 28.0}}},
+        }
+    if kind == "push":
+        # Alternate East (1) / West (3) horizontal travelogue push
+        direction = 1 if (seed_idx % 2 == 0) else 3
+        return {
+            "effect": "push",
+            "enabled": True,
+            "params": {
+                "direction": {"value": {"Choice": direction}},
+                "motion_blur": {"value": {"Float": 45.0}},
+            },
+        }
+    if kind == "slide":
+        direction = 1 if (seed_idx % 2 == 0) else 3
+        return {
+            "effect": "slide",
+            "enabled": True,
+            "params": {
+                "direction": {"value": {"Choice": direction}},
+                "motion_blur": {"value": {"Float": 45.0}},
+            },
+        }
+    if kind == "soft_wipe":
+        angle = 90.0 if (seed_idx % 2 == 0) else 270.0
+        return {
+            "effect": "soft_wipe",
+            "enabled": True,
+            "params": {
+                "angle": {"value": {"Float": angle}},
+                "feather": {"value": {"Float": 420.0}},
+            },
+        }
+    if kind == "dip_to_black":
+        return {"effect": "dip_to_black", "enabled": True, "params": {}}
+    if kind == "film_dissolve":
+        return {"effect": "film_dissolve", "enabled": True, "params": {}}
+    return {"effect": "cross_dissolve", "enabled": True, "params": {}}
+
+
+_STILL_TO_STILL_CYCLE: tuple[str, ...] = (
+    "film_dissolve",
+    "cross_dissolve",
+)
+
+_VIDEO_STILL_CYCLE: tuple[str, ...] = (
+    "cross_dissolve",
+    "film_dissolve",
+)
+
+_FLASHBACK_CYCLE: tuple[str, ...] = (
+    "light_leak",
+    "film_dissolve",
+)
+
+
+def plan_v1_transitions(
+    cuts_spec: list[dict[str, Any]],
+    v1_items: list[dict[str, Any]],
+    file_durations_s: dict[int, float],
+    next_id_start: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Build varied, handle-safe FilmCraft v17 `V1` video transitions across still boundaries,
+    flashbacks, Then-&-Now match cuts, and explicit `transition_in` specs, plus the closing
+    `1.5s` `EndAtCut` `dip_to_black` on the final clip.
+    """
+    ticks_per_frame = TICKS_PER_SEC // 30
+    transitions: list[dict[str, Any]] = []
+    next_id = int(next_id_start)
+    if not v1_items:
+        return transitions, next_id
+
+    s2s_idx = 0
+    vs_idx = 0
+    fb_idx = 0
+    last_tr_kind = ""
+
+    n = min(len(cuts_spec), len(v1_items))
+    for i in range(n - 1):
+        cut_a = cuts_spec[i]
+        cut_b = cuts_spec[i + 1]
+        item_a = v1_items[i]
+        item_b = v1_items[i + 1]
+
+        src_a = str(cut_a.get("source") or "")
+        src_b = str(cut_b.get("source") or "")
+        still_a = bool(cut_a.get("is_still", False))
+        still_b = bool(cut_b.get("is_still", False))
+
+        explicit_tr = cut_b.get("transition_in")
+        if explicit_tr in ("none", "cut", False):
+            continue
+
+        # Bookend boundaries stay crisp unless explicitly overridden
+        if explicit_tr is None and (src_a.startswith("bookend_") or src_b.startswith("bookend_")):
+            continue
+
+        tr_kind: str | None = None
+        tr_frames = 15
+
+        if isinstance(explicit_tr, str) and explicit_tr.strip():
+            tr_kind = explicit_tr.strip().lower()
+            tr_frames = int(round(float(cut_b.get("transition_dur_s", 0.53)) * 30))
+        elif isinstance(explicit_tr, dict):
+            tr_kind = str(explicit_tr.get("effect", "cross_dissolve")).strip().lower()
+            tr_frames = int(round(float(explicit_tr.get("dur_s", 0.53)) * 30))
+        elif still_a or still_b:
+            fb_a = _is_flashback_cut(cut_a)
+            fb_b = _is_flashback_cut(cut_b)
+            desc_b = str(cut_b.get("desc") or "").lower()
+
+            if still_a and still_b and ("match-cut" in desc_b or "same sign" in desc_b or (fb_a and not fb_b)):
+                tr_kind = "film_dissolve"
+                tr_frames = 24
+            elif fb_b and not fb_a:
+                tr_kind = _FLASHBACK_CYCLE[fb_idx % len(_FLASHBACK_CYCLE)]
+                fb_idx += 1
+                tr_frames = 24
+            elif still_a and still_b:
+                cand = _STILL_TO_STILL_CYCLE[s2s_idx % len(_STILL_TO_STILL_CYCLE)]
+                s2s_idx += 1
+                if cand == last_tr_kind:
+                    cand = _STILL_TO_STILL_CYCLE[s2s_idx % len(_STILL_TO_STILL_CYCLE)]
+                    s2s_idx += 1
+                tr_kind = cand
+                tr_frames = 22
+            elif still_a and not still_b:
+                # Exiting a still into moving video needs an unhurried ~0.90s cinema dissolve so it never feels abrupt!
+                st_to_vid_cycle = ("film_dissolve", "cross_dissolve", "luma_fade")
+                cand = st_to_vid_cycle[vs_idx % len(st_to_vid_cycle)]
+                vs_idx += 1
+                if cand == last_tr_kind:
+                    cand = st_to_vid_cycle[vs_idx % len(st_to_vid_cycle)]
+                    vs_idx += 1
+                tr_kind = cand
+                tr_frames = 27
+            else:
+                cand = _VIDEO_STILL_CYCLE[vs_idx % len(_VIDEO_STILL_CYCLE)]
+                vs_idx += 1
+                if cand == last_tr_kind:
+                    cand = _VIDEO_STILL_CYCLE[vs_idx % len(_VIDEO_STILL_CYCLE)]
+                    vs_idx += 1
+                tr_kind = cand
+                tr_frames = 21
+
+        if not tr_kind:
+            continue
+
+        # Clamp transition duration so it never exceeds 35% of either adjacent clip
+        min_adj_frames = min(item_a["duration"], item_b["duration"]) // ticks_per_frame
+        tr_frames = max(6, min(tr_frames, int(min_adj_frames * 0.35)))
+        if tr_frames < 6:
+            continue
+
+        tr_ticks = tr_frames * ticks_per_frame
+        half_s = (tr_frames / 2.0) / 30.0
+        full_s = tr_frames / 30.0
+        cut_ticks = item_b["start"]
+
+        # Verify real media handles on Movie clips so transitions NEVER hit freeze-frames or out-of-range frames
+        cnum_a = int(cut_a["cut_num"])
+        cnum_b = int(cut_b["cut_num"])
+        src_in_a = float(cut_a.get("src_in", 0.0))
+        dur_a = float(cut_a.get("dur", 0.0))
+        src_in_b = float(cut_b.get("src_in", 0.0))
+        max_dur_a = file_durations_s.get(cnum_a, src_in_a + dur_a + 5.0)
+
+        a_tail_avail = 99.0 if still_a else max(0.0, max_dur_a - (src_in_a + dur_a))
+        b_head_avail = 99.0 if still_b else max(0.0, src_in_b)
+
+        align = "CenterAtCut"
+        start_ticks = max(0, cut_ticks - tr_ticks // 2)
+        if a_tail_avail >= half_s and b_head_avail >= half_s:
+            align = "CenterAtCut"
+            start_ticks = max(0, cut_ticks - tr_ticks // 2)
+        elif b_head_avail < half_s and a_tail_avail >= full_s:
+            align = "EndAtCut"
+            start_ticks = max(item_a["start"], cut_ticks - tr_ticks)
+        elif a_tail_avail < half_s and b_head_avail >= full_s:
+            align = "StartAtCut"
+            start_ticks = cut_ticks
+        else:
+            # Shrink transition symmetrically to available handle if possible
+            safe_half_frames = int(min(a_tail_avail, b_head_avail) * 30)
+            if safe_half_frames >= 4:
+                tr_frames = safe_half_frames * 2
+                tr_ticks = tr_frames * ticks_per_frame
+                align = "CenterAtCut"
+                start_ticks = max(0, cut_ticks - tr_ticks // 2)
+            elif still_b and not still_a:
+                align = "StartAtCut"
+                start_ticks = cut_ticks
+            elif still_a and not still_b:
+                align = "EndAtCut"
+                start_ticks = max(item_a["start"], cut_ticks - tr_ticks)
+            else:
+                continue
+
+        transitions.append({
+            "id": next_id,
+            "effect": _make_transition_effect(tr_kind, seed_idx=i),
+            "start": start_ticks,
+            "duration": tr_ticks,
+            "from": item_a["id"],
+            "to": item_b["id"],
+            "align": align,
+            "reverse": False,
+        })
+        next_id += 1
+        last_tr_kind = tr_kind
+
+    # Always append the signature 1.5s EndAtCut Dip-to-Black on the final clip
+    last_clip = v1_items[-1]
+    last_end_ticks = last_clip["start"] + last_clip["duration"]
+    fade_ticks = min(int(1.5 * TICKS_PER_SEC), max(ticks_per_frame * 6, last_clip["duration"] // 2))
+    transitions.append({
+        "id": next_id,
+        "effect": {"effect": "dip_to_black", "enabled": True, "params": {}},
+        "start": max(last_clip["start"], last_end_ticks - fade_ticks),
+        "duration": fade_ticks,
+        "from": last_clip["id"],
+        "to": None,
+        "align": "EndAtCut",
+        "reverse": False,
+    })
+    next_id += 1
+    return transitions, next_id

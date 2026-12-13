@@ -50,12 +50,12 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
      - `🔍 Search CreatorMix / YouTube Audio Library for a different mood...`
    *(If the user selects a preview, run `afplay -t 10` on the resolved track path via `agvs_core.config.resolve_bgm_track_path()` and immediately re-prompt; if they pick local iMusic, search via `fetch_creatormix_catalog.py --personal --search / --artist` and store `"personal_music/<Artist>/<Album>/<Track>"` portably without copying files into Google Drive).*
 
-3. **Question 3: Native AI Creative Artifacts (`ai_creative_artifacts`)** *(Multi-select or preset choice)*
-   - Present the candidate AI creative shots from `Storyboard.md` (synthesized 100% natively via `.agents/skills/storyboard/scripts/generate_ai_creative_assets.py` using `gemini-3-pro-image-preview` + `gemini-omni-1.1-flash`, with zero dependency on BleeqUP's AI tracking feature):
-     - `(Recommended) Weave All Selected Studio AI Artifacts (Painting->Reality Cold Open + Native FPV Drone Swoop + Living Archival Memory)`
-     - `Living Archival Memory Only (Animate 2017/archival Lightroom photos on V1)`
-     - `Painting->Reality Cold Open + Living Archival Memory`
-     - `Pure Documentary Cut (100% real camera footage & static archival photos only)`
+3. **Question 3: Archival & AI Creative Treatments (`archival_treatment` / `ai_creative_artifacts`)** *(Only ask when historical B&W/archival scans or explicit creative cutaways exist in `Storyboard.md`)*
+   - Default to **authentic real camera footage & archival `memory_dissolve` (`B&W -> Color`)** (never injecting synthetic "plastic AI" people B-roll unasked):
+     - `(Recommended) Pure Documentary Cut + Archival Memory Dissolves (100% real footage & Lightroom B&W->Color dissolves)`
+     - `2.5D Living Parallax on Historical Scans (<= 3% subtle depth drift)`
+     - `Include Warm Vintage Editorial Reconstruction Card for off-camera anecdote`
+     - `Opt-in Experimental AI Shot (Painting->Reality Cold Open)`
 
 4. **Question 4: Telemetry HUD Overlays (`gpx_telemetry_hud`)** *(When GPX track is present)*
    - Options:
@@ -65,9 +65,10 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
 
 5. **Question 5: YouTube Publishing Mode**
    - Options:
-     - `(Recommended) Option A — 1 Clean 4K Master (Unlisted) + EN/UA/RU Subtitles`
+     - `(Recommended for rides/workouts) Option A — 1 Clean 4K Master (Unlisted) + EN/UA/RU Subtitles`
+     - `(Recommended for travel/architecture/flagship stories) Option B — Dual 4K Voiced Editions (EN + RU in 4K, Staggered Public ~2x Reach)`
+     - `Option B (3 Editions) — Separate Voiced Videos (EN + UA + RU)`
      - `English Only (1 4K Master, Unlisted)`
-     - `Option B — 3 Separate Voiced Videos (EN + UA + RU)`
 
 6. **Question 6: Flickr Publishing Choice**
    - Options:
@@ -99,8 +100,9 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
    - Extract and normalize camera conversation using sample-accurate `atrim` + `120 Hz` high-pass filter + post-mix `dynaudnorm` (`-16.0 dB` mean / `-1.0 dB` peak). Remove overlapping SFX.
 3. **Midrange-Weighted BGM Audio Architecture (`A2`):**
    - Measure BGM loudness behind a 4th-order `180 Hz` high-pass filter (`24 dB/oct`, ignoring sub-bass inflation) with Mandatory Peak Headroom Guard ($\le -1.5\text{ dBFS}$), automatic `+1.5 dB` mellow/chillhop (`< 95 BPM` / chill / ambient / warm / lofi) offset, and `1800 Hz` (`+2.0 dB`) presence EQ.
-   - Keep open riding/visual swells at **`-15.5 to -18.0 dB` midrange RMS** (`-16.0 dB` mellow / `-17.5 dB` standard) and apply a smooth keyframed **`6.0–7.5 dB` duck** (`6.5 dB` default) under VO/live speech to **`-21.5 to -24.5 dB` midrange RMS**—never crushing mellow tracks into the `-28.5..-30 dB` floor.
-   - Begin with a `1.5s–2.0s` music intro before the first VO cue, and end with a unified single-source **`2.2s`** half-sine outro fade (`curve=hsin`) matching the visual dip-to-black.
+   - Keep open riding/visual swells at **`-15.7 to -17.2 dB` midrange RMS** (`max_riding_lufs = -15.5 LUFS`) and apply a smooth keyframed **`11.0–12.5 dB` broadcast duck** (`11.5 dB` default) under VO/live speech to **`~ -27 to -28.5 LUFS`**—clear voice intelligibility while keeping warm musical rhythm alive (never crushing music into a `-36 LUFS` black hole).
+   - Verify every live `A1` speech cut starts/ends in a quiet valley (`+0.50–0.85s` tail decay hold or L-cut audio overhang + `12–25 ms` micro-fades—zero clipped sentences!).
+   - Begin with a punchy `0–5s` hook + rising music intro, include `2–3` genuine `15–40s` VO-free musical swells, and end with a unified single-source **`2.2s`** half-sine outro fade (`curve=hsin`) matching the visual dip-to-black.
 4. **Captions (`C1`):**
    - Set `burnCaptions: false` and `enabled: false` inside `.fcproj` so the 4K video frame has **zero burned-in bottom titles** (subtitles served via `.srt`).
 
@@ -117,8 +119,8 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
      - Enforces `check_zero_project_scripts_preflight()` and `check_bgm_non_reuse_preflight()`.
      - **Universal Unit Law (Imperial for EN, Metric for All Other Languages):** Master English edition strictly uses Imperial units (`mi`, `ft`, `mph`), while ANY and ALL non-English editions (Russian, Ukrainian, Spanish, German, French, etc.) strictly use Metric units (`km`, `m`, `km/h`, `°C`) across voiceover narrations, `.srt` subtitles, on-screen badges, telemetry HUDs, and bookends.
      - Renders all Warm Vintage Parchment character/flashback badges on `V2` (100% localized with font parity and metric units for non-English editions), **edition-targeted single-language translation cards on `V3`** (clean, zero redundant cards when speaking native edition language), and **1Hz Live Dynamic Telemetry HUD series on `V4` (`live_hud/` Imperial for Master EN, and `live_hud_ru/` Metric for Russian Edition, strictly terminating at cut boundaries when stopping)** via `render_declarative_overlays()`. Also generates fully localized opening/closing AGVS signature bookends on `V1` (`bookend_*_4K_RU.mp4`).
-     - Enforces the **Mandatory Peak Headroom Guard** (ceiling $\le -1.5\text{ dBFS}$) via `calculate_bgm_gains()` (`180 Hz` midrange RMS) to calibrate BGM gain to **`-15.5..-18.0 dB` midrange RMS** during riding/visual swells and **`-21.5..-24.5 dB` midrange RMS** under speech/VO (`6.5 dB` smooth keyframed duck), applying `+1.5 dB` mellow offset + `1.8 kHz` presence EQ on chillhop tracks without clipping the master audio bus.
-     - Builds and polishes `<project_name>.fcproj` (and `<project_name>_RU.fcproj` when `edition_visual_mode == "localized_4k_render"`, enforcing `verify_and_repair_v1_continuity` **after** bookends are attached so 0 black-frame tick gaps exist).
+     - Enforces the **Mandatory Peak Headroom Guard** (ceiling <= `-1.5 dBFS`) via `calculate_bgm_gains()` (`180 Hz` midrange RMS, `max_riding_lufs = -15.5`) with smooth **`11.5 dB` keyframed speech ducking** (`~ -27.5 LUFS` under speech), `+1.5 dB` mellow offset + `1.8 kHz` presence EQ, and L-cut live-dialogue tail protection.
+     - Builds and polishes `<project_name>.fcproj` (and `<project_name>_RU.fcproj` when `edition_visual_mode == "localized_4k_render"`, enforcing `verify_and_repair_v1_continuity` **after** bookends are attached so 0 black-frame tick gaps exist), running **Apple Neural Engine `Vision` Full-Bleed Ken Burns Choreography (`4%–12%` calm travel + `1.5–2.5s` steady landing hold) & Restrained Cinema Transitions (`agvs_core.still_choreography`, Article IV)** (`85%+` beat-aligned hard cuts, handle-safe `film_dissolve` / `cross_dissolve` on temporal/still boundaries, subtle `light_leak` strictly on rare historical flashbacks, and closing `1.5s` `dip_to_black`—zero cheesy `push`/`slide`/`soft_wipe` wipes and max one focal overlay on screen at a time).
 2. **Open Live in FilmCraft GUI:** `build_timeline.py` automatically launches `FilmCraft.app` (`v0.18.0+`) with the `.fcproj` file so Alexander can press Spacebar and play the timeline immediately.
 3. **🛑 MANDATORY PRE-RENDER GATE (NEVER RENDER MP4 WITHOUT USER OK):**
    - **STOP HERE** before running `--render-export`.

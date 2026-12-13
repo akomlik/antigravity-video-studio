@@ -12,8 +12,8 @@ from typing import Any
 from agvs_core.config import find_binary, get_studio_root
 
 TRIM_ONLY_VO_FILTER = (
-    "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.04:detection=peak,"
-    "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.04:detection=peak,areverse"
+    "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.05:detection=peak,"
+    "areverse,silenceremove=start_periods=1:start_duration=0.03:start_threshold=-58dB:start_silence=0.12:detection=peak,areverse"
 )
 
 STUDIO_DRY_CORE_FILTER = (
@@ -218,10 +218,10 @@ def calculate_bgm_gains(
     target_ducked_db: float | None = None,
     max_peak_headroom_db: float = -1.5,
     base_riding_db: float = -17.2,
-    duck_amount_db: float = 14.0,
+    duck_amount_db: float = 11.5,
     mellow_boost_db: float = 1.5,
     max_riding_lufs: float = -15.5,
-    max_ducked_lufs: float = -29.5,
+    max_ducked_lufs: float = -27.5,
     start_s: float = 0.0,
     dur_s: float | None = None,
 ) -> dict[str, Any]:
@@ -667,8 +667,69 @@ def prepare_paced_voiceovers(
     return resolved_by_lang
 
 
+def _auto_extend_clipped_speech_tail(src_path: Path, src_in: float, dur: float, max_overhang_s: float = 1.6) -> float:
+    """
+    If `src_in + dur` lands mid-word (active 240–3600 Hz speech energy right across the cut),
+    automatically extend `stem_dur` forward to the next quiet silence valley (up to `+max_overhang_s`)
+    so human sentences finish naturally as an L-cut overhang instead of chopping mid-phrase.
+    """
+    import array as _array
+
+    if not src_path.exists() or dur <= 0.1:
+        return dur
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    probe_start = max(0.0, src_in + dur - 0.16)
+    probe_span = (src_in + dur - probe_start) + max_overhang_s
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-ss", f"{probe_start:.3f}",
+            "-t", f"{probe_span:.3f}",
+            "-i", str(src_path),
+            "-af", "highpass=f=240,lowpass=f=3600",
+            "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or len(res.stdout) < 4000:
+        return dur
+
+    samples = _array.array("h", res.stdout)
+    sr = 16000
+    cut_rel_idx = int(round((src_in + dur - probe_start) * sr))
+    win = 1600  # 100 ms window
+    if cut_rel_idx + win > len(samples):
+        return dur
+
+    # Measure speech RMS right across the requested cut boundary [-80ms .. +80ms]
+    b0 = max(0, cut_rel_idx - win // 2)
+    b1 = min(len(samples), b0 + win)
+    boundary_chunk = samples[b0:b1]
+    if not boundary_chunk:
+        return dur
+    boundary_rms = math.sqrt(sum(int(x) * int(x) for x in boundary_chunk) / float(len(boundary_chunk)))
+    if boundary_rms < 760.0:
+        return dur
+
+    # Speech is still active across the cut! Scan forward in 80 ms steps for the next quiet valley
+    step = 1280  # 80 ms
+    for idx in range(cut_rel_idx, len(samples) - win + 1, step):
+        c = samples[idx : idx + win]
+        rms = math.sqrt(sum(int(x) * int(x) for x in c) / float(win))
+        if rms < 520.0:
+            ext_s = ((idx + win) / float(sr)) - (src_in + dur - probe_start) + 0.12
+            new_dur = round(dur + min(max_overhang_s, max(0.0, ext_s)), 3)
+            print(
+                f"  [SPEECH-GUARD] Extended '{src_path.name}' dialogue stem {dur:.2f}s -> {new_dur:.2f}s "
+                f"(+{new_dur - dur:.2f}s L-cut tail) to prevent mid-sentence cutoff."
+            )
+            return new_dur
+    return dur
+
+
 def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs: list[dict[str, Any]]) -> None:
-    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS without wind pumping."""
+    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS with mid-sentence cutoff protection."""
     if not boosted_dialogs:
         return
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
@@ -684,9 +745,19 @@ def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs:
         src = raw_dir / bd["source"]
         dst = proj_dir / bd["stem_file"]
         src_in = float(bd.get("src_in", 0.0))
-        dur = float(bd.get("stem_dur", bd["dur"]))
+        requested_dur = float(bd.get("stem_dur", bd["dur"]))
+        dur = (
+            _auto_extend_clipped_speech_tail(src, src_in, requested_dur)
+            if "stem_dur" not in bd and bd.get("protect_speech_tail", True)
+            else requested_dur
+        )
+        bd["_effective_stem_dur"] = dur
         af = bd.get("filter", default_af)
-        chain = f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,{af}"
+        fout_st = max(0.0, dur - 0.025)
+        chain = (
+            f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.025,{af}"
+        )
         subprocess.run(
             [
                 ffmpeg_bin, "-y",
@@ -741,20 +812,28 @@ def build_broadcast_audio_mixes(
             stem_p = proj_dir / bd["stem_file"]
             gain_db = float(bd.get("mix_gain_db", 0.0))
             stem_in = float(bd.get("stem_in", 0.0))
+            stem_avail = (
+                max(0.05, get_audio_duration(stem_p) - stem_in)
+                if stem_p.exists()
+                else float(bd.get("_effective_stem_dur", bd.get("stem_dur", dur)))
+            )
+            eff_dlg_dur = min(max(dur, stem_avail), max(0.05, total_dur - curr_t))
+            fout_st = max(0.0, eff_dlg_dur - 0.025)
             cam_inputs.extend(["-i", str(stem_p)])
             cam_filter_parts.append(
-                f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=start={stem_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=start={stem_in:.3f}:duration={eff_dlg_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.025,"
                 f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
             cam_labels.append(f"[c{cut_num}]")
             if bd.get("duck_bgm", True):
                 if "duck_start_offset_s" in bd:
                     duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
-                    if curr_t + duck_off < curr_t + dur:
-                        dialog_windows.append((curr_t + duck_off, curr_t + dur))
+                    if curr_t + duck_off < curr_t + eff_dlg_dur:
+                        dialog_windows.append((curr_t + duck_off, curr_t + eff_dlg_dur))
                 else:
                     dialog_windows.extend(
-                        detect_stem_speech_subwindows(stem_p, cut_start_s=curr_t, stem_in_s=stem_in, dur_s=dur)
+                        detect_stem_speech_subwindows(stem_p, cut_start_s=curr_t, stem_in_s=stem_in, dur_s=eff_dlg_dur)
                     )
             input_idx += 1
         elif (
@@ -768,10 +847,18 @@ def build_broadcast_audio_mixes(
             src = cut["source"]
             src_in = float(cut.get("src_in", 0.0))
             p = overlays_dir / src if (overlays_dir / src).exists() else raw_dir / src
-            cam_inputs.extend(["-ss", f"{src_in:.2f}", "-t", f"{dur:.2f}", "-i", str(p)])
+            fast_seek = max(0.0, src_in - 1.5)
+            rel_in = src_in - fast_seek
+            fout_st = max(0.0, dur - 0.020)
+            if fast_seek > 0.01:
+                cam_inputs.extend(["-ss", f"{fast_seek:.3f}", "-t", f"{rel_in + dur + 0.5:.3f}", "-i", str(p)])
+            else:
+                cam_inputs.extend(["-t", f"{rel_in + dur + 0.5:.3f}", "-i", str(p)])
             gain_val = float(cut.get("a1_gain") if cut.get("a1_gain") is not None else -14.0)
             cam_filter_parts.append(
-                f"[{input_idx}:a]highpass=f=90,volume={gain_val:.1f}dB,asetpts=PTS-STARTPTS,"
+                f"[{input_idx}:a]atrim=start={rel_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"highpass=f=90,volume={gain_val:.1f}dB,"
+                f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.020,"
                 f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
             )
             cam_labels.append(f"[c{cut_num}]")
