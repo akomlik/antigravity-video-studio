@@ -28,9 +28,12 @@ from agvs_core.release_pacing import (
     LAB_EXERCISE_PLAYLIST_TITLE,
     ReleaseCadenceChallengeError,
     check_public_release_cadence,
+    enqueue_option_b_pair,
+    enqueue_public_release,
     extract_video_id,
     hydrate_public_release_ledger,
     normalize_cli_leading_hyphen_video_ids,
+    rebalance_fifo_release_queue,
     record_public_release,
 )
 from agvs_core.schemas.publishing import (
@@ -2290,6 +2293,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--force-reupload", action="store_true", help="Force videos.insert even if published_video_id already exists")
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     p.add_argument("--force-immediate-public", action="store_true", help="Explicitly bypass ReleaseCadenceChallengeError spacing challenges after human confirmation")
+    p.add_argument("--enqueue-fifo", action="store_true", help="Upload/keep as unlisted and atomically reserve the next conflict-free project-wide FIFO public slot")
     p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
     args = p.parse_args(normalize_cli_leading_hyphen_video_ids(argv))
 
@@ -2354,6 +2358,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
                 lang=target_lang,
                 release_tier=release_tier,
             )
+            rebalance_fifo_release_queue()
         print(f"✅ Flipped {target_vid} -> {target_priv} (https://youtu.be/{target_vid})")
         return 0
 
@@ -2383,14 +2388,22 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     eff_privacy = (
-        args.privacy
-        if args.privacy is not None
-        else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+        "unlisted"
+        if args.enqueue_fifo and args.privacy is None
+        else (
+            args.privacy
+            if args.privacy is not None
+            else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+        )
     )
     eff_privacy_editions = (
-        args.privacy_editions
-        if args.privacy_editions is not None
-        else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_editions") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+        "unlisted"
+        if args.enqueue_fifo and args.privacy_editions is None
+        else (
+            args.privacy_editions
+            if args.privacy_editions is not None
+            else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_editions") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+        )
     )
     if eff_privacy == "public" or (args.option_b and eff_privacy_editions == "public"):
         ledger_entries = hydrate_public_release_ledger(persist=False)
@@ -2432,6 +2445,17 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             force_reupload=args.force_reupload,
             sync_strava=args.sync_strava,
         )
+        if args.enqueue_fifo and release_tier != "lab_exercise":
+            if eff_privacy == "public" and eff_privacy_editions != "public":
+                q_ru = enqueue_public_release(delay_or_iso="+18h", lang="ru", kind="option_b_ru", metadata_path=meta_path)
+                print(f"📅 Queued Option B RU in FIFO #{q_ru.get('fifo_seq')}: {q_ru['publish_after_local']} ({q_ru['publish_after_utc']})")
+            elif eff_privacy != "public":
+                pair = enqueue_option_b_pair(metadata_path=meta_path)
+                print(
+                    f"📅 Queued Option B in project-wide FIFO:\n"
+                    f"   EN -> {pair['en']['publish_after_local']} ({pair['en']['publish_after_utc']})\n"
+                    f"   RU -> {pair['ru']['publish_after_local']} ({pair['ru']['publish_after_utc']})"
+                )
         return 0
 
     if should_skip_video_insert_on_resume(meta, force_reupload=args.force_reupload):
@@ -2444,6 +2468,9 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         )
         yt_url = f"https://www.youtube.com/watch?v={vid_id}"
         output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
+        if args.enqueue_fifo and release_tier != "lab_exercise" and eff_privacy != "public":
+            q_entry = enqueue_public_release(delay_or_iso="auto", video_id=vid_id, lang=prim_lang, metadata_path=meta_path)
+            print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')}: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
         return 0
 
     single_mp4 = _resolve_video_path(meta_path, meta["video_file"])
@@ -2484,6 +2511,10 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             release_tier=release_tier,
         )
         meta["went_public_at_utc"] = rec["went_public_at_utc"]
+        rebalance_fifo_release_queue()
+    elif args.enqueue_fifo and release_tier != "lab_exercise":
+        q_entry = enqueue_public_release(delay_or_iso="auto", video_id=vid_id, lang=prim_lang, metadata_path=meta_path)
+        print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')}: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     register_in_archive_index(meta, yt_url)
     output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)

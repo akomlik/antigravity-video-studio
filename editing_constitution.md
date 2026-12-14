@@ -190,19 +190,22 @@
 
 ---
 
-## ARTICLE XXI: ACTIVE "HEAT-OF-PRODUCTION" RELEASE AIR-TRAFFIC CONTROL & AGENT PUSHBACK LAW
+## ARTICLE XXI: PROJECT-WIDE MULTI-CHAT FIFO RELEASE GATE & AGENT PUSHBACK LAW
 
-1. **Mandatory Collision Guard (`agvs_core.release_pacing` · `ReleaseCadenceChallengeError`):**
-   - Maintain `~/.config/antigravity_studio/public_release_ledger.json` (hydrated from `04_Project_Catalog/` + live YouTube channel uploads) recording `(video_id, project_name, lang, release_tier, went_public_at_utc)`.
-   - Block any `public` upload or `unlisted -> public` flip (unless `--force-immediate-public` is explicitly passed) if ANY of these 4 collisions occur:
-     - **(a) Same-Language Collision (`< 36h`):** Another `main_feature` in the **same audio language** (`EN` vs `EN`, or `RU` vs `RU`, e.g., weekend Part 1 & Part 2) went `public` within the last `36 hours`.
-     - **(b) Same-Project `Option B` Sibling Collision (`< 12h`):** The `EN` or `RU` counterpart of the same film went `public` less than `12 hours` ago (`18–24h` stagger recommended).
-     - **(c) Daily Cap Exceeded:** More than `1 EN` and `1 RU` public flip would occur in the same 24-hour window.
+1. **Single Locked Dual-Lane (`EN` / `RU`) FIFO Gate & Singleton `launchd` Dispatcher (`agvs_core.release_pacing`):**
+   - Because films are edited concurrently in isolated chat threads—and holding queued uploads as `unlisted` keeps Strava Line-1 links, Part 1 ↔ Part 2 links, and Option B language comments live immediately (unlike YouTube's `private`-only `publishAt`)—**all chats coordinate through ONE `fcntl.flock`-locked state** (`~/.config/antigravity_studio/release_gate.lock`, `public_release_ledger.json`, and `release_queue.json`) serviced by **ONE singleton `launchd` heartbeat** (`~/Library/LaunchAgents/com.akomlik.agvs.release-queue.plist`, running `agvs-release-queue run` every 15 minutes + on wake).
+   - **STRICT BAN ON AD-HOC SCHEDULERS:** **NEVER** create custom `~/Library/LaunchAgents/*.plist` files, `~/.local/share/agvs_scheduled/*` scripts, `cron`/`at` jobs, or background `sleep` flip scripts in any chat!
+   - **Contention-Aware Daytime FIFO Allocation (`07:30–20:00` Local Time):** Always inspect `./.venv/bin/agvs-release-queue status` before publishing and enqueue delayed `unlisted -> public` flips via `./.venv/bin/agvs-release-queue enqueue --metadata <path>` (or `--enqueue-option-b` / `upload_youtube_api.py --enqueue-fifo`). The allocator simulates across **both** past releases and pending reservations from other chats, assigning the earliest conflict-free `07:30–20:00` local daytime slot and automatically rebalancing remaining items on wake-from-sleep or urgent overrides.
+2. **Mandatory Collision Guard (`ReleaseCadenceChallengeError`):**
+   - Block any `public` upload or `unlisted -> public` flip (unless `--force-immediate-public` is explicitly passed) if ANY of these collisions occur against past ledger releases **or** pending cross-chat FIFO reservations:
+     - **(a) Same-Language Collision (`< 36h`):** Another `main_feature` in the **same audio language** (`EN` vs `EN`, or `RU` vs `RU`) went `public` within `36 hours`.
+     - **(b) Same-Project `Option B` Sibling Collision (`< 12h`):** The `EN` or `RU` counterpart of the same film went `public` `< 12 hours` ago (`≥ 18h` FIFO stagger recommended).
+     - **(c) Daily Cap Exceeded:** More than `1 EN` and `1 RU` (`2` total) public flips in any rolling 24-hour window.
      - **(d) Lab Leak:** `release_tier == "lab_exercise"` is being set to `public`.
-2. **Mandatory "Challenge the Operator" Agent Pushback Rule (`ask_question` Gate):**
-   - Even if Alexander explicitly says *"make both public"* or *"publish Part 1 and Part 2 now"* in chat during a multi-video editing session, the agent **MUST NOT** blindly pass `--force-immediate-public`!
-   - The agent **MUST** pause and challenge the request once via `ask_question`, showing the exact timestamp collision and recommending: *"Keep Part 2 / Edition 2 `unlisted` right now (so cross-links in Part 1's description and pinned comments work immediately!) and queue its `public` flip for `+24h` / `+48h`?"*
-   - Only pass `--force-immediate-public` if Alexander explicitly overrides that warning card; otherwise queue the delayed flip via `agvs-release-queue` (`--queue-public "+48h"` / `--queue-option-b-ru "+18h"`, backed by `~/.config/antigravity_studio/release_queue.json`).
+     - **(e) Cross-Chat FIFO Queue Ahead:** Another chat already has an earlier `pending` reservation waiting in the same language lane.
+3. **Mandatory "Challenge the Operator" Agent Pushback Rule (`ask_question` Gate):**
+   - Even if Alexander explicitly says *"make both public"* or *"publish Part 1 and Part 2 now"* in chat, the agent **MUST NOT** blindly pass `--force-immediate-public`!
+   - Pause and challenge once via `ask_question`, showing the exact collision + next open FIFO slot and recommending keeping the video `unlisted` and enqueuing via `agvs-release-queue enqueue`; only pass `--force-immediate-public` if Alexander explicitly overrides that warning card.
 
 ---
 
