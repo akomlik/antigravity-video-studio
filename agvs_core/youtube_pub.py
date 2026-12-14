@@ -14,7 +14,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import find_binary, get_exports_dir, get_studio_root, redact_private_residence_pii
+from agvs_core.config import (
+    assert_no_private_residence_pii,
+    find_binary,
+    get_exports_dir,
+    get_studio_root,
+    redact_private_residence_pii,
+)
 
 TICKS_PER_SEC = 254016000000
 DEFAULT_YOUTUBE_PRIVACY_STATUS = "unlisted"
@@ -986,6 +992,27 @@ def generate_project_youtube_metadata(
     desc_parts.extend(["", hashtags])
     description_text = "\n".join(desc_parts)
 
+    assert_no_private_residence_pii(
+        {
+            "title": title_primary,
+            "title_ua": localizations.get("ua", {}).get("title"),
+            "title_ru": localizations.get("ru", {}).get("title"),
+            "title_es": localizations.get("es", {}).get("title"),
+            "title_alternatives": [title_alt_1, title_alt_2],
+            "description": description_text,
+            "localizations": localizations,
+            "chapters": chapters_en,
+            "narration_scripts": narration_scripts,
+            "tags": tags,
+        },
+        context=f"{project_name}/generate_youtube_metadata",
+    )
+
+    description_text = sanitize_yt_numeric_hashtags(description_text)
+    for loc_val in localizations.values():
+        if isinstance(loc_val, dict) and isinstance(loc_val.get("description"), str):
+            loc_val["description"] = sanitize_yt_numeric_hashtags(loc_val["description"])
+
     srt_files: dict[str, str] = {}
     en_cues_to_write = srt_en if srt_en else raw_cues
     if en_cues_to_write and not (proj_dir / "captions.en.srt").exists():
@@ -1348,8 +1375,22 @@ def infer_recording_date_iso(meta: dict[str, Any], video_path: Path | None = Non
     return None
 
 
+def sanitize_yt_numeric_hashtags(desc: str) -> str:
+    """
+    Scrub private residence unit numbers (`#373`, `Casa de Oro №373`, `Unit #373`) completely
+    and rewrite harmless standalone numeric pound tokens (`#1`, `Climb #1`, `(#1 & #2)`) into
+    `No. 1` so YouTube's description parser never promotes `#\\d+\\b` into clickable video hashtags.
+    """
+    if not desc:
+        return ""
+    cleaned = redact_private_residence_pii(str(desc))
+    cleaned = re.sub(r"(?<![/\w&])#(\d+)\b", r"No. \1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned
+
+
 def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
-    cleaned = redact_private_residence_pii((desc or "").replace("<", "‹").replace(">", "›"))
+    cleaned = sanitize_yt_numeric_hashtags((desc or "").replace("<", "‹").replace(">", "›"))
     encoded = cleaned.encode("utf-8")
     if len(encoded) <= max_bytes:
         return cleaned
@@ -1360,6 +1401,24 @@ def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
     return truncated.rstrip()
 
 
+def _assert_youtube_metadata_pii_preflight(meta: dict[str, Any], context: str = "youtube_metadata.json") -> None:
+    assert_no_private_residence_pii(
+        {
+            "title": meta.get("title"),
+            "title_ua": meta.get("title_ua"),
+            "title_ru": meta.get("title_ru"),
+            "title_es": meta.get("title_es"),
+            "title_alternatives": meta.get("title_alternatives"),
+            "description": meta.get("description"),
+            "localizations": meta.get("localizations"),
+            "chapters": meta.get("chapters"),
+            "narration_scripts": meta.get("narration_scripts"),
+            "tags": meta.get("tags"),
+        },
+        context=context,
+    )
+
+
 def update_existing_video_via_api(
     meta_path: Path,
     vid_id: str,
@@ -1367,8 +1426,9 @@ def update_existing_video_via_api(
     skip_captions: bool = False,
     youtube: Any | None = None,
 ) -> None:
-    youtube = youtube or get_youtube_service()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    _assert_youtube_metadata_pii_preflight(meta, context=f"{meta_path.parent.name}/youtube_metadata.json")
+    youtube = youtube or get_youtube_service()
     localizations = meta.get("localizations", {})
     rec_date_iso = infer_recording_date_iso(meta)
 
@@ -1440,6 +1500,10 @@ def upload_raw_video(
 ) -> tuple[str, str]:
     from googleapiclient.http import MediaFileUpload
 
+    assert_no_private_residence_pii(
+        {"title": title, "description": description, "tags": tags, "localizations": localizations},
+        context=f"upload_raw_video:{video_path.name}",
+    )
     wire_default_lang = to_youtube_bcp47_lang(default_lang)
     rec_iso = recording_date_iso or infer_recording_date_iso({"title": title}, video_path)
     body: dict[str, Any] = {
@@ -1856,6 +1920,8 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
 
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not args.set_privacy:
+        _assert_youtube_metadata_pii_preflight(meta, context=f"{meta_path.parent.name}/youtube_metadata.json")
 
     if args.set_privacy:
         target_vid, target_priv = args.set_privacy[0].strip(), args.set_privacy[1].strip().lower()

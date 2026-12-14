@@ -1,0 +1,117 @@
+"""v3.1 Hardening, Spec-Reconciliation & Release-Guardrail unit tests (`< 2.0s`, `0` network calls)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from agvs_core.config import (
+    assert_no_private_residence_pii,
+    find_private_residence_pii_leaks,
+    redact_private_residence_pii,
+)
+from agvs_core.timeline_builder import build_project_timeline
+from agvs_core.youtube_pub import (
+    generate_project_youtube_metadata,
+    sanitize_yt_description,
+    sanitize_yt_numeric_hashtags,
+    upload_cli_main,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Universal Residence Unit-Number & `#373` Hashtag Guard
+# ---------------------------------------------------------------------------
+def test_private_residence_pii_blocks_streets_and_all_unit_designators() -> None:
+    blocked_samples = [
+        "Rolling out from Doyle St in San Jose",
+        "Home base on Doyle Street",
+        "Casa de Oro №373 winter base",
+        "Casa de Oro #373 balcony",
+        "casa de oro 373 courtyard",
+        "Back to #373 for borscht",
+        "Квартира №373",
+        "Staying at Apt 12B / Apt. #42",
+        "Apartment 205 view",
+        "Unit #373 upstairs",
+        "Suite 400 or Ste. #8",
+    ]
+    for sample in blocked_samples:
+        assert find_private_residence_pii_leaks(sample), f"Expected PII hit for: {sample!r}"
+        with pytest.raises(ValueError, match="Privacy Law Violation"):
+            assert_no_private_residence_pii(sample, context="unit_test")
+
+    allowed_samples = [
+        "West San Jose morning rollout",
+        "Climbing through Little Tuscany onto W. Panorama Rd",
+        "Descending W. Mariscal Rd in Palm Springs",
+        "Passing the Casa de Oro Entrance Sign on Palm Canyon",
+    ]
+    for allowed in allowed_samples:
+        assert find_private_residence_pii_leaks(allowed) == []
+        assert_no_private_residence_pii(allowed, context="unit_test")
+
+
+def test_yt_description_sanitizer_eliminates_numeric_pound_hashtags() -> None:
+    raw_desc = (
+        "Rolling out of Casa de Oro №373 (#373) for Andreas Climb #1 and Shot (#1 & #2)!\n"
+        "Watch companion clip: https://youtu.be/9W2bew1JSrU\n"
+        "#PalmSprings #4K #CVLink #RoadCycling"
+    )
+    cleaned = sanitize_yt_description(raw_desc)
+    assert "#373" not in cleaned
+    assert "№373" not in cleaned
+    assert "373" not in cleaned
+    assert "Andreas Climb No. 1" in cleaned
+    assert "(No. 1 & No. 2)" in cleaned
+    # Real topic hashtags and 4K tag remain intact
+    assert "#PalmSprings" in cleaned
+    assert "#4K" in cleaned
+    assert "#CVLink" in cleaned
+    assert sanitize_yt_numeric_hashtags("Attempt #1 at summit") == "Attempt No. 1 at summit"
+    assert "373" not in redact_private_residence_pii("Welcome back to Casa de Oro #373!")
+
+
+def test_pii_preflight_fires_in_timeline_metadata_and_upload(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "2026" / "2026-12-03_PII_Test"
+    proj_dir.mkdir(parents=True)
+    spec = {
+        "project_name": proj_dir.name,
+        "bgm_track": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/085bpm_WarmChillhop_Snails_Creatormix.mp3",
+        "bookends": {"enabled": False},
+        "cuts": [{"cut_num": 1, "source": "clip.mp4", "dur": 4.0, "desc": "Balcony at Casa de Oro #373"}],
+    }
+    (proj_dir / "timeline_spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(ValueError, match="Privacy Law Violation"):
+        build_project_timeline(proj_dir, open_gui=False)
+
+    # generate_project_youtube_metadata pre-flight
+    proj_yt = tmp_path / "2026" / "2026-12-04_YT_PII"
+    proj_yt.mkdir(parents=True)
+    (proj_yt / "Storyboard.md").write_text(
+        "# Storyboard\n* **Primary:** `Sunny Desert Loop | Palm Springs`\n\n"
+        "### Narrative Summary\nStarting from Casa de Oro №373 into Little Tuscany.\n",
+        encoding="utf-8",
+    )
+    fake_mp4 = tmp_path / "video.mp4"
+    fake_mp4.write_bytes(b"\x00" * 128)
+    with pytest.raises(ValueError, match="Privacy Law Violation"):
+        generate_project_youtube_metadata(proj_yt, fake_mp4)
+
+    # upload_cli_main pre-flight
+    meta_p = proj_yt / "youtube_metadata.json"
+    meta_p.write_text(
+        json.dumps(
+            {
+                "project_name": proj_yt.name,
+                "video_file": str(fake_mp4),
+                "title": "Sunny Desert Loop | Palm Springs",
+                "description": "Finished at Unit #373 after 40 miles.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Privacy Law Violation"):
+        upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])

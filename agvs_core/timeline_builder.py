@@ -2655,12 +2655,21 @@ def build_project_timeline(
     fcproj_es_path = proj_dir / f"{proj_dir.name}_ES.fcproj"
 
     verify_zero_project_scripts(proj_dir)
+    narration_scripts_disk: Any = None
+    ns_path = proj_dir / "narration_scripts.json"
+    if ns_path.exists():
+        try:
+            narration_scripts_disk = json.loads(ns_path.read_text(encoding="utf-8"))
+        except Exception:
+            narration_scripts_disk = None
     assert_no_private_residence_pii(
         {
             "bookends": spec.get("bookends"),
             "overlays": spec.get("overlays"),
             "live_subtitles": spec.get("live_subtitles"),
             "vo_cues": spec.get("vo_cues"),
+            "narration_scripts": narration_scripts_disk,
+            "cuts_desc": [c.get("desc") for c in (spec.get("cuts") or []) if c.get("desc")],
             "cuts_ai_restore": [
                 {
                     "era_hint": c.get("era_hint") or c.get("nb3_era_hint"),
@@ -2670,7 +2679,7 @@ def build_project_timeline(
                 if c.get("era_hint") or c.get("nb3_era_hint") or c.get("conceptual_illustration")
             ],
         },
-        context_label=f"{proj_dir.name}/timeline_spec.json",
+        context=f"{proj_dir.name}/timeline_spec.json",
     )
     bgm_rel = spec["bgm_track"]
     from agvs_core.config import resolve_bgm_track_path

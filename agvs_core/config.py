@@ -676,15 +676,25 @@ def get_epidemic_sound_api_key() -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Permanent Residence PII Redaction / Pre-Flight Guard
-# (Only permanent San Jose home + exact private unit numbers are blocked;
-# temporary vacation-stay streets in Palm Springs & Mallorca have no Strava
-# privacy radius and may be named freely.)
+# Universal Residence PII & Unit-Number Redaction / Pre-Flight Guard
+# (Permanent San Jose home street names AND private apartment/condo/unit
+# designators across ALL residences—including temporary vacation rentals—are
+# strictly blocked; general neighborhoods & public streets are allowed.)
 # ---------------------------------------------------------------------------
+PRIVATE_RESIDENCE_UNIT_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:(?:#|№)\s*373\b|\b(?:casa\s+de\s+oro\s*(?:#|№)?\s*\d+\b)|\b(?:apt|apartment|unit|suite|ste|condo)\.?\s*(?:#|№)?\s*\d+\b)"
+)
+
 PRIVATE_RESIDENCE_PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bDoyle\s+(?:St|Street|Rd|Road)\.?\b", re.IGNORECASE), "West San Jose"),
-    (re.compile(r"(?<!\w)#\s*373\b", re.IGNORECASE), ""),
-    (re.compile(r"\bUnit\s*#?\s*373\b", re.IGNORECASE), ""),
+    (re.compile(r"\bDoyle\s*(?:St|Street|Rd|Road)\.?\b", re.IGNORECASE), "West San Jose"),
+    (re.compile(r"\bcasa\s+de\s+oro\s*(?:#|№)?\s*\d+\b", re.IGNORECASE), "our Palm Springs base"),
+    (
+        re.compile(
+            r"(?:(?:#|№)\s*373\b|\b(?:apt|apartment|unit|suite|ste|condo)\.?\s*(?:#|№)?\s*\d+\b)",
+            re.IGNORECASE,
+        ),
+        "",
+    ),
 )
 
 
@@ -695,12 +705,13 @@ def redact_private_residence_pii(text: str) -> str:
     out = str(text)
     for pat, repl in PRIVATE_RESIDENCE_PII_RULES:
         out = pat.sub(repl, out)
-    out = re.sub(r" {2,}", " ", out)
-    return out
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r" +([,.;:)!?])", r"\1", out)
+    return out.strip() if text == text.strip() else out
 
 
 def find_private_residence_pii_leaks(payload: Any) -> list[str]:
-    """Return any matched private home/lodging address tokens inside a JSON-serializable spec or string."""
+    """Return any matched private home/lodging address or unit-number tokens inside a JSON-serializable spec or string."""
     blob = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     hits: list[str] = []
     for pat, _ in PRIVATE_RESIDENCE_PII_RULES:
@@ -711,11 +722,17 @@ def find_private_residence_pii_leaks(payload: Any) -> list[str]:
     return hits
 
 
-def assert_no_private_residence_pii(payload: Any, context_label: str = "timeline_spec") -> None:
-    """Raise ValueError if private home/lodging addresses appear in user-facing cards, bookends, VO, or metadata."""
-    hits = find_private_residence_pii_leaks(payload)
+def assert_no_private_residence_pii(
+    text_or_obj: Any,
+    context: str = "",
+    *,
+    context_label: Optional[str] = None,
+) -> None:
+    """Raise ValueError if private home/lodging street names or unit numbers appear in cards, bookends, VO, or metadata."""
+    eff_ctx = (context or context_label or "timeline_spec").strip()
+    hits = find_private_residence_pii_leaks(text_or_obj)
     if hits:
         raise ValueError(
-            f"Privacy Law Violation in {context_label}: private residence/lodging identifier(s) {hits} "
+            f"Privacy Law Violation in {eff_ctx}: private residence/lodging identifier(s) {hits} "
             "must never appear in video cards, bookends, voice-over, subtitles, or published metadata."
         )
