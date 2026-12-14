@@ -1034,13 +1034,13 @@ def build_broadcast_audio_mixes(
             mix_fc = (
                 f"{vo_fc};{bgm_duck_chain};"
                 f"[1:a][2:a][bgm_ducked][vo_master]amix=inputs=4:duration=first:dropout_transition=0:normalize=0[out_master];"
-                f"[out_master]alimiter=limit=0.89:level=false:attack=2[norm_master]"
+                f"[out_master]alimiter=limit=0.78:level=false:attack=2[norm_master]"
             )
         else:
             mix_fc = (
                 f"{bgm_duck_chain};"
                 f"[1:a][2:a][bgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[out_master];"
-                f"[out_master]alimiter=limit=0.89:level=false:attack=2[norm_master]"
+                f"[out_master]alimiter=limit=0.78:level=false:attack=2[norm_master]"
             )
 
         out_wav = proj_dir / f"full_audio_{lang}.wav"

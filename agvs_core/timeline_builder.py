@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -27,6 +28,11 @@ from agvs_core.audio_dsp import (
     resolve_sfx_start_s,
 )
 from agvs_core.bookends import generate_project_bookends
+from agvs_core.camera_color_match import (
+    build_camera_lumetri_effect,
+    build_project_lut_entry,
+    detect_camera_color_profile,
+)
 from agvs_core.config import (
     assert_no_private_residence_pii,
     find_binary,
@@ -36,6 +42,11 @@ from agvs_core.config import (
     get_studio_root,
 )
 from agvs_core.filmcraft_env import verify_filmcraft_environment
+from agvs_core.filmcraft_graphics import (
+    build_vector_graphic_track_clip,
+    is_vector_graphic_overlay,
+    make_graphic_project_item,
+)
 from agvs_core.schemas import CalibrationMediaInTimelineError, RouteContinuityError
 from agvs_core.still_choreography import (
     STILL_PREROLL_S,
@@ -434,6 +445,15 @@ def make_bgm_ducking_effects(
     ]
 
 
+def min_rotation_cover_scale_pct(rotation_deg: float, aspect_w_over_h: float = 16.0 / 9.0) -> float:
+    """Minimum uniform scale (%) required so rotating an aspect-matched frame by `rotation_deg` leaves zero black corners."""
+    rad = abs(math.radians(float(rotation_deg or 0.0)))
+    if rad < 1e-6:
+        return 100.0
+    ratio = max(float(aspect_w_over_h), 1.0 / max(1e-6, float(aspect_w_over_h)))
+    return round((math.cos(rad) + ratio * math.sin(rad)) * 100.0 + 0.6, 2)
+
+
 def make_static_motion(
     src_w: int,
     src_h: int,
@@ -441,6 +461,7 @@ def make_static_motion(
     seq_h: int = 2160,
     scale: float = 100.0,
     pos: tuple[float, float] | list[float] | None = None,
+    rotation: float = 0.0,
 ) -> dict[str, Any]:
     px, py = (float(pos[0]), float(pos[1])) if pos is not None else (seq_w / 2.0, seq_h / 2.0)
     return {
@@ -451,7 +472,7 @@ def make_static_motion(
             "scale": {"value": {"Float": float(scale)}},
             "scale_width": {"value": {"Float": 100.0}},
             "uniform_scale": {"value": {"Bool": True}},
-            "rotation": {"value": {"Float": 0.0}},
+            "rotation": {"value": {"Float": float(rotation)}},
             "anchor": {"value": {"Vec2": {"x": src_w / 2.0, "y": src_h / 2.0}}},
             "anti_flicker": {"value": {"Float": 0.0}},
         },
@@ -939,10 +960,14 @@ def build_fcproj_document(
     seq_h: int = 2160,
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
     bgm_in_s: float = 0.0,
+    overlay_render_mode: str = "vector_graphics",
+    camera_color_match: bool | str = "auto",
 ) -> dict[str, Any]:
     """
-    Construct an in-memory FilmCraft schema v17 `.fcproj` JSON document with:
+    Construct an in-memory FilmCraft schema v19 `.fcproj` JSON document with:
     - 4K UHD (3840x2160) 30fps sequence
+    - Native GPU vector `ItemKind::Graphic` clips on V2/V3 (`overlay_render_mode="vector_graphics"`)
+    - 3-Camera `.cube` color-match LUTs & Lumetri grading on V1 (`camera_color_match="auto"`)
     - Post-bookend zero-gap V1 continuity enforced automatically
     - Caption tracks C1 (`en`), C2 (`uk`), C3 (`ru`) created with `enabled=False` (clean 4K frames)
     - Unified 2.2s `constant_power` A2 outro fade
@@ -1116,9 +1141,15 @@ def build_fcproj_document(
             d_sfx = dur_fn(p) if p.exists() else 0.6
             sfx_ids[sname] = (register_media(p, "AudioOnly", dur_s=d_sfx), d_sfx)
 
+    use_vec_overlays = str(overlay_render_mode or "vector_graphics").strip().lower() != "png"
+    enable_cam_match = str(camera_color_match).strip().lower() not in ("false", "0", "off", "none", "disable")
+    used_lut_profiles: list[str] = []
+
     overlay_ids: dict[str, int] = {}
     overlay_dims: dict[str, tuple[int, int]] = {}
     for ov in expanded_overlays:
+        if use_vec_overlays and is_vector_graphic_overlay(ov):
+            continue
         oname = ov["file"]
         if oname not in overlay_ids:
             p = overlays_dir / oname
@@ -1276,16 +1307,20 @@ def build_fcproj_document(
             clip_scale_to_frame = False
         elif cut.get("motion"):
             mot = cut["motion"]
+            m_rot = float(mot.get("rotation", cut.get("rotation_deg", 0.0)) or 0.0)
             m_scale = float(mot.get("scale", 100.0))
+            if abs(m_rot) > 1e-6 and mot.get("pos") is None:
+                m_scale = max(m_scale, min_rotation_cover_scale_pct(m_rot, seq_w / max(1, seq_h)))
             m_pos = mot.get("pos")
             clip_effects = [
                 make_static_motion(
                     w, h, seq_w, seq_h,
                     scale=m_scale,
                     pos=(float(m_pos[0]), float(m_pos[1])) if m_pos else None,
+                    rotation=m_rot,
                 )
             ]
-            clip_scale_to_frame = False
+            clip_scale_to_frame = bool(mot.get("scale_to_frame", False))
         elif is_still:
             p_still = cuts_resolved_paths[cnum]
             if is_static_chart_or_card(src, w, h, seq_w=seq_w, seq_h=seq_h):
@@ -1339,8 +1374,20 @@ def build_fcproj_document(
             clip_effects = [kb_eff]
             clip_scale_to_frame = False
         else:
-            clip_effects = [make_static_motion(w, h, seq_w, seq_h)]
+            rot_deg = float(cut.get("rotation_deg", 0.0) or 0.0)
+            auto_scale = max(
+                float(cut.get("scale_pct", 100.0) or 100.0),
+                min_rotation_cover_scale_pct(rot_deg, seq_w / max(1, seq_h)),
+            )
+            clip_effects = [make_static_motion(w, h, seq_w, seq_h, scale=auto_scale, rotation=rot_deg)]
             clip_scale_to_frame = True
+
+        if enable_cam_match:
+            cam_prof = detect_camera_color_profile(src, cut=cut, is_still=is_still)
+            if cam_prof:
+                if cam_prof not in used_lut_profiles:
+                    used_lut_profiles.append(cam_prof)
+                clip_effects = [build_camera_lumetri_effect(cam_prof, use_project_lut_ref=True)] + clip_effects
 
         v1_items.append({
             "id": next_id,
@@ -1418,42 +1465,56 @@ def build_fcproj_document(
         curr_frame += dur_frames
 
     for ov in expanded_overlays:
-        oname = ov["file"]
-        st_s = float(ov["start_s"])
-        dur_s = float(ov["dur_s"])
-        fade_in_s = float(ov.get("fade_in_s", 0.25))
-        fade_out_s = float(ov.get("fade_out_s", 0.30))
         target_track = ov.get("track", "V2")
-        ov_src_w, ov_src_h = overlay_dims.get(oname, (seq_w, seq_h))
-        ov_effects = [make_static_motion(ov_src_w, ov_src_h, seq_w, seq_h)]
-        if fade_in_s > 0.01 or fade_out_s > 0.01:
-            ov_effects.append(make_opacity_in_out(dur_s, fade_in_s=fade_in_s, fade_out_s=fade_out_s))
-        item_dict = {
-            "id": next_id,
-            "item": overlay_ids[oname],
-            "name": Path(oname).name,
-            "label": "Cerulean" if target_track == "V2" else ("Mango" if target_track == "V3" else "Lavender"),
-            "start": int(round(st_s * 30)) * ticks_per_frame,
-            "duration": int(round(dur_s * 30)) * ticks_per_frame,
-            "source_in": 0,
-            "speed": 1.0,
-            "reverse": False,
-            "enabled": True,
-            "link": None,
-            "group": None,
-            "effects": ov_effects,
-            "markers": [],
-            "gain_db": 0.0,
-            "frame_hold": None,
-            "scale_to_frame": True,
-        }
+        if use_vec_overlays and is_vector_graphic_overlay(ov):
+            gid = next_id
+            next_id += 1
+            items[str(gid)] = make_graphic_project_item(gid, width=seq_w, height=seq_h)
+            clip_id = next_id
+            next_id += 1
+            item_dict = build_vector_graphic_track_clip(
+                clip_id=clip_id,
+                graphic_item_id=gid,
+                ov=ov,
+                seq_w=seq_w,
+                seq_h=seq_h,
+            )
+        else:
+            oname = ov["file"]
+            st_s = float(ov["start_s"])
+            dur_s = float(ov["dur_s"])
+            fade_in_s = float(ov.get("fade_in_s", 0.25))
+            fade_out_s = float(ov.get("fade_out_s", 0.30))
+            ov_src_w, ov_src_h = overlay_dims.get(oname, (seq_w, seq_h))
+            ov_effects = [make_static_motion(ov_src_w, ov_src_h, seq_w, seq_h)]
+            if fade_in_s > 0.01 or fade_out_s > 0.01:
+                ov_effects.append(make_opacity_in_out(dur_s, fade_in_s=fade_in_s, fade_out_s=fade_out_s))
+            item_dict = {
+                "id": next_id,
+                "item": overlay_ids[oname],
+                "name": Path(oname).name,
+                "label": "Cerulean" if target_track == "V2" else ("Mango" if target_track == "V3" else "Lavender"),
+                "start": int(round(st_s * 30)) * ticks_per_frame,
+                "duration": int(round(dur_s * 30)) * ticks_per_frame,
+                "source_in": 0,
+                "speed": 1.0,
+                "reverse": False,
+                "enabled": True,
+                "link": None,
+                "group": None,
+                "effects": ov_effects,
+                "markers": [],
+                "gain_db": 0.0,
+                "frame_hold": None,
+                "scale_to_frame": True,
+            }
+            next_id += 1
         if target_track == "V4":
             v4_items.append(item_dict)
         elif target_track == "V3":
             v3_items.append(item_dict)
         else:
             v2_items.append(item_dict)
-        next_id += 1
 
     active_vo_map = vo_alt_ids if edition != "en" else vo_en_ids
     vo_speech_windows: list[tuple[float, float]] = []
@@ -1866,29 +1927,34 @@ def build_fcproj_document(
     }
 
     proj_name = f"{proj_dir.name}_{edition.upper()}" if edition != "en" else proj_dir.name
+    project_luts = [build_project_lut_entry(pk, studio_root=studio_root) for pk in used_lut_profiles]
+    project_obj: dict[str, Any] = {
+        "name": proj_name,
+        "settings": {
+            "renderer": "FilmCraft GPU Acceleration (wgpu)",
+            "video_display": "Timecode",
+            "audio_display_samples": True,
+            "default_still_duration": 1270080000000,
+            "default_transition_duration_frames": 24,
+            "default_audio_transition_duration": 254016000000,
+            "ingest": {"enabled": False, "action": "createProxies", "destination": None, "preset": ""},
+            "title_safe": [20.0, 20.0],
+            "action_safe": [10.0, 10.0],
+            "capture_format": "DV",
+            "scratch": {"captured": None, "videoPreviews": None, "audioPreviews": None, "autoSave": None},
+        },
+        "root": {"id": 0, "name": proj_name, "children": root_children},
+        "items": items,
+        "next_id": next_id + 50,
+    }
+    if project_luts:
+        project_obj["luts"] = project_luts
+
     return {
         "format": "filmcraft.project",
-        "schema_version": 17,
-        "generator": "FilmCraft 0.18.0",
-        "project": {
-            "name": proj_name,
-            "settings": {
-                "renderer": "FilmCraft GPU Acceleration (wgpu)",
-                "video_display": "Timecode",
-                "audio_display_samples": True,
-                "default_still_duration": 1270080000000,
-                "default_transition_duration_frames": 24,
-                "default_audio_transition_duration": 254016000000,
-                "ingest": {"enabled": False, "action": "createProxies", "destination": None, "preset": ""},
-                "title_safe": [20.0, 20.0],
-                "action_safe": [10.0, 10.0],
-                "capture_format": "DV",
-                "scratch": {"captured": None, "videoPreviews": None, "audioPreviews": None, "autoSave": None},
-            },
-            "root": {"id": 0, "name": proj_name, "children": root_children},
-            "items": items,
-            "next_id": next_id + 50,
-        },
+        "schema_version": 19,
+        "generator": "FilmCraft 0.21.1",
+        "project": project_obj,
         "view": {
             "open_sequences": [seq_id],
             "active_sequence": seq_id,
@@ -1916,6 +1982,8 @@ def build_fcproj_from_spec(
     seq_h: int = 2160,
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
     bgm_in_s: float = 0.0,
+    overlay_render_mode: str = "vector_graphics",
+    camera_color_match: bool | str = "auto",
 ) -> Path:
     doc = build_fcproj_document(
         proj_dir=proj_dir,
@@ -1934,6 +2002,8 @@ def build_fcproj_from_spec(
         seq_h=seq_h,
         bgm_tracks_spec=bgm_tracks_spec,
         bgm_in_s=bgm_in_s,
+        overlay_render_mode=overlay_render_mode,
+        camera_color_match=camera_color_match,
     )
     fcproj_path.parent.mkdir(parents=True, exist_ok=True)
     fcproj_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -2051,10 +2121,23 @@ def polish_and_render_project(
             ov_its.sort(key=lambda x: int(x.get("start", 0)))
             cleaned_ov_its: list[dict[str, Any]] = []
             for ov_it in ov_its:
-                ov_it["scale_to_frame"] = True
-                for eff in ov_it.get("effects", []):
-                    if eff.get("effect") == "motion":
-                        eff["params"]["position"] = {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}}
+                ov_proj_item = items.get(str(ov_it.get("item")), {})
+                gfx_meta = ov_proj_item.get("kind", {}).get("Graphic")
+                if isinstance(gfx_meta, dict):
+                    ov_it["scale_to_frame"] = False
+                    gw = float(gfx_meta.get("width", seq_w))
+                    gh = float(gfx_meta.get("height", seq_h))
+                    fit_scale = round((seq_w / max(1.0, gw)) * 100.0, 4)
+                    for eff in ov_it.get("effects", []):
+                        if eff.get("effect") == "motion":
+                            eff["params"]["anchor"] = {"value": {"Vec2": {"x": gw / 2.0, "y": gh / 2.0}}}
+                            eff["params"]["position"] = {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}}
+                            eff["params"]["scale"] = {"value": {"Float": fit_scale}}
+                else:
+                    ov_it["scale_to_frame"] = True
+                    for eff in ov_it.get("effects", []):
+                        if eff.get("effect") == "motion":
+                            eff["params"]["position"] = {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}}
                 if cleaned_ov_its and cleaned_ov_its[-1]["start"] + cleaned_ov_its[-1]["duration"] > ov_it["start"]:
                     avail = ov_it["start"] - cleaned_ov_its[-1]["start"]
                     if avail >= ticks_per_frame:
@@ -2646,6 +2729,9 @@ def build_project_timeline(
         seq_w, seq_h = 3840, 2160
         force_res = None
 
+    ov_render_mode = str(spec.get("overlay_render_mode") or "vector_graphics").strip().lower()
+    cam_color_match = spec.get("camera_color_match", "auto")
+
     expanded_overlays_map = render_declarative_overlays(
         overlays_spec,
         overlays_dir,
@@ -2656,6 +2742,7 @@ def build_project_timeline(
         hud_position=spec.get("hud_position", "top_left"),
         hud_opacity=float(spec.get("hud_opacity", 0.50)),
         canvas_size=(seq_w, seq_h),
+        overlay_render_mode=ov_render_mode,
     )
     expanded_overlays_en = expanded_overlays_map["en"]
     expanded_overlays_ru = expanded_overlays_map["ru"]
@@ -2685,12 +2772,14 @@ def build_project_timeline(
         cuts_spec, expanded_overlays_en, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="en", seq_w=seq_w, seq_h=seq_h,
         bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+        overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
     )
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
         cuts_spec, expanded_overlays_ru, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
         bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+        overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
     )
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
     polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
@@ -2702,6 +2791,7 @@ def build_project_timeline(
             cuts_spec, expanded_overlays_es, boosted_dialogs, sfx_cues, vo_cues,
             riding_gain_db=riding_gain_db, edition="es", seq_w=seq_w, seq_h=seq_h,
             bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+            overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
         )
         polish_and_render_project(fcproj_es_path, allow_used_music=allow_used_music, force_resolution=force_res)
 

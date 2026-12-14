@@ -1639,8 +1639,9 @@ def render_declarative_overlays(
     hud_position: str = "top_left",
     hud_opacity: float = DEFAULT_HUD_OPACITY,
     canvas_size: tuple[int, int] = (3840, 2160),
+    overlay_render_mode: str = "vector_graphics",
 ) -> dict[str, list[dict]] | list[dict]:
-    """Render declarative RGBA overlay PNGs at `canvas_size` and expand edition-specific timeline item lists."""
+    """Render declarative overlays (FilmCraft v0.21.1+ vector graphics on V2/V3 by default, or RGBA PNGs) and expand edition-specific timeline item lists."""
     overlays_dir.mkdir(parents=True, exist_ok=True)
     live_hud_dir = overlays_dir / "live_hud"
     live_hud_dir.mkdir(parents=True, exist_ok=True)
@@ -1939,6 +1940,9 @@ def render_declarative_overlays(
                 })
             continue
 
+        eff_ov_mode = str(ov.get("render_mode") or overlay_render_mode or "vector_graphics").strip().lower()
+        use_vector_gfx = eff_ov_mode != "png"
+
         if kind == "translation_subtitle":
             sub_items = _expand_auto_paginated_sub_items(ov)
             n_sub = len(sub_items)
@@ -1955,14 +1959,14 @@ def render_declarative_overlays(
                 if spoken_lang == "en":
                     trans_ru = s_item.get("russian") or s_item.get("translation", "")
                     fname_ru = f"{base_name}_ru.png" if not base_name.endswith("_ru") else f"{base_name}.png"
-                    if not skip_render:
+                    if not skip_render and not use_vector_gfx:
                         render_translation_subtitle_card(
                             translation_text=trans_ru,
                             out_png=overlays_dir / fname_ru,
                             single_language=True,
                             target_lang="ru",
                         )
-                    expanded_items_ru.append({
+                    sub_ru_entry = {
                         "file": fname_ru,
                         "start_s": start_s,
                         "dur_s": dur_s,
@@ -1970,18 +1974,26 @@ def render_declarative_overlays(
                         "fade_in_s": fade_in,
                         "fade_out_s": fade_out,
                         "desc": s_item.get("desc", f"RU Translation Subtitle: {trans_ru[:30]}"),
-                    })
+                    }
+                    if use_vector_gfx:
+                        sub_ru_entry["vector_graphic"] = {
+                            "kind": "translation_subtitle",
+                            "translation_text": trans_ru,
+                            "target_lang": "ru",
+                            "accent": accent_name,
+                        }
+                    expanded_items_ru.append(sub_ru_entry)
                 elif spoken_lang == "ru":
                     trans_en = s_item.get("english") or s_item.get("translation", "")
                     fname_en = f"{base_name}_en.png" if not base_name.endswith("_en") else f"{base_name}.png"
-                    if not skip_render:
+                    if not skip_render and not use_vector_gfx:
                         render_translation_subtitle_card(
                             translation_text=trans_en,
                             out_png=overlays_dir / fname_en,
                             single_language=True,
                             target_lang="en",
                         )
-                    expanded_items_en.append({
+                    sub_en_entry = {
                         "file": fname_en,
                         "start_s": start_s,
                         "dur_s": dur_s,
@@ -1989,20 +2001,28 @@ def render_declarative_overlays(
                         "fade_in_s": fade_in,
                         "fade_out_s": fade_out,
                         "desc": s_item.get("desc", f"EN Translation Subtitle: {trans_en[:30]}"),
-                    })
+                    }
+                    if use_vector_gfx:
+                        sub_en_entry["vector_graphic"] = {
+                            "kind": "translation_subtitle",
+                            "translation_text": trans_en,
+                            "target_lang": "en",
+                            "accent": accent_name,
+                        }
+                    expanded_items_en.append(sub_en_entry)
                 else:
                     trans_en = s_item.get("english") or s_item.get("translation", "")
                     trans_ru = s_item.get("russian") or s_item.get("translation_ru") or trans_en
                     if trans_en:
                         fname_en = f"{base_name}_en.png" if not base_name.endswith("_en") else f"{base_name}.png"
-                        if not skip_render:
+                        if not skip_render and not use_vector_gfx:
                             render_translation_subtitle_card(
                                 translation_text=trans_en,
                                 out_png=overlays_dir / fname_en,
                                 single_language=True,
                                 target_lang="en",
                             )
-                        expanded_items_en.append({
+                        sub_en_entry = {
                             "file": fname_en,
                             "start_s": start_s,
                             "dur_s": dur_s,
@@ -2010,17 +2030,25 @@ def render_declarative_overlays(
                             "fade_in_s": fade_in,
                             "fade_out_s": fade_out,
                             "desc": s_item.get("desc", f"EN Translation Subtitle: {trans_en[:30]}"),
-                        })
+                        }
+                        if use_vector_gfx:
+                            sub_en_entry["vector_graphic"] = {
+                                "kind": "translation_subtitle",
+                                "translation_text": trans_en,
+                                "target_lang": "en",
+                                "accent": accent_name,
+                            }
+                        expanded_items_en.append(sub_en_entry)
                     if trans_ru:
                         fname_ru = f"{base_name}_ru.png" if not base_name.endswith("_ru") else f"{base_name}.png"
-                        if not skip_render:
+                        if not skip_render and not use_vector_gfx:
                             render_translation_subtitle_card(
                                 translation_text=trans_ru,
                                 out_png=overlays_dir / fname_ru,
                                 single_language=True,
                                 target_lang="ru",
                             )
-                        expanded_items_ru.append({
+                        sub_ru_entry = {
                             "file": fname_ru,
                             "start_s": start_s,
                             "dur_s": dur_s,
@@ -2028,7 +2056,15 @@ def render_declarative_overlays(
                             "fade_in_s": fade_in,
                             "fade_out_s": fade_out,
                             "desc": s_item.get("desc", f"RU Translation Subtitle: {trans_ru[:30]}"),
-                        })
+                        }
+                        if use_vector_gfx:
+                            sub_ru_entry["vector_graphic"] = {
+                                "kind": "translation_subtitle",
+                                "translation_text": trans_ru,
+                                "target_lang": "ru",
+                                "accent": accent_name,
+                            }
+                        expanded_items_ru.append(sub_ru_entry)
 
                 if spoken_lang != "es":
                     trans_es = s_item.get("spanish") or ov.get("spanish") or ""
@@ -2037,14 +2073,14 @@ def render_declarative_overlays(
                         ov_base = Path(ov.get("file", base_name)).stem
                         for es_idx, es_pg in enumerate(es_pages):
                             fname_es = f"{ov_base}_es_p{es_idx + 1:02d}.png" if len(es_pages) > 1 else f"{ov_base}_es.png"
-                            if not skip_render:
+                            if not skip_render and not use_vector_gfx:
                                 render_translation_subtitle_card(
                                     translation_text=es_pg["text"],
                                     out_png=overlays_dir / fname_es,
                                     single_language=True,
                                     target_lang="es",
                                 )
-                            expanded_items_es.append({
+                            sub_es_entry = {
                                 "file": fname_es,
                                 "start_s": float(es_pg["start_s"]),
                                 "dur_s": float(es_pg["dur_s"]),
@@ -2052,7 +2088,15 @@ def render_declarative_overlays(
                                 "fade_in_s": 0.25 if es_idx == 0 else 0.0,
                                 "fade_out_s": 0.30 if es_idx == len(es_pages) - 1 else 0.0,
                                 "desc": f"ES Translation Subtitle: {es_pg['text'][:30]}",
-                            })
+                            }
+                            if use_vector_gfx:
+                                sub_es_entry["vector_graphic"] = {
+                                    "kind": "translation_subtitle",
+                                    "translation_text": es_pg["text"],
+                                    "target_lang": "es",
+                                    "accent": accent_name,
+                                }
+                            expanded_items_es.append(sub_es_entry)
             continue
 
         is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third")
@@ -2070,7 +2114,15 @@ def render_declarative_overlays(
         has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map" or is_animated_mov
         has_es_text = any(k.endswith("_es") for k in ov.keys())
 
-        if not skip_render:
+        is_vector_badge = use_vector_gfx and kind in (
+            "character_badge",
+            "context_card",
+            "stat_callout",
+            "flashback_badge",
+            "coaching_card",
+        )
+
+        if not skip_render and not is_vector_badge:
             if kind == "coaching_card":
                 bg_alpha = int(ov.get("bg_alpha", 232))
                 render_upper_third_coaching_card(
@@ -2250,7 +2302,7 @@ def render_declarative_overlays(
             "desc": ov.get("desc", file_en),
         }
         item_ru = {
-            "file": file_ru if (has_ru_text or (overlays_dir / file_ru).exists()) else file_en,
+            "file": file_ru if (has_ru_text or is_vector_badge or (overlays_dir / file_ru).exists()) else file_en,
             "start_s": float(ov["start_s"]),
             "dur_s": float(ov["dur_s"]),
             "track": ov.get("track", "V2"),
@@ -2259,7 +2311,7 @@ def render_declarative_overlays(
             "desc": ov.get("desc_ru") or ov.get("desc", file_ru),
         }
         item_es = {
-            "file": file_es if (has_es_text or (overlays_dir / file_es).exists()) else file_en,
+            "file": file_es if (has_es_text or is_vector_badge or (overlays_dir / file_es).exists()) else file_en,
             "start_s": float(ov["start_s"]),
             "dur_s": float(ov["dur_s"]),
             "track": ov.get("track", "V2"),
@@ -2267,6 +2319,60 @@ def render_declarative_overlays(
             "fade_out_s": float(ov.get("fade_out_s", default_fo)),
             "desc": ov.get("desc_es") or ov.get("desc", file_es),
         }
+        if is_vector_badge:
+            bg_op = round(int(ov.get("bg_alpha", 240)) / 255.0 * 100.0, 1)
+            pill_en = ov.get("date_event", "") if kind == "flashback_badge" else ov.get("pill", "")
+            sub_en = ov.get("detail", "") if kind == "flashback_badge" else ov.get("subtitle", "")
+            pill_ru = (
+                (ov.get("date_event_ru") or pill_en)
+                if kind == "flashback_badge"
+                else (ov.get("pill_ru") if "pill_ru" in ov else pill_en)
+            )
+            sub_ru = (
+                (ov.get("detail_ru") or sub_en)
+                if kind == "flashback_badge"
+                else (ov.get("subtitle_ru") if "subtitle_ru" in ov else sub_en)
+            )
+            pill_es = (
+                (ov.get("date_event_es") or pill_en)
+                if kind == "flashback_badge"
+                else (ov.get("pill_es") if "pill_es" in ov else pill_en)
+            )
+            sub_es = (
+                (ov.get("detail_es") or sub_en)
+                if kind == "flashback_badge"
+                else (ov.get("subtitle_es") if "subtitle_es" in ov else sub_en)
+            )
+            item_en["vector_graphic"] = {
+                "kind": "badge",
+                "badge_kind": kind,
+                "title": ov.get("title", ""),
+                "subtitle": sub_en,
+                "pill_text": pill_en,
+                "position": pos,
+                "accent": accent_name,
+                "bg_opacity": bg_op,
+            }
+            item_ru["vector_graphic"] = {
+                "kind": "badge",
+                "badge_kind": kind,
+                "title": ov.get("title_ru") or ov.get("title", ""),
+                "subtitle": sub_ru,
+                "pill_text": pill_ru,
+                "position": pos,
+                "accent": accent_name,
+                "bg_opacity": bg_op,
+            }
+            item_es["vector_graphic"] = {
+                "kind": "badge",
+                "badge_kind": kind,
+                "title": ov.get("title_es") or ov.get("title", ""),
+                "subtitle": sub_es,
+                "pill_text": pill_es,
+                "position": pos,
+                "accent": accent_name,
+                "bg_opacity": bg_op,
+            }
         expanded_items_en.append(item_en)
         expanded_items_ru.append(item_ru)
         expanded_items_es.append(item_es)

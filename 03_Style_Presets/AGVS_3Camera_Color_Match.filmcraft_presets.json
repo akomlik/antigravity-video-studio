@@ -1,0 +1,1931 @@
+{
+  "format": "filmcraft.effect-presets",
+  "version": 1,
+  "presets": [
+    {
+      "name": "AGVS 1 · DJI Action 5 Pro (10-bit Hero Reference)",
+      "description": "Subtle filmic micro-contrast S-curve & true desert/Mediterranean sky fidelity for DJI Osmo Action 5 Pro 10-bit BT.709.",
+      "keyframes": "Scale",
+      "source_duration": 1270080000000,
+      "source_size": [
+        3840,
+        2160
+      ],
+      "effects": [
+        {
+          "effect": "lumetri",
+          "enabled": true,
+          "params": {
+            "basic_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "blacks": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "contrast": {
+              "value": {
+                "Float": 6.0
+              }
+            },
+            "creative_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "creative_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "curve_blue": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_green": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_luma": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.25,
+                    0.238
+                  ],
+                  [
+                    0.5,
+                    0.505
+                  ],
+                  [
+                    0.78,
+                    0.792
+                  ],
+                  [
+                    1.0,
+                    0.9938
+                  ]
+                ]
+              }
+            },
+            "curve_red": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curves_hdr_range": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "curves_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "exposure": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "faded_film": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_specular": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_white": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "highlight_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "highlights": {
+              "value": {
+                "Float": -4.0
+              }
+            },
+            "hsl_blur": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_denoise": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue_range": {
+              "value": {
+                "Float": 30.0
+              }
+            },
+            "hsl_hue_shift": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_luma_max": {
+              "value": {
+                "Float": 95.0
+              }
+            },
+            "hsl_luma_min": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "hsl_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "hsl_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "hsl_sat_min": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hsl_show_mask": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "hsl_soft": {
+              "value": {
+                "Float": 20.0
+              }
+            },
+            "hsl_temp": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hue_vs_hue": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_luma": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "input_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "look": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "look_intensity": {
+              "value": {
+                "Float": 65.0
+              }
+            },
+            "look_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "luma_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "sat_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "saturation": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "shadow_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "shadows": {
+              "value": {
+                "Float": 3.0
+              }
+            },
+            "sharpen": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "temperature": {
+              "value": {
+                "Float": 1.5
+              }
+            },
+            "tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "vibrance": {
+              "value": {
+                "Float": 4.0
+              }
+            },
+            "vignette_amount": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "vignette_feather": {
+              "value": {
+                "Float": 55.0
+              }
+            },
+            "vignette_midpoint": {
+              "value": {
+                "Float": 50.0
+              }
+            },
+            "vignette_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "vignette_roundness": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_highlights": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_highlights_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_midtones": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_midtones_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_shadows": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_shadows_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheels_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "whites": {
+              "value": {
+                "Float": 0.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "AGVS 2 · BleeqUP Rover -> DJI Action 5 (-0.3EV Match)",
+      "description": "Equalizes 0.0EV BleeqUP Rover glasses clips & stills (VIDEO_*.MP4 / IMG_17*.JPG) to -0.3EV DJI Action 5 Pro 10-bit BT.709: trims +0.22EV midtone lift, anchors milky HDR blacks without crushing shade, rolls off bright sky highlights achromatically, and restores chroma.",
+      "keyframes": "Scale",
+      "source_duration": 1270080000000,
+      "source_size": [
+        3840,
+        2160
+      ],
+      "effects": [
+        {
+          "effect": "lumetri",
+          "enabled": true,
+          "params": {
+            "basic_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "blacks": {
+              "value": {
+                "Float": -7.0
+              }
+            },
+            "contrast": {
+              "value": {
+                "Float": 12.0
+              }
+            },
+            "creative_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "creative_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "curve_blue": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_green": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_luma": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.25,
+                    0.238
+                  ],
+                  [
+                    0.5,
+                    0.505
+                  ],
+                  [
+                    0.78,
+                    0.792
+                  ],
+                  [
+                    1.0,
+                    0.9762
+                  ]
+                ]
+              }
+            },
+            "curve_red": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curves_hdr_range": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "curves_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "exposure": {
+              "value": {
+                "Float": -0.16
+              }
+            },
+            "faded_film": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_specular": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_white": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "highlight_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "highlights": {
+              "value": {
+                "Float": -26.0
+              }
+            },
+            "hsl_blur": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_denoise": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue_range": {
+              "value": {
+                "Float": 30.0
+              }
+            },
+            "hsl_hue_shift": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_luma_max": {
+              "value": {
+                "Float": 95.0
+              }
+            },
+            "hsl_luma_min": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "hsl_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "hsl_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "hsl_sat_min": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hsl_show_mask": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "hsl_soft": {
+              "value": {
+                "Float": 20.0
+              }
+            },
+            "hsl_temp": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hue_vs_hue": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_luma": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "input_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "look": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "look_intensity": {
+              "value": {
+                "Float": 78.0
+              }
+            },
+            "look_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "luma_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "sat_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "saturation": {
+              "value": {
+                "Float": 103.5
+              }
+            },
+            "shadow_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "shadows": {
+              "value": {
+                "Float": -2.0
+              }
+            },
+            "sharpen": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "temperature": {
+              "value": {
+                "Float": 3.5
+              }
+            },
+            "tint": {
+              "value": {
+                "Float": -1.0
+              }
+            },
+            "vibrance": {
+              "value": {
+                "Float": 11.0
+              }
+            },
+            "vignette_amount": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "vignette_feather": {
+              "value": {
+                "Float": 55.0
+              }
+            },
+            "vignette_midpoint": {
+              "value": {
+                "Float": 50.0
+              }
+            },
+            "vignette_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "vignette_roundness": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_highlights": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_highlights_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_midtones": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_midtones_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_shadows": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_shadows_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheels_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "whites": {
+              "value": {
+                "Float": -8.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "AGVS 3 · iPhone 15 Pro Video -> DJI Action 5 Match",
+      "description": "Harmonizes -0.3EV iPhone 15 Pro video (IMG_*.MOV / A001_*.MOV) Smart-HDR highlights & warmth seamlessly with DJI Action 5 Pro.",
+      "keyframes": "Scale",
+      "source_duration": 1270080000000,
+      "source_size": [
+        3840,
+        2160
+      ],
+      "effects": [
+        {
+          "effect": "lumetri",
+          "enabled": true,
+          "params": {
+            "basic_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "blacks": {
+              "value": {
+                "Float": -2.0
+              }
+            },
+            "contrast": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "creative_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "creative_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "curve_blue": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_green": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_luma": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.25,
+                    0.238
+                  ],
+                  [
+                    0.5,
+                    0.505
+                  ],
+                  [
+                    0.78,
+                    0.792
+                  ],
+                  [
+                    1.0,
+                    0.9888
+                  ]
+                ]
+              }
+            },
+            "curve_red": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curves_hdr_range": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "curves_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "exposure": {
+              "value": {
+                "Float": -0.05
+              }
+            },
+            "faded_film": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_specular": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_white": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "highlight_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "highlights": {
+              "value": {
+                "Float": -10.0
+              }
+            },
+            "hsl_blur": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_denoise": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue_range": {
+              "value": {
+                "Float": 30.0
+              }
+            },
+            "hsl_hue_shift": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_luma_max": {
+              "value": {
+                "Float": 95.0
+              }
+            },
+            "hsl_luma_min": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "hsl_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "hsl_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "hsl_sat_min": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hsl_show_mask": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "hsl_soft": {
+              "value": {
+                "Float": 20.0
+              }
+            },
+            "hsl_temp": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hue_vs_hue": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_luma": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "input_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "look": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "look_intensity": {
+              "value": {
+                "Float": 70.0
+              }
+            },
+            "look_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "luma_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "sat_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "saturation": {
+              "value": {
+                "Float": 98.5
+              }
+            },
+            "shadow_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "shadows": {
+              "value": {
+                "Float": 1.0
+              }
+            },
+            "sharpen": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "temperature": {
+              "value": {
+                "Float": -2.5
+              }
+            },
+            "tint": {
+              "value": {
+                "Float": 1.0
+              }
+            },
+            "vibrance": {
+              "value": {
+                "Float": 3.0
+              }
+            },
+            "vignette_amount": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "vignette_feather": {
+              "value": {
+                "Float": 55.0
+              }
+            },
+            "vignette_midpoint": {
+              "value": {
+                "Float": 50.0
+              }
+            },
+            "vignette_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "vignette_roundness": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_highlights": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_highlights_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_midtones": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_midtones_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_shadows": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_shadows_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheels_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "whites": {
+              "value": {
+                "Float": -4.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "AGVS 4 · iPhone 15 Pro Still -> -0.3EV Video Match",
+      "description": "Equalizes un-preset Smart-HDR iPhone stills (IMG_*.HEIC -> .jpg) down to the -0.3EV DJI Action 5 Pro & iPhone video baseline while keeping faces open under helmet/hat shade.",
+      "keyframes": "Scale",
+      "source_duration": 1270080000000,
+      "source_size": [
+        3840,
+        2160
+      ],
+      "effects": [
+        {
+          "effect": "lumetri",
+          "enabled": true,
+          "params": {
+            "basic_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "blacks": {
+              "value": {
+                "Float": -3.0
+              }
+            },
+            "contrast": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "creative_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "creative_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "curve_blue": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_green": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_luma": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    0.25,
+                    0.238
+                  ],
+                  [
+                    0.5,
+                    0.505
+                  ],
+                  [
+                    0.78,
+                    0.792
+                  ],
+                  [
+                    1.0,
+                    0.98
+                  ]
+                ]
+              }
+            },
+            "curve_red": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curves_hdr_range": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "curves_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "exposure": {
+              "value": {
+                "Float": -0.15
+              }
+            },
+            "faded_film": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_specular": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_white": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "highlight_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "highlights": {
+              "value": {
+                "Float": -28.0
+              }
+            },
+            "hsl_blur": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_denoise": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue_range": {
+              "value": {
+                "Float": 30.0
+              }
+            },
+            "hsl_hue_shift": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_luma_max": {
+              "value": {
+                "Float": 95.0
+              }
+            },
+            "hsl_luma_min": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "hsl_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "hsl_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "hsl_sat_min": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hsl_show_mask": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "hsl_soft": {
+              "value": {
+                "Float": 20.0
+              }
+            },
+            "hsl_temp": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hue_vs_hue": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_luma": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "input_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "look": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "look_intensity": {
+              "value": {
+                "Float": 75.0
+              }
+            },
+            "look_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "luma_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "sat_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "saturation": {
+              "value": {
+                "Float": 97.5
+              }
+            },
+            "shadow_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "shadows": {
+              "value": {
+                "Float": 8.0
+              }
+            },
+            "sharpen": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "temperature": {
+              "value": {
+                "Float": -1.5
+              }
+            },
+            "tint": {
+              "value": {
+                "Float": 0.5
+              }
+            },
+            "vibrance": {
+              "value": {
+                "Float": -1.0
+              }
+            },
+            "vignette_amount": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "vignette_feather": {
+              "value": {
+                "Float": 55.0
+              }
+            },
+            "vignette_midpoint": {
+              "value": {
+                "Float": 50.0
+              }
+            },
+            "vignette_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "vignette_roundness": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_highlights": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_highlights_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_midtones": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_midtones_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_shadows": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_shadows_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheels_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "whites": {
+              "value": {
+                "Float": -10.0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "AGVS 5 · Warm Vintage Archival Flashback",
+      "description": "Warm Mediterranean nostalgic grade with lifted parchment blacks & soft vignette for historical flashbacks.",
+      "keyframes": "Scale",
+      "source_duration": 1270080000000,
+      "source_size": [
+        3840,
+        2160
+      ],
+      "effects": [
+        {
+          "effect": "lumetri",
+          "enabled": true,
+          "params": {
+            "basic_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "blacks": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "contrast": {
+              "value": {
+                "Float": 8.0
+              }
+            },
+            "creative_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "creative_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "curve_blue": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_green": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curve_luma": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.018
+                  ],
+                  [
+                    0.25,
+                    0.238
+                  ],
+                  [
+                    0.5,
+                    0.505
+                  ],
+                  [
+                    0.78,
+                    0.792
+                  ],
+                  [
+                    1.0,
+                    0.985
+                  ]
+                ]
+              }
+            },
+            "curve_red": {
+              "value": {
+                "Curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ]
+              }
+            },
+            "curves_hdr_range": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "curves_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "exposure": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "faded_film": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hdr_specular": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hdr_white": {
+              "value": {
+                "Float": 1000.0
+              }
+            },
+            "highlight_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "highlights": {
+              "value": {
+                "Float": -8.0
+              }
+            },
+            "hsl_blur": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_denoise": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_hue_range": {
+              "value": {
+                "Float": 30.0
+              }
+            },
+            "hsl_hue_shift": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_luma_max": {
+              "value": {
+                "Float": 95.0
+              }
+            },
+            "hsl_luma_min": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "hsl_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "hsl_sat": {
+              "value": {
+                "Float": 100.0
+              }
+            },
+            "hsl_sat_min": {
+              "value": {
+                "Float": 10.0
+              }
+            },
+            "hsl_show_mask": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "hsl_soft": {
+              "value": {
+                "Float": 20.0
+              }
+            },
+            "hsl_temp": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hsl_tint": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "hue_vs_hue": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_luma": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "hue_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "input_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "look": {
+              "value": {
+                "Choice": 0
+              }
+            },
+            "look_intensity": {
+              "value": {
+                "Float": 85.0
+              }
+            },
+            "look_lut": {
+              "value": {
+                "Text": ""
+              }
+            },
+            "luma_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "sat_vs_sat": {
+              "value": {
+                "Curve": []
+              }
+            },
+            "saturation": {
+              "value": {
+                "Float": 92.0
+              }
+            },
+            "shadow_tint": {
+              "value": {
+                "Color": [
+                  0.5,
+                  0.5,
+                  0.5,
+                  1.0
+                ]
+              }
+            },
+            "shadows": {
+              "value": {
+                "Float": 5.0
+              }
+            },
+            "sharpen": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "temperature": {
+              "value": {
+                "Float": 14.0
+              }
+            },
+            "tint": {
+              "value": {
+                "Float": 2.0
+              }
+            },
+            "vibrance": {
+              "value": {
+                "Float": -4.0
+              }
+            },
+            "vignette_amount": {
+              "value": {
+                "Float": -1.1
+              }
+            },
+            "vignette_feather": {
+              "value": {
+                "Float": 55.0
+              }
+            },
+            "vignette_midpoint": {
+              "value": {
+                "Float": 50.0
+              }
+            },
+            "vignette_on": {
+              "value": {
+                "Bool": true
+              }
+            },
+            "vignette_roundness": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_highlights": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_highlights_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_midtones": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_midtones_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheel_shadows": {
+              "value": {
+                "Vec2": {
+                  "x": 0.0,
+                  "y": 0.0
+                }
+              }
+            },
+            "wheel_shadows_l": {
+              "value": {
+                "Float": 0.0
+              }
+            },
+            "wheels_on": {
+              "value": {
+                "Bool": false
+              }
+            },
+            "whites": {
+              "value": {
+                "Float": 0.0
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

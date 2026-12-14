@@ -162,7 +162,11 @@ def fetch_and_render_vintage_basemap(
     b_min_lon = min_lon - margin * lon_span
     b_max_lon = max_lon + margin * lon_span
 
-    if max(lat_span, lon_span) < 0.35:
+    if max(lat_span, lon_span) <= 0.05:
+        zoom = 14
+    elif max(lat_span, lon_span) <= 0.12:
+        zoom = 13
+    elif max(lat_span, lon_span) < 0.35:
         zoom = 12
     elif max(lat_span, lon_span) < 0.45:
         zoom = 11
@@ -985,6 +989,17 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     t_lat = spec.get("turnaround_lat")
     t_lon = spec.get("turnaround_lon")
     t_latlon = (float(t_lat), float(t_lon)) if (t_lat is not None and t_lon is not None) else None
+    if not pts and s_latlon is None and t_latlon is None:
+        loc_hint = f"{spec.get('place_name', '')} {spec.get('route_subtitle', '')} {spec.get('short_title', '')}".upper()
+        if any(k in loc_hint for k in ("PALM SPRINGS", "ПАЛМ-СПРИНГС", "COACHELLA", "CV LINK", "LAS PALMAS")):
+            s_latlon = (33.8294, -116.5468)
+            t_latlon = (33.8211, -116.5492)
+        elif any(k in loc_hint for k in ("SAN JOSE", "САН-ХОСЕ", "BAY AREA", "SANTA CRUZ")):
+            s_latlon = (37.3382, -121.8863)
+            t_latlon = (37.2358, -121.9624)
+        elif any(k in loc_hint for k in ("CALIFORNIA", "КАЛИФОРНИЯ")):
+            s_latlon = (36.7783, -119.4179)
+            t_latlon = (34.0522, -118.2437)
     use_farthest = bool(spec.get("elevation_ft", 1000) < 1000)
     basemap_img, projected_pts, start_px, summit_px = fetch_and_render_vintage_basemap(
         pts, map_w, map_h, target_latlon=t_latlon, use_farthest=use_farthest, start_latlon=s_latlon

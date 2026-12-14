@@ -1,4 +1,4 @@
-"""FilmCraft environment version gate (>= v0.17.0), CLI auto-sync, and MCP capability snapshot diffing."""
+"""FilmCraft environment version gate (>= v0.21.1), CLI auto-sync, and MCP capability snapshot diffing."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from typing import Any
 
 from agvs_core.config import find_binary, get_studio_root
 
-MIN_FILMCRAFT_VERSION = "0.17.0"
+MIN_FILMCRAFT_VERSION = "0.21.1"
 APP_PLIST = Path("/Applications/FilmCraft.app/Contents/Info.plist")
 GITHUB_LATEST_API = "https://api.github.com/repos/storytold/filmcraft/releases/latest"
 
