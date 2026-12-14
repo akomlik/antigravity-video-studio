@@ -63,11 +63,14 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
      - `Always ON — Show Telemetry HUD on all video clips`
      - `OFF — Hide Telemetry HUD completely (clean screen)`
 
-5. **Question 5: YouTube Publishing Mode**
+5. **Question 5: YouTube Publishing Mode & Release Tier (`Option A` vs. `Option B` + `release_tier`)**
+   - **`Option A` (Routine Rides & Workouts):** 1 clean 4K EN Master on YouTube (`EN`/`UA`/`RU` `.srt` CC) + `_RU.mp4` on Flickr (auto-rendering `_RU_1080p.mp4` via `PRESET_FLICKR_1080P_LANDSCAPE` whenever the 4K `_RU.mp4` exceeds Flickr's `< 980 MB` / `1 GB` upload cap).
+   - **`Option B` (Epic / Signature Cycling Rides [e.g., *Indian Canyons PR*], Couples/Anniversary Films, Travelogues & Architecture):** Dual **4K UHD** Voiced Editions on YouTube (`EN` 4K + `RU` 4K with localized `thumbnail_ru.jpg`, staggered `18–24h` apart via `agvs-release-queue --queue-option-b-ru "+18h"`) + Flickr `< 980 MB` `_RU` upload.
+   - **`lab_exercise` Release Tier (`release_tier: "lab_exercise"`):** Hardware/mic/FOV benchmarks, cockpit tests, and raw Simon Horrocks 9-day drills stay permanently `unlisted`, auto-insert into the public playlist `"AGVS Filmmaking & Gear Lab"`, and skip Strava activity title overwriting.
    - Options:
-     - `(Recommended for rides/workouts) Option A — 1 Clean 4K Master (Unlisted) + EN/UA/RU Subtitles`
-     - `(Recommended for travel/architecture/flagship stories) Option B — Dual 4K Voiced Editions (EN + RU in 4K, Staggered Public ~2x Reach)`
-     - `Option B (3 Editions) — Separate Voiced Videos (EN + UA + RU)`
+     - `(Recommended for routine rides/workouts) Option A — 1 Clean 4K EN Master (Unlisted) + EN/UA/RU .srt CC + Flickr <980MB _RU`
+     - `(Recommended for epic/signature rides, couples/anniversary, travel & architecture) Option B — Dual 4K UHD Voiced Editions (EN 4K + RU 4K staggered 18–24h, ~2x Reach) + Flickr <980MB _RU`
+     - `Lab / Gear / Course Drill (release_tier: lab_exercise) — Permanent Unlisted in "AGVS Filmmaking & Gear Lab" playlist (no Strava title overwrite)`
      - `English Only (1 4K Master, Unlisted)`
 
 6. **Question 6: Flickr Publishing Choice**

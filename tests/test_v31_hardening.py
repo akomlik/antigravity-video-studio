@@ -560,5 +560,229 @@ def test_selective_global_block_and_reuse_intercept_preserves_benign_classic_roc
     assert es_queries[-1] == "Queen Bicycle Race"
 
 
+# ---------------------------------------------------------------------------
+# 6. Release Cadence Air-Traffic Control, `lab_exercise` Tier & `agvs-release-queue`
+# ---------------------------------------------------------------------------
+def test_release_cadence_challenge_guards_all_four_collisions_and_force_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    from agvs_core.release_pacing import (
+        LAB_EXERCISE_PLAYLIST_TITLE,
+        ReleaseCadenceChallengeError,
+        check_public_release_cadence,
+        record_public_release,
+    )
+
+    ledger_p = tmp_path / "public_release_ledger.json"
+    monkeypatch.setenv("AGVS_PUBLIC_RELEASE_LEDGER", str(ledger_p))
+
+    t0 = dt.datetime(2026, 12, 12, 16, 0, 0, tzinfo=dt.timezone.utc)
+    record_public_release(
+        video_id="jx5A2EfDPsQ",
+        project_name="2026-12-12_CV_Link_W_Nina",
+        lang="en",
+        release_tier="main_feature",
+        went_public_at_utc=t0,
+        ledger_path=ledger_p,
+    )
+
+    # (a) Same-Language Collision (< 36h): Part 2 EN 5 hours after Part 1 EN -> raises
+    with pytest.raises(ReleaseCadenceChallengeError, match="Same-Language Collision"):
+        check_public_release_cadence(
+            project_name="2026-12-12_Ceviche_Dinner",
+            lang="en",
+            release_tier="main_feature",
+            target_privacy="public",
+            now_utc=t0 + dt.timedelta(hours=5),
+            ledger_path=ledger_p,
+        )
+
+    # Same-Language after 38h -> passes cleanly!
+    check_public_release_cadence(
+        project_name="2026-12-12_Ceviche_Dinner",
+        lang="en",
+        release_tier="main_feature",
+        target_privacy="public",
+        now_utc=t0 + dt.timedelta(hours=38),
+        ledger_path=ledger_p,
+    )
+
+    # (b) Same-Project Option B Sibling Collision (< 12h): RU counterpart 4h after EN -> raises
+    with pytest.raises(ReleaseCadenceChallengeError, match="Option B Sibling Collision"):
+        check_public_release_cadence(
+            project_name="2026-12-12_CV_Link_W_Nina",
+            lang="ru",
+            release_tier="main_feature",
+            target_privacy="public",
+            now_utc=t0 + dt.timedelta(hours=4),
+            ledger_path=ledger_p,
+        )
+
+    # Option B RU counterpart staggered +18h after EN -> passes cleanly!
+    t_ru = t0 + dt.timedelta(hours=18)
+    check_public_release_cadence(
+        project_name="2026-12-12_CV_Link_W_Nina",
+        lang="ru",
+        release_tier="main_feature",
+        target_privacy="public",
+        now_utc=t_ru,
+        ledger_path=ledger_p,
+    )
+    record_public_release(
+        video_id="-qa8BYfDWCM",
+        project_name="2026-12-12_CV_Link_W_Nina",
+        lang="ru",
+        release_tier="main_feature",
+        went_public_at_utc=t_ru,
+        ledger_path=ledger_p,
+    )
+
+    # (c) Daily Cap Exceeded (> 1 EN + 1 RU in same 24h window): 3rd public flip (e.g. UA) at t0 + 20h -> raises
+    with pytest.raises(ReleaseCadenceChallengeError, match="Daily Cap Exceeded"):
+        check_public_release_cadence(
+            project_name="2026-12-12_CV_Link_W_Nina",
+            lang="ua",
+            release_tier="main_feature",
+            target_privacy="public",
+            now_utc=t0 + dt.timedelta(hours=20),
+            ledger_path=ledger_p,
+        )
+
+    # (d) Lab Leak: release_tier == "lab_exercise" set to public -> raises even 10 days later
+    with pytest.raises(ReleaseCadenceChallengeError, match="Lab Leak"):
+        check_public_release_cadence(
+            project_name="2026-12-08_DJI_Remote_Test",
+            lang="en",
+            release_tier="lab_exercise",
+            target_privacy="public",
+            now_utc=t0 + dt.timedelta(days=10),
+            ledger_path=ledger_p,
+        )
+    assert LAB_EXERCISE_PLAYLIST_TITLE == "AGVS Filmmaking & Gear Lab"
+
+    # Explicit --force-immediate-public overrides
+    check_public_release_cadence(
+        project_name="2026-12-12_Ceviche_Dinner",
+        lang="en",
+        release_tier="main_feature",
+        target_privacy="public",
+        now_utc=t0 + dt.timedelta(hours=2),
+        force_immediate_public=True,
+        ledger_path=ledger_p,
+    )
+
+
+def test_lab_exercise_tier_playlist_strava_skip_and_drip_queue_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    import agvs_core.release_pacing as rp
+    import agvs_core.strava_intel as si
+    import agvs_core.youtube_pub as yp
+    from agvs_core.schemas import StoryboardTuningSpec, YoutubeMetadataSpec
+
+    ledger_p = tmp_path / "ledger.json"
+    queue_p = tmp_path / "queue.json"
+    monkeypatch.setenv("AGVS_PUBLIC_RELEASE_LEDGER", str(ledger_p))
+    monkeypatch.setenv("AGVS_RELEASE_QUEUE_FILE", str(queue_p))
+    monkeypatch.setattr(rp, "hydrate_public_release_ledger", lambda **_kw: rp.load_public_release_ledger(ledger_p))
+    monkeypatch.setattr(yp, "hydrate_public_release_ledger", lambda **_kw: rp.load_public_release_ledger(ledger_p))
+
+    # 1. Storyboard Section 5 & generate_project_youtube_metadata wire release_tier == "lab_exercise"
+    lab_proj = tmp_path / "2026" / "2026-12-08_DJI_Remote_Test"
+    lab_proj.mkdir(parents=True)
+    for th in ("thumbnail.jpg", "thumbnail_ua.jpg", "thumbnail_ru.jpg"):
+        (lab_proj / th).write_bytes(b"\xff\xd8\xff\xd9")
+    fake_mp4 = tmp_path / "lab.mp4"
+    fake_mp4.write_bytes(b"\x00" * 128)
+    sb_md = (
+        "# Storyboard\n"
+        "* **Primary:** `DJI GPS Remote Cockpit Test | Palm Springs`\n\n"
+        "## 5. Production & YouTube Publishing Spec\n"
+        "```yaml\n"
+        "youtube_publishing:\n"
+        "  release_tier: lab_exercise\n"
+        "  default_privacy: public\n"
+        "```\n"
+    )
+    (lab_proj / "Storyboard.md").write_text(sb_md, encoding="utf-8")
+    tuning = StoryboardTuningSpec.from_storyboard_markdown(sb_md)
+    assert tuning.release_tier == "lab_exercise"
+    assert tuning.default_privacy == "unlisted"
+
+    meta = generate_project_youtube_metadata(lab_proj, fake_mp4, thumb_mode="preserve")
+    spec_obj = YoutubeMetadataSpec.model_validate(meta)
+    assert spec_obj.release_tier == "lab_exercise"
+    assert spec_obj.privacy_status == "unlisted"
+    assert rp.LAB_EXERCISE_PLAYLIST_TITLE in spec_obj.playlists
+
+    meta_p = lab_proj / "youtube_metadata.json"
+    meta["strava_activity_id"] = 999888777
+    meta_p.write_text(json.dumps(meta), encoding="utf-8")
+
+    # Requesting --privacy public on lab_exercise via upload_cli_main raises ReleaseCadenceChallengeError
+    with pytest.raises(rp.ReleaseCadenceChallengeError, match="Lab Leak"):
+        upload_cli_main(["--metadata", str(meta_p), "--privacy", "public"])
+
+    # output_facebook_promo_after_publish skips Strava overwriting for lab_exercise unless sync_strava=True
+    strava_calls: list[dict] = []
+    monkeypatch.setattr(
+        si,
+        "prepend_youtube_link_to_strava",
+        lambda **kw: (
+            strava_calls.append(kw)
+            or {
+                "status": "updated",
+                "strava_url": "https://www.strava.com/activities/999888777",
+                "activity_name": kw.get("new_title") or "Ride",
+                "youtube_short_url": "https://youtu.be/BewW7isxklM",
+                "prepend_line": "🎬 4K Video: https://youtu.be/BewW7isxklM",
+                "preserved_existing_lines": 4,
+            }
+        ),
+    )
+    yp.output_facebook_promo_after_publish(meta_p, "https://www.youtube.com/watch?v=BewW7isxklM", sync_strava=False)
+    assert strava_calls == []
+    yp.output_facebook_promo_after_publish(meta_p, "https://www.youtube.com/watch?v=BewW7isxklM", sync_strava=True)
+    assert len(strava_calls) == 1
+
+    # 2. agvs-release-queue CLI (--queue-public "+48h", --queue-option-b-ru "+18h", status, run)
+    feat_meta_p = tmp_path / "feat_youtube_metadata.json"
+    feat_meta_p.write_text(
+        json.dumps(
+            {
+                "project_name": "2026-12-12_Ceviche_Dinner",
+                "release_tier": "main_feature",
+                "published_video_id": "iwGDvMkWehg",
+                "edition_urls": {"ru": "https://www.youtube.com/watch?v=6BPqslcLkPI"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert rp.main(["--queue-public", "+48h", "--metadata", str(feat_meta_p), "--queue-file", str(queue_p)]) == 0
+    assert rp.main(["--queue-option-b-ru", "+66h", "--metadata", str(feat_meta_p), "--queue-file", str(queue_p)]) == 0
+    assert rp.main(["status", "--queue-file", str(queue_p), "--ledger-file", str(ledger_p)]) == 0
+
+    q_items = rp.load_release_queue(queue_p)
+    assert len(q_items) == 2
+    assert {q["video_id"] for q in q_items} == {"iwGDvMkWehg", "6BPqslcLkPI"}
+
+    flipped_vids: list[str] = []
+    future_t = rp.parse_utc_iso(q_items[0]["publish_after_utc"]) + dt.timedelta(minutes=5)
+    run_res = rp.run_due_release_queue(
+        now_utc=future_t,
+        queue_path=queue_p,
+        ledger_path=ledger_p,
+        flip_fn=lambda vid: flipped_vids.append(vid),
+    )
+    assert flipped_vids == ["iwGDvMkWehg"]
+    assert run_res["pending_not_due_count"] == 1
+    assert any(r["video_id"] == "iwGDvMkWehg" for r in rp.load_public_release_ledger(ledger_p))
+
+
+
 
 

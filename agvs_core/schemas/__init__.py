@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agvs_core.release_pacing import LAB_EXERCISE_PLAYLIST_TITLE, ReleaseCadenceChallengeError
+
 from .manifest import (
     EditorialTelemetry,
     LandmarkWindowSpec,
@@ -57,6 +59,7 @@ __all__ = [
     "EditorialTelemetry",
     "FlashbackBadgeOverlay",
     "FlickrReleaseSpec",
+    "LAB_EXERCISE_PLAYLIST_TITLE",
     "LandmarkWindowSpec",
     "LiveSubtitleSpec",
     "LiveTelemetryHudOverlay",
@@ -66,6 +69,7 @@ __all__ = [
     "PLAIN_HUMAN_JARGON_RE",
     "PlainHumanStorytellingViolationError",
     "ProjectManifest",
+    "ReleaseCadenceChallengeError",
     "RouteContinuityError",
     "SecuritySchemaError",
     "SfxCueSpec",

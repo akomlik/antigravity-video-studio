@@ -88,6 +88,7 @@ class YoutubeMetadataSpec(BaseModel):
     narration_scripts: dict[str, dict[str, str]] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     category_id: str = "17"
+    release_tier: Literal["main_feature", "lab_exercise"] = "main_feature"
     privacy_status: Literal["unlisted", "public", "private"] = "unlisted"
     made_for_kids: bool = False
     chapters: list[YoutubeChapterSpec] = Field(default_factory=list)

@@ -176,11 +176,28 @@
    - Never display the Russian state flag emoji anywhere (use neutral `🌐` / `🔊` icons), and keep Facebook posts to a single clean YouTube link (no secondary Flickr/RU clutter that breaks Facebook's `16:9` link preview card).
 4. **Publishing Modes, High-Craft Thumbnails, CTR & Post-Publish Hygiene:**
    - **Clean Unburned 4K Master (`burnCaptions: false`):** Serve `EN`, `UA`, and `RU` captions via external `.srt` tracks (with SHA-256 hash caching to save YouTube API quota). Review on a single `unlisted` upload and flip that exact `video_id` to `public` to preserve watch-time velocity.
-   - **`option_a` (Everyday Default):** 1 `unlisted` 4K video + localized `EN`/`UA`/`RU` titles, descriptions & `.srt` tracks.
-   - **`option_b` (Travel, Architecture & Flagship Stories — ~2× Organic Reach):** Dual/tri 4K voiced editions (`universal_4k_remux` `0.2s` copy or full `localized_4k_render` `3840×2160`—never `ffmpeg -f concat` splicing and never `1080p` downscaling). Upload `_RU.mp4` initially `unlisted`, then **flip `_RU.mp4` to `public` 12–24h after `EN`** (zero subscriber push spam + ~2× organic Browse reach).
+   - **`option_a` (Routine Rides & Workouts):** 1 clean 4K `EN` Master on YouTube (`EN`/`UA`/`RU` `.srt` CC) + `_RU.mp4` on Flickr (auto-rendering `_RU_1080p.mp4` via `PRESET_FLICKR_1080P_LANDSCAPE` whenever the 4K `_RU.mp4` exceeds Flickr's `< 980 MB` / `1 GB` upload cap).
+   - **`option_b` (Epic / Signature Cycling Rides [e.g., *Indian Canyons PR*], Couples/Anniversary Films, Travelogues & Architecture — ~2× Organic Reach):** Dual **4K UHD** voiced editions on YouTube (`EN` 4K + `RU` 4K with localized `thumbnail_ru.jpg`, `universal_4k_remux` `0.2s` copy or full `localized_4k_render` `3840×2160`—never `ffmpeg -f concat` splicing and never `1080p` downscaling on YouTube) + Flickr `< 980 MB` `_RU` upload. Upload `_RU.mp4` initially `unlisted`, then **stagger `_RU.mp4` to `public` `18–24h` after `EN`** (`>= 12h` hard floor; zero subscriber push spam + ~2× organic Browse reach).
+   - **Release Tiers (`main_feature` vs. `lab_exercise`):** Hardware/mic/FOV benchmarks, cockpit tests, and raw Simon Horrocks 9-day drills use `release_tier: "lab_exercise"`, which enforces `privacy_status = "unlisted"`, auto-inserts into the public playlist **`"AGVS Filmmaking & Gear Lab"`**, and skips Strava activity title overwriting unless `--sync-strava` is forced.
    - **Flickr Family Release (`/publish-flickr`):** Upload `_RU.mp4` to Flickr (`apkom`), auto-transcoding to `14 Mbps` `1080p` (`-c:a copy`) whenever the 4K file exceeds Flickr's `980 MB` / `1 GB` TCP ceiling, and print a clean WhatsApp snippet (never claiming "unblocked / no-VPN").
    - **Thumbnails & Mobile-Safe Titles:** `≤ 60` chars target (`65` max YouTube / `52` max Strava), pairing a genuine curiosity hook with explicit region/landmark + `18–24` specific SEO tags; sharp calm-expression portrait + story prop cutout + bold `2–4` word headline (`320px` mobile squint-tested; generate **3 layout/expression variants** on flagship films for YouTube Studio *Test & Compare* A/B testing!). Keep personal Facebook promos `≤ 3 lines` (plus admin-safe local-intel *Mallorca Cycling* group Option 4 with link in First Comment).
    - **Post-Publish Cleanup & Road-Trip Offline Mode (`agvs_core.export_cleanup` & `roadtrip_offline`):** Auto-delete multi-GB `.mp4` files in `~/Movies/Exports/YEAR/` **only after** both YouTube and Flickr confirm live publication (preserving `04_Project_Catalog/` & raw media); use local Apple Metal `whisper-cli` + `ollama` (`gemma3:12b`) when offline on road trips and defer 4K uploads to destination Wi-Fi.
+
+---
+
+## ARTICLE XXI: ACTIVE "HEAT-OF-PRODUCTION" RELEASE AIR-TRAFFIC CONTROL & AGENT PUSHBACK LAW
+
+1. **Mandatory Collision Guard (`agvs_core.release_pacing` · `ReleaseCadenceChallengeError`):**
+   - Maintain `~/.config/antigravity_studio/public_release_ledger.json` (hydrated from `04_Project_Catalog/` + live YouTube channel uploads) recording `(video_id, project_name, lang, release_tier, went_public_at_utc)`.
+   - Block any `public` upload or `unlisted -> public` flip (unless `--force-immediate-public` is explicitly passed) if ANY of these 4 collisions occur:
+     - **(a) Same-Language Collision (`< 36h`):** Another `main_feature` in the **same audio language** (`EN` vs `EN`, or `RU` vs `RU`, e.g., weekend Part 1 & Part 2) went `public` within the last `36 hours`.
+     - **(b) Same-Project `Option B` Sibling Collision (`< 12h`):** The `EN` or `RU` counterpart of the same film went `public` less than `12 hours` ago (`18–24h` stagger recommended).
+     - **(c) Daily Cap Exceeded:** More than `1 EN` and `1 RU` public flip would occur in the same 24-hour window.
+     - **(d) Lab Leak:** `release_tier == "lab_exercise"` is being set to `public`.
+2. **Mandatory "Challenge the Operator" Agent Pushback Rule (`ask_question` Gate):**
+   - Even if Alexander explicitly says *"make both public"* or *"publish Part 1 and Part 2 now"* in chat during a multi-video editing session, the agent **MUST NOT** blindly pass `--force-immediate-public`!
+   - The agent **MUST** pause and challenge the request once via `ask_question`, showing the exact timestamp collision and recommending: *"Keep Part 2 / Edition 2 `unlisted` right now (so cross-links in Part 1's description and pinned comments work immediately!) and queue its `public` flip for `+24h` / `+48h`?"*
+   - Only pass `--force-immediate-public` if Alexander explicitly overrides that warning card; otherwise queue the delayed flip via `agvs-release-queue` (`--queue-public "+48h"` / `--queue-option-b-ru "+18h"`, backed by `~/.config/antigravity_studio/release_queue.json`).
 
 ---
 

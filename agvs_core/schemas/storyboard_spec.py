@@ -27,6 +27,7 @@ class StoryboardTuningSpec(BaseModel):
     voiceover_persona: str = "$GEMINI_VOICE_ID"
     reference_voice_sample: Optional[str] = None
     bgm_tracks: list[str] = Field(default_factory=list)
+    release_tier: Literal["main_feature", "lab_exercise"] = "main_feature"
     publishing_mode: Literal["en_only", "option_a", "option_b"] = "option_a"
     default_privacy: Literal["unlisted", "public", "private"] = "unlisted"
     thumbnail_headline: Optional[str] = None
@@ -88,6 +89,12 @@ class StoryboardTuningSpec(BaseModel):
         if priv not in ("unlisted", "public", "private"):
             priv = "unlisted"
 
+        tier = str(yt_pub.get("release_tier") or data.get("release_tier") or "main_feature").strip().lower()
+        if tier not in ("main_feature", "lab_exercise"):
+            tier = "main_feature"
+        if tier == "lab_exercise":
+            priv = "unlisted"
+
         return cls(
             version=str(data.get("version") or "3.0.0"),
             project=data.get("project"),
@@ -99,6 +106,7 @@ class StoryboardTuningSpec(BaseModel):
             voiceover_persona=str(audio_mix.get("voiceover_persona") or "$GEMINI_VOICE_ID"),
             reference_voice_sample=audio_mix.get("reference_voice_sample"),
             bgm_tracks=bgm_list,
+            release_tier=tier,  # type: ignore[arg-type]
             publishing_mode=pub_mode,  # type: ignore[arg-type]
             default_privacy=priv,  # type: ignore[arg-type]
             thumbnail_headline=thumb.get("headline_text"),
@@ -139,8 +147,9 @@ class StoryboardTuningSpec(BaseModel):
                 "bgm_tracks": self.bgm_tracks,
             },
             "youtube_publishing": {
+                "release_tier": self.release_tier,
                 "publishing_mode": self.publishing_mode,
-                "default_privacy": self.default_privacy,
+                "default_privacy": "unlisted" if self.release_tier == "lab_exercise" else self.default_privacy,
                 "primary_language": self.primary_language.upper(),
             },
             "thumbnail": {

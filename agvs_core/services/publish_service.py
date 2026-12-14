@@ -10,6 +10,7 @@ from typing import Any, Optional
 
 from agvs_core.config import get_exports_dir
 from agvs_core.flickr_pub import extract_project_metadata, upload_video_to_flickr
+from agvs_core.release_pacing import ReleaseCadenceChallengeError
 from agvs_core.services.events import ProgressCallback, ProgressEvent, noop_progress
 from agvs_core.services.project_service import resolve_project_catalog_dir
 from agvs_core.youtube_pub import (
@@ -63,11 +64,13 @@ def publish_youtube(
     privacy_status: str = DEFAULT_YOUTUBE_PRIVACY_STATUS,
     option_b: bool = False,
     update_video_id: Optional[str] = None,
+    force_immediate_public: bool = False,
+    sync_strava: bool = False,
     on_progress: ProgressCallback = noop_progress,
 ) -> Path:
     """
     Uploads 1 (`en_only`/`option_a`) or 3 (`option_b`) 4K editions to YouTube Data API v3.
-    Strictly enforces the Mandatory Human Approval Gate and defaults `privacy_status` to `"unlisted"`.
+    Strictly enforces the Mandatory Human Approval Gate, Release Cadence Guard, and defaults `privacy_status` to `"unlisted"`.
     """
     _require_human_approval(human_approved_token, "YouTube")
     cat_dir = resolve_project_catalog_dir(project_ref)
@@ -80,6 +83,10 @@ def publish_youtube(
         argv.append("--option-b")
     if update_video_id:
         argv.extend(["--update-video-id", update_video_id])
+    if force_immediate_public:
+        argv.append("--force-immediate-public")
+    if sync_strava:
+        argv.append("--sync-strava")
 
     on_progress(ProgressEvent("publish", "youtube_upload", 40.0, f"Uploading {cat_dir.name} to YouTube ({privacy_status})"))
     upload_cli_main(argv)

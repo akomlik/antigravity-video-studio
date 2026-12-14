@@ -21,6 +21,14 @@ from agvs_core.config import (
     get_studio_root,
     redact_private_residence_pii,
 )
+from agvs_core.release_pacing import (
+    LAB_EXERCISE_PLAYLIST_TITLE,
+    ReleaseCadenceChallengeError,
+    check_public_release_cadence,
+    extract_video_id,
+    hydrate_public_release_ledger,
+    record_public_release,
+)
 from agvs_core.schemas.publishing import (
     MobileTitleLengthViolationError,
     PlainHumanStorytellingViolationError,
@@ -957,6 +965,7 @@ def generate_project_youtube_metadata(
 
     json_out = proj_dir / "youtube_metadata.json"
     existing_url, existing_vid, existing_editions, existing_hashes, existing_flickr_url, existing_yt_editions = None, None, {}, {}, None, None
+    existing_release_tier: str | None = None
     if json_out.exists():
         try:
             old = json.loads(json_out.read_text(encoding="utf-8"))
@@ -966,8 +975,18 @@ def generate_project_youtube_metadata(
             existing_hashes = old.get("caption_hashes") or {}
             existing_flickr_url = old.get("published_flickr_url")
             existing_yt_editions = old.get("youtube_editions")
+            existing_release_tier = old.get("release_tier")
         except Exception:
             pass
+
+    m_tier = re.search(r'release_tier:\s*["\']?(main_feature|lab_exercise)["\']?', storyboard_text, re.IGNORECASE)
+    release_tier = (
+        m_tier.group(1).strip().lower()
+        if m_tier
+        else ("lab_exercise" if str(existing_release_tier or "").strip().lower() == "lab_exercise" else "main_feature")
+    )
+    if release_tier == "lab_exercise" and LAB_EXERCISE_PLAYLIST_TITLE not in playlists:
+        playlists.append(LAB_EXERCISE_PLAYLIST_TITLE)
 
     if localizations.get("es") or localizations.get("ua") or localizations.get("ru"):
         if localizations.get("es"):
@@ -1120,6 +1139,7 @@ def generate_project_youtube_metadata(
         "narration_scripts": narration_scripts,
         "tags": tags,
         "category_id": "17",
+        "release_tier": release_tier,
         "privacy_status": DEFAULT_YOUTUBE_PRIVACY_STATUS,
         "made_for_kids": False,
         "chapters": [{"start_sec": round(st, 1), "timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
@@ -1140,6 +1160,9 @@ def generate_project_youtube_metadata(
         metadata["caption_hashes"] = existing_hashes
     if existing_flickr_url:
         metadata["published_flickr_url"] = existing_flickr_url
+    if release_tier == "lab_exercise":
+        metadata["auto_create_playlists"] = True
+        metadata["playlist_privacy"] = "public"
 
     json_out.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     promo_out = build_facebook_promo(proj_dir, metadata, live_url=existing_url, edition_urls=existing_editions)
@@ -1280,12 +1303,14 @@ def assign_playlists_and_captions(youtube: Any, vid_id: str, meta: dict[str, Any
             for desired_title in target_playlists:
                 pl_id = by_lower.get(desired_title.lower())
                 just_created = False
-                if not pl_id and (allow_custom_create or re.match(r"^\d{4}\b", desired_title)):
+                is_lab_playlist = desired_title.lower() == LAB_EXERCISE_PLAYLIST_TITLE.lower()
+                eff_pl_priv = "public" if is_lab_playlist else pl_privacy
+                if not pl_id and (allow_custom_create or is_lab_playlist or re.match(r"^\d{4}\b", desired_title)):
                     created = youtube.playlists().insert(
                         part="snippet,status",
                         body={
                             "snippet": {"title": desired_title, "description": pl_desc},
-                            "status": {"privacyStatus": pl_privacy},
+                            "status": {"privacyStatus": eff_pl_priv},
                         },
                     ).execute()
                     pl_id = created.get("id")
@@ -1428,10 +1453,28 @@ def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
 _CHAPTER_LINE_RE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$")
 
 
+def _normalize_release_tier_metadata(meta: dict[str, Any]) -> str:
+    """
+    Normalize `release_tier` (`main_feature` | `lab_exercise`) and ensure `lab_exercise`
+    videos auto-include the public playlist `"AGVS Filmmaking & Gear Lab"`.
+    """
+    tier = "lab_exercise" if str(meta.get("release_tier") or "main_feature").strip().lower() == "lab_exercise" else "main_feature"
+    meta["release_tier"] = tier
+    if tier == "lab_exercise":
+        pls = [str(p).strip() for p in (meta.get("playlists") or []) if str(p).strip()]
+        if not any(p.lower() == LAB_EXERCISE_PLAYLIST_TITLE.lower() for p in pls):
+            pls.append(LAB_EXERCISE_PLAYLIST_TITLE)
+        meta["playlists"] = pls
+        meta["auto_create_playlists"] = True
+        meta.setdefault("playlist_privacy", "public")
+    return tier
+
+
 def _assert_youtube_storytelling_and_title_preflight(
     meta: dict[str, Any],
     *,
     allow_long_title: bool = False,
+    sync_strava: bool = False,
     context: str = "youtube_metadata.json",
 ) -> None:
     """
@@ -1501,7 +1544,8 @@ def _assert_youtube_storytelling_and_title_preflight(
                             field_name=f"{context}:narration_scripts[{lang_k}][{cue_id}]",
                         )
 
-    skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip"
+    is_lab = str(meta.get("release_tier") or "main_feature").strip().lower() == "lab_exercise"
+    skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip" or (is_lab and not sync_strava)
     if not skip_strava:
         for st_label, st_val in (
             ("strava.ride_title", (((meta.get("facebook_promo") or {}).get("strava") or {}).get("ride_title"))),
@@ -1758,9 +1802,11 @@ def upload_option_b_multilingual(
     reuse_en_id: str | None = None,
     delete_old_editions: list[str] | None = None,
     force_reupload: bool = False,
+    sync_strava: bool = False,
 ) -> str:
     youtube = get_youtube_service()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    release_tier = _normalize_release_tier_metadata(meta)
     primary_mp4 = _resolve_video_path(meta_path, meta["video_file"])
     thumb_path = Path(meta["thumbnail_file"]) if meta.get("thumbnail_file") else None
     if thumb_path and not thumb_path.is_absolute():
@@ -1866,6 +1912,13 @@ def upload_option_b_multilingual(
         meta["edition_urls"] = edition_urls
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         register_in_archive_index({"title": ru_title, "description": ru_desc, "chapters": meta.get("chapters", []), "project_name": meta.get("project_name", "")}, ru_url)
+        if privacy_editions == "public":
+            record_public_release(
+                video_id=_ru_id,
+                project_name=str(meta.get("project_name") or proj_dir.name),
+                lang="ru",
+                release_tier=release_tier,
+            )
 
     primary_desc = meta["description"]
     if "es" in edition_urls and edition_urls["es"] not in primary_desc:
@@ -1918,6 +1971,13 @@ def upload_option_b_multilingual(
             meta_path=meta_path,
         )
         register_in_archive_index(meta, en_url)
+        if privacy_primary == "public":
+            record_public_release(
+                video_id=en_id,
+                project_name=str(meta.get("project_name") or proj_dir.name),
+                lang=prim_lang,
+                release_tier=release_tier,
+            )
 
     if delete_old_editions:
         for old_vid in delete_old_editions:
@@ -1932,7 +1992,7 @@ def upload_option_b_multilingual(
     meta["published_video_id"] = en_id
     meta["edition_urls"] = edition_urls
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-    output_facebook_promo_after_publish(meta_path, en_url, edition_urls)
+    output_facebook_promo_after_publish(meta_path, en_url, edition_urls, sync_strava=sync_strava)
     try:
         from agvs_core.export_cleanup import cleanup_verified_project_exports
         cleanup_verified_project_exports(meta_path.parent)
@@ -1941,18 +2001,28 @@ def upload_option_b_multilingual(
     return en_url
 
 
-def output_facebook_promo_after_publish(meta_path: Path, live_url: str, edition_urls: dict[str, str] | None = None) -> None:
+def output_facebook_promo_after_publish(
+    meta_path: Path,
+    live_url: str,
+    edition_urls: dict[str, str] | None = None,
+    *,
+    sync_strava: bool = False,
+) -> None:
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        release_tier = _normalize_release_tier_metadata(meta)
         # Automatically cross-link the newly published YouTube video as Line 1 of the Strava ride description
-        # AND sync the catchy video title onto the Strava activity!
+        # AND sync the catchy video title onto the Strava activity (skipped for lab_exercise unless --sync-strava)!
         try:
             from agvs_core.strava_intel import (
                 clean_strava_title_from_video_title,
                 prepend_youtube_link_to_strava,
                 resolve_project_strava_activity,
             )
-            skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip"
+            is_lab_skip = release_tier == "lab_exercise" and not sync_strava
+            if is_lab_skip:
+                print("  [lab_exercise] Skipping Strava activity title overwrite (pass --sync-strava to force).")
+            skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip" or is_lab_skip
             s_aid = None if skip_strava else meta.get("strava_activity_id")
             if not s_aid and not skip_strava:
                 s_res = resolve_project_strava_activity(meta_path.parent)
@@ -2030,7 +2100,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Upload or update YouTube video via YouTube Data API v3")
     p.add_argument("--metadata", required=True, help="Path to youtube_metadata.json")
     p.add_argument("--privacy", choices=["unlisted", "private", "public"], help="Override privacy status (default: unlisted)")
-    p.add_argument("--privacy-editions", choices=["unlisted", "private", "public"], help="Privacy status for Option B secondary editions (default: unlisted; flip RU to public 12-24h later)")
+    p.add_argument("--privacy-editions", choices=["unlisted", "private", "public"], help="Privacy status for Option B secondary editions (default: unlisted; flip RU to public 18-24h later)")
     p.add_argument("--set-privacy", nargs=2, metavar=("VIDEO_ID", "PRIVACY"), help="Flip an existing video ID's privacy (unlisted/public/private) without overwriting primary metadata")
     p.add_argument("--option-b", action="store_true")
     p.add_argument("--reuse-en-id")
@@ -2040,24 +2110,58 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--register-url")
     p.add_argument("--force-reupload", action="store_true", help="Force videos.insert even if published_video_id already exists")
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
+    p.add_argument("--force-immediate-public", action="store_true", help="Explicitly bypass ReleaseCadenceChallengeError spacing challenges after human confirmation")
+    p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
     args = p.parse_args(argv)
 
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    release_tier = _normalize_release_tier_metadata(meta)
+    proj_name = str(meta.get("project_name") or meta_path.parent.name)
+    prim_lang = str(meta.get("default_language") or meta.get("primary_language") or "en")
+
     if not args.set_privacy:
         ctx = f"{meta_path.parent.name}/youtube_metadata.json"
         _assert_youtube_metadata_pii_preflight(meta, context=ctx)
-        _assert_youtube_storytelling_and_title_preflight(meta, allow_long_title=args.allow_long_title, context=ctx)
+        _assert_youtube_storytelling_and_title_preflight(
+            meta,
+            allow_long_title=args.allow_long_title,
+            sync_strava=args.sync_strava,
+            context=ctx,
+        )
 
     if args.set_privacy:
         target_vid, target_priv = args.set_privacy[0].strip(), args.set_privacy[1].strip().lower()
         if target_priv not in ("public", "unlisted", "private"):
             raise ValueError(f"Invalid privacy status: {target_priv!r}")
+        target_lang = prim_lang
+        for ed_lang, ed_url in (meta.get("edition_urls") or {}).items():
+            if extract_video_id(ed_url) == target_vid:
+                target_lang = ed_lang
+                break
+        if target_priv == "public":
+            ledger_entries = hydrate_public_release_ledger(persist=False)
+            check_public_release_cadence(
+                project_name=proj_name,
+                lang=target_lang,
+                release_tier=release_tier,
+                target_privacy="public",
+                video_id=target_vid,
+                force_immediate_public=args.force_immediate_public,
+                ledger_entries=ledger_entries,
+            )
         yt_svc = get_youtube_service()
         cur = yt_svc.videos().list(part="status", id=target_vid).execute().get("items", [])
         status_body = cur[0]["status"] if cur else {}
         status_body["privacyStatus"] = target_priv
         yt_svc.videos().update(part="status", body={"id": target_vid, "status": status_body}).execute()
+        if target_priv == "public":
+            record_public_release(
+                video_id=target_vid,
+                project_name=proj_name,
+                lang=target_lang,
+                release_tier=release_tier,
+            )
         print(f"✅ Flipped {target_vid} -> {target_priv} (https://youtu.be/{target_vid})")
         return 0
 
@@ -2065,10 +2169,11 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         meta["published_youtube_url"] = args.register_url
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         register_in_archive_index(meta, args.register_url)
-        output_facebook_promo_after_publish(meta_path, args.register_url, meta.get("edition_urls"))
+        output_facebook_promo_after_publish(meta_path, args.register_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         return 0
 
     if args.update_video_id:
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         update_existing_video_via_api(
             meta_path,
             args.update_video_id,
@@ -2079,18 +2184,58 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         meta["published_youtube_url"] = yt_url
         meta["published_video_id"] = args.update_video_id
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"))
+        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         return 0
+
+    eff_privacy = (
+        args.privacy
+        if args.privacy is not None
+        else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+    )
+    eff_privacy_editions = (
+        args.privacy_editions
+        if args.privacy_editions is not None
+        else ("unlisted" if release_tier == "lab_exercise" else (meta.get("privacy_editions") or DEFAULT_YOUTUBE_PRIVACY_STATUS))
+    )
+    if eff_privacy == "public" or (args.option_b and eff_privacy_editions == "public"):
+        ledger_entries = hydrate_public_release_ledger(persist=False)
+        both_opt_b_public = bool(args.option_b and eff_privacy == "public" and eff_privacy_editions == "public")
+        if args.option_b and eff_privacy_editions == "public":
+            check_public_release_cadence(
+                project_name=proj_name,
+                lang="ru",
+                release_tier=release_tier,
+                target_privacy="public",
+                video_id=extract_video_id((meta.get("edition_urls") or {}).get("ru")),
+                force_immediate_public=args.force_immediate_public,
+                ledger_entries=ledger_entries,
+                simultaneous_option_b_public=both_opt_b_public,
+            )
+        if eff_privacy == "public":
+            check_public_release_cadence(
+                project_name=proj_name,
+                lang=prim_lang,
+                release_tier=release_tier,
+                target_privacy="public",
+                video_id=extract_video_id(meta.get("published_video_id")),
+                force_immediate_public=args.force_immediate_public,
+                ledger_entries=ledger_entries,
+                simultaneous_option_b_public=both_opt_b_public,
+            )
+
+    meta["privacy_status"] = eff_privacy
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if args.option_b:
         old_eds = [x.strip() for x in args.delete_old_editions.split(",") if x.strip()] if args.delete_old_editions else None
         upload_option_b_multilingual(
             meta_path,
-            privacy_primary=args.privacy or meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS,
-            privacy_editions=args.privacy_editions or meta.get("privacy_editions") or DEFAULT_YOUTUBE_PRIVACY_STATUS,
+            privacy_primary=eff_privacy,
+            privacy_editions=eff_privacy_editions,
             reuse_en_id=args.reuse_en_id,
             delete_old_editions=old_eds,
             force_reupload=args.force_reupload,
+            sync_strava=args.sync_strava,
         )
         return 0
 
@@ -2103,7 +2248,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             allow_long_title=args.allow_long_title,
         )
         yt_url = f"https://www.youtube.com/watch?v={vid_id}"
-        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"))
+        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         return 0
 
     single_mp4 = _resolve_video_path(meta_path, meta["video_file"])
@@ -2116,7 +2261,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         video_path=single_mp4,
         title=meta["title"],
         description=meta["description"],
-        privacy=args.privacy or meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS,
+        privacy=eff_privacy,
         default_lang=meta.get("default_language") or meta.get("primary_language") or "en",
         tags=meta.get("tags", []),
         category_id=meta.get("category_id", "17"),
@@ -2136,9 +2281,17 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             pass
     meta["published_youtube_url"] = yt_url
     meta["published_video_id"] = vid_id
+    if eff_privacy == "public":
+        rec = record_public_release(
+            video_id=vid_id,
+            project_name=proj_name,
+            lang=prim_lang,
+            release_tier=release_tier,
+        )
+        meta["went_public_at_utc"] = rec["went_public_at_utc"]
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     register_in_archive_index(meta, yt_url)
-    output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"))
+    output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
     try:
         from agvs_core.export_cleanup import cleanup_verified_project_exports
         cleanup_verified_project_exports(meta_path.parent)
