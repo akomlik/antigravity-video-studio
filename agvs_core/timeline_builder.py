@@ -46,6 +46,10 @@ from agvs_core.config import (
     get_hot_media_dir,
     get_studio_root,
 )
+from agvs_core.epidemic_sound import (
+    ContentIdGlobalBlockError,
+    assert_no_content_id_global_block,
+)
 from agvs_core.filmcraft_env import verify_filmcraft_environment
 from agvs_core.filmcraft_graphics import (
     build_vector_graphic_track_clip,
@@ -674,6 +678,20 @@ def verify_zero_project_scripts(proj_or_fcproj_path: Path) -> None:
 
 
 check_zero_project_scripts_preflight = verify_zero_project_scripts
+
+
+def check_bgm_content_id_preflight(proj_dir: Path, spec: dict[str, Any]) -> None:
+    """Enforce YouTube Content ID Global-Block Artist pre-flight gate across `bgm_track` and `bgm_tracks`."""
+    candidates: list[str] = []
+    if spec.get("bgm_track"):
+        candidates.append(str(spec["bgm_track"]))
+    for bt in spec.get("bgm_tracks") or []:
+        if isinstance(bt, dict) and bt.get("file"):
+            candidates.append(str(bt["file"]))
+        elif isinstance(bt, str):
+            candidates.append(bt)
+    for raw in candidates:
+        assert_no_content_id_global_block(raw, context=f"{proj_dir.name}/timeline_spec.json")
 
 
 def check_bgm_non_reuse_preflight(proj_dir: Path, bgm_relpath: str, allow_used: bool = False) -> None:
@@ -2801,6 +2819,7 @@ def build_project_timeline(
         context=f"{proj_dir.name}/timeline_spec.json",
     )
     check_article_xx_plain_human_timeline_preflight(proj_dir, spec, narration_scripts_disk=narration_scripts_disk)
+    check_bgm_content_id_preflight(proj_dir, spec)
     bgm_rel = spec["bgm_track"]
     from agvs_core.config import resolve_bgm_track_path
 

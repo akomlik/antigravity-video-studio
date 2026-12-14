@@ -35,6 +35,69 @@ VALID_BGM_CATEGORIES: tuple[str, ...] = (
     "05_Short_Transitions",
 )
 
+CONTENT_ID_GLOBAL_BLOCK_ARTISTS: tuple[str, ...] = (
+    "ac/dc",
+    "acdc",
+    "led zeppelin",
+    "eagles",
+    "don henley",
+    "the beatles",
+    "beatles",
+    "pink floyd",
+    "metallica",
+    "prince",
+)
+
+
+class ContentIdGlobalBlockError(ValueError):
+    """Raised when a BGM track matches a known YouTube Content ID Global-Block artist."""
+
+
+def match_content_id_global_block_artist(text_or_path: str) -> str | None:
+    """
+    Return the matched canonical artist from `CONTENT_ID_GLOBAL_BLOCK_ARTISTS` if `text_or_path`
+    references a globally blocking artist, or `None` if safelisted / benign (e.g. Deep Purple, ES tracks).
+    """
+    raw = str(text_or_path or "").strip()
+    if not raw:
+        return None
+    low = raw.lower().replace("\\", "/")
+    # Safelisted curated broadcast library tracks (Epidemic Sound / CreatorMix) are never Content ID blocked
+    if "01_curated_bgm" in low or "_es_" in low or "creatormix" in low:
+        return None
+    if re.search(r"(?<![a-z0-9])ac\s*[/_\-]\s*dc(?![a-z0-9])", low):
+        return "ac/dc"
+
+    tokens = re.findall(r"[a-z0-9]+", low)
+    if not tokens:
+        return None
+
+    joined_compact = set(tokens)
+    for artist in CONTENT_ID_GLOBAL_BLOCK_ARTISTS:
+        art_tokens = re.findall(r"[a-z0-9]+", artist.lower())
+        if not art_tokens:
+            continue
+        n = len(art_tokens)
+        for idx in range(len(tokens) - n + 1):
+            if tokens[idx : idx + n] == art_tokens:
+                return artist
+        compact = "".join(art_tokens)
+        if len(art_tokens) > 1 and compact in joined_compact:
+            return artist
+    return None
+
+
+def assert_no_content_id_global_block(text_or_path: str, context: str = "") -> None:
+    """Raise `ContentIdGlobalBlockError` if `text_or_path` belongs to `CONTENT_ID_GLOBAL_BLOCK_ARTISTS`."""
+    hit = match_content_id_global_block_artist(text_or_path)
+    if hit:
+        ctx_prefix = f"[{context}] " if context else ""
+        raise ContentIdGlobalBlockError(
+            f"{ctx_prefix}YouTube Content ID Global-Block Artist Violation: '{text_or_path}' matches "
+            f"globally blocking artist '{hit}'. Substitute an acoustically matched Epidemic Sound track "
+            "via `agvs_core.epidemic_sound --similar`."
+        )
+
 
 def _camel_slug(text: str, max_len: int = 28) -> str:
     words = re.findall(r"[A-Za-z0-9]+", text or "")
@@ -44,13 +107,16 @@ def _camel_slug(text: str, max_len: int = 28) -> str:
     return out[:max_len]
 
 
-def collect_used_bgm_identifiers(exclude_project: str | None = None) -> set[str]:
+def collect_used_bgm_identifiers(
+    exclude_project: str | None = None,
+    studio_root: Path | None = None,
+) -> set[str]:
     """
     Scan all past projects under `04_Project_Catalog/` (`timeline_spec.json`, `Storyboard.md`, `.fcproj`)
     to build a normalized set of previously used track filenames and titles (Zero Music Reuse Law).
     """
     used: set[str] = set()
-    cat_root = get_project_catalog_root()
+    cat_root = (Path(studio_root) / "04_Project_Catalog") if studio_root is not None else get_project_catalog_root()
     if not cat_root.exists():
         return used
 
@@ -69,10 +135,24 @@ def collect_used_bgm_identifiers(exclude_project: str | None = None) -> set[str]
             if isinstance(bt, dict) and bt.get("file"):
                 candidates.append(str(bt["file"]))
         for raw in candidates:
-            name = Path(raw).name
+            raw_norm = raw.replace("\\", "/")
+            p_raw = Path(raw_norm)
+            name = p_raw.name
             used.add(name.lower())
-            stem = Path(name).stem
+            stem = p_raw.stem
             used.add(stem.lower())
+            stripped_title = re.sub(r"^\d+[\s._-]+", "", stem).strip()
+            title_alnum = re.sub(r"[^a-z0-9]", "", stripped_title.lower())
+            if raw_norm.lower().startswith("personal_music/") and len(p_raw.parts) >= 4:
+                art_alnum = re.sub(r"[^a-z0-9]", "", p_raw.parts[1].lower())
+                if art_alnum and title_alnum:
+                    used.add(f"{art_alnum}::{title_alnum}")
+            elif "_-_" in stem:
+                a_part, t_part = stem.split("_-_", 1)
+                art_alnum = re.sub(r"[^a-z0-9]", "", a_part.lower())
+                t_alnum = re.sub(r"[^a-z0-9]", "", t_part.lower())
+                if art_alnum and t_alnum:
+                    used.add(f"{art_alnum}::{t_alnum}")
             # Also extract core title token from `[BPM]bpm_[Mood]_[Title]_[Artist]`
             parts = stem.split("_")
             if len(parts) >= 3 and parts[0].lower().endswith("bpm"):

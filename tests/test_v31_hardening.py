@@ -377,4 +377,188 @@ def test_unified_a2_bgm_ducking_constants_and_spec_override(tmp_path: Path) -> N
     assert "6.0–7.5 dB" not in readme_txt and "6.0-7.5 dB" not in readme_txt
 
 
+# ---------------------------------------------------------------------------
+# 5. Rover Music Sync Wind Bandpass, Stream `0:a:0` Guard & Selective Global-Block Intercept
+# ---------------------------------------------------------------------------
+def test_rover_music_sync_excludes_dji_wav_maps_0a0_and_defaults_wind_bandpass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as _sp
+
+    import agvs_core.rover_music_sync as rms
+
+    # 1. DJI_*_D.WAV raw body wind-clipped backup files are strictly excluded everywhere
+    wav_backup = tmp_path / "DJI_20261203101500_0004_D.WAV"
+    wav_backup.write_bytes(b"RIFF" + b"\x00" * 8192)
+    assert rms.is_wind_clipped_dji_backup_wav(wav_backup) is True
+    assert rms._is_eligible_video_cut({"cut_num": 1, "source": wav_backup.name}, None, scan_all_cameras=True) is False
+    assert rms._extract_query_slice_wav(wav_backup, tmp_path / "never.wav", start_s=0.0) is False
+    assert rms.identify_rover_clip_music(wav_backup) is None
+
+    # 2. Verify ffmpeg invocation flags for DJI_*.MP4 (stream 0:a:0 + bandpass_wind=True),
+    #    VIDEO_*.MP4 (bandpass_wind=True), and indoor IMG_*.MOV (bandpass_wind=False by default)
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs):
+        captured_cmds.append([str(c) for c in cmd])
+        out_p = Path(cmd[-1])
+        if out_p.suffix == ".wav":
+            out_p.write_bytes(b"RIFF" + b"\x00" * 8192)
+        return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(rms, "_probe_duration_s", lambda _p: 15.0)
+    monkeypatch.setattr(rms.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        rms,
+        "_recognize_wav_via_shazamio",
+        lambda paths: [{"path": str(paths[0]), "matched": True, "title": "Highway Star", "artist": "Deep Purple", "offset_s": 12.4}],
+    )
+
+    dji_mp4 = tmp_path / "DJI_20261210112000_0012_D.MP4"
+    dji_mp4.write_bytes(b"\x00" * 256)
+    res_dji = rms.identify_rover_clip_music(dji_mp4, candidate_offsets_s=[0.0])
+    assert res_dji is not None and res_dji["artist"] == "Deep Purple"
+    assert len(captured_cmds) == 1
+    dji_cmd = captured_cmds[0]
+    assert "-map" in dji_cmd and dji_cmd[dji_cmd.index("-map") + 1] == "0:a:0"
+    assert "-af" in dji_cmd and dji_cmd[dji_cmd.index("-af") + 1] == "highpass=f=240,lowpass=f=5500"
+
+    captured_cmds.clear()
+    rover_mp4 = tmp_path / "VIDEO_20261210_112500.MP4"
+    rover_mp4.write_bytes(b"\x00" * 256)
+    assert rms.identify_rover_clip_music(rover_mp4, candidate_offsets_s=[0.0]) is not None
+    rover_cmd = captured_cmds[0]
+    assert "-map" not in rover_cmd
+    assert "-af" in rover_cmd and rover_cmd[rover_cmd.index("-af") + 1] == "highpass=f=240,lowpass=f=5500"
+
+    captured_cmds.clear()
+    iphone_mov = tmp_path / "IMG_4821.MOV"
+    iphone_mov.write_bytes(b"\x00" * 256)
+    assert rms.identify_rover_clip_music(iphone_mov, candidate_offsets_s=[0.0]) is not None
+    assert "-af" not in captured_cmds[0]
+
+
+def test_selective_global_block_and_reuse_intercept_preserves_benign_classic_rock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import agvs_core.rover_music_sync as rms
+    from agvs_core.epidemic_sound import (
+        CONTENT_ID_GLOBAL_BLOCK_ARTISTS,
+        ContentIdGlobalBlockError,
+        match_content_id_global_block_artist,
+    )
+    from agvs_core.timeline_builder import check_bgm_content_id_preflight
+
+    expected_blocked = (
+        "ac/dc", "acdc", "led zeppelin", "eagles", "don henley",
+        "the beatles", "beatles", "pink floyd", "metallica", "prince",
+    )
+    assert CONTENT_ID_GLOBAL_BLOCK_ARTISTS == expected_blocked
+
+    for blocked_sample in (
+        "AC/DC",
+        "personal_music/AC_DC/Ballbreaker/05 Dogs of War.mp3",
+        "Led Zeppelin - Immigrant Song",
+        "The Eagles",
+        "Don Henley",
+        "The Beatles",
+        "Pink Floyd",
+        "Metallica",
+        "Prince - Purple Rain",
+    ):
+        assert match_content_id_global_block_artist(blocked_sample) is not None, blocked_sample
+
+    for allowed_sample in (
+        "Deep Purple - Highway Star",
+        "personal_music/Deep Purple/Machine Head/01 Highway Star.mp3",
+        "Princess of the Dawn",
+        "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/128bpm_Rock_PrinceOfSpeed_ES_Artist.mp3",
+    ):
+        assert match_content_id_global_block_artist(allowed_sample) is None, allowed_sample
+
+    # Timeline pre-flight blocks global-block artists
+    with pytest.raises(ContentIdGlobalBlockError):
+        check_bgm_content_id_preflight(
+            tmp_path / "2026-12-09_Test",
+            {"bgm_track": "personal_music/AC_DC/The Razors Edge/01 Thunderstruck.mp3"},
+        )
+
+    # Set up fake studio_root with one prior project that used "Queen - Bicycle Race"
+    prior_proj = tmp_path / "04_Project_Catalog" / "2026" / "2026-12-06_Prior"
+    prior_proj.mkdir(parents=True)
+    (prior_proj / "timeline_spec.json").write_text(
+        json.dumps({"bgm_track": "personal_music/Queen/Jazz/04 Bicycle Race.mp3"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        rms,
+        "search_personal_music_library",
+        lambda query, artist="", **_kw: (
+            [{"path": "personal_music/Deep Purple/Machine Head/01 Highway Star.mp3", "artist": "Deep Purple", "album": "Machine Head", "filename": "01 Highway Star.mp3"}]
+            if "highway star" in query.lower()
+            else (
+                [{"path": "personal_music/Queen/Jazz/04 Bicycle Race.mp3", "artist": "Queen", "album": "Jazz", "filename": "04 Bicycle Race.mp3"}]
+                if "bicycle race" in query.lower()
+                else []
+            )
+        ),
+    )
+
+    es_queries: list[str] = []
+
+    class FakeEpidemicClient:
+        def search_similar_to_external_song(self, song_query: str, **_kwargs):
+            es_queries.append(song_query)
+            return (
+                {"id": "spotify:123"},
+                [{"id": "es-rec-999", "title": "Desert Riff", "artist": "Clandestyne", "bpm": 130, "mood": "Rock", "duration_s": 184.0}],
+            )
+
+        def download_recording(self, recording_id: str, **_kwargs):
+            return {
+                "epidemic_id": recording_id,
+                "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/130bpm_Rock_DesertRiff_ES_Clandestyne.mp3",
+            }
+
+    fake_es = FakeEpidemicClient()
+
+    # Case A: Benign unused classic rock (Deep Purple) -> NOT intercepted, clean studio track kept + 1-line reminder
+    res_dp = rms.resolve_or_fetch_matched_bgm(
+        title="Highway Star",
+        artist="Deep Purple",
+        studio_root=tmp_path,
+        allow_download=False,
+        epidemic_client=fake_es,
+    )
+    assert res_dp == "personal_music/Deep Purple/Machine Head/01 Highway Star.mp3"
+    assert es_queries == []
+    out_txt = capsys.readouterr().out
+    assert "No impact" in out_txt and "unlisted" in out_txt
+
+    # Case B: Globally blocking artist (AC/DC) -> intercepted via EpidemicSoundMCPClient
+    res_acdc = rms.resolve_or_fetch_matched_bgm(
+        title="Dogs of War",
+        artist="AC/DC",
+        studio_root=tmp_path,
+        allow_download=True,
+        epidemic_client=fake_es,
+    )
+    assert res_acdc == "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/130bpm_Rock_DesertRiff_ES_Clandestyne.mp3"
+    assert es_queries == ["AC/DC Dogs of War"]
+
+    # Case C: Benign artist already used in a prior project (Queen - Bicycle Race) -> intercepted via EpidemicSoundMCPClient
+    res_reused = rms.resolve_or_fetch_matched_bgm(
+        title="Bicycle Race",
+        artist="Queen",
+        studio_root=tmp_path,
+        allow_download=True,
+        exclude_project="2026-12-14_New_Ride",
+        epidemic_client=fake_es,
+    )
+    assert res_reused == "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/130bpm_Rock_DesertRiff_ES_Clandestyne.mp3"
+    assert es_queries[-1] == "Queen Bicycle Race"
+
+
+
 

@@ -26,6 +26,11 @@ from agvs_core.config import (
     get_studio_root,
     resolve_bgm_track_path,
 )
+from agvs_core.epidemic_sound import (
+    EpidemicSoundMCPClient,
+    collect_used_bgm_identifiers,
+    match_content_id_global_block_artist,
+)
 from agvs_core.music_catalog import search_personal_music_library
 
 TICKS_PER_SEC = 254_016_000_000
@@ -140,6 +145,19 @@ def _probe_duration_s(media_path: Path) -> float:
         return 0.0
 
 
+def is_wind_clipped_dji_backup_wav(path_or_name: Path | str) -> bool:
+    """Return True for `DJI_*_D.WAV` (and any `DJI_*.WAV`) raw camera-body wind-clipped backup WAVs."""
+    name = Path(str(path_or_name)).name
+    return bool(re.match(r"(?i)^dji_.*\.wav$", name))
+
+
+def is_outdoor_riding_clip(path_or_name: Path | str) -> bool:
+    """Return True for outdoor riding video clips (`VIDEO_*.MP4` Rover or `DJI_*.MP4` Osmo Action)."""
+    name = Path(str(path_or_name)).name
+    low = name.lower()
+    return low.startswith(("video_", "dji_")) and low.endswith((".mp4", ".mov", ".m4v"))
+
+
 def _extract_query_slice_wav(
     media_path: Path,
     out_wav: Path,
@@ -147,7 +165,14 @@ def _extract_query_slice_wav(
     dur_s: float = 5.8,
     bandpass_wind: bool = False,
 ) -> bool:
+    if is_wind_clipped_dji_backup_wav(media_path):
+        return False
     ffmpeg = find_binary("ffmpeg", required=False) or "ffmpeg"
+    map_args = (
+        ["-map", "0:a:0"]
+        if media_path.name.upper().startswith("DJI_") and media_path.suffix.lower() in (".mp4", ".mov", ".m4v")
+        else []
+    )
     af_args = ["-af", "highpass=f=240,lowpass=f=5500"] if bandpass_wind else []
     res = subprocess.run(
         [
@@ -159,6 +184,7 @@ def _extract_query_slice_wav(
             f"{min(10.5, max(2.0, dur_s)):.3f}",
             "-i",
             str(media_path),
+            *map_args,
             *af_args,
             "-vn",
             "-ac",
@@ -227,14 +253,21 @@ def identify_rover_clip_music(
     video_path: Path,
     candidate_offsets_s: Optional[list[float]] = None,
     window_dur_s: float = 5.8,
+    bandpass_wind: Optional[bool] = None,
 ) -> Optional[dict[str, Any]]:
     """
-    Scans 1–3 short audio slices of a BleeqUP Rover `VIDEO_*.MP4` clip to detect any open-ear
-    music playing during recording.
+    Scans 1–3 short audio slices of an on-ride (`VIDEO_*.MP4`, `DJI_*.MP4`) or venue (`IMG_*.MOV`) clip
+    to detect any diegetic music playing during recording.
+    Automatically excludes `DJI_*_D.WAV` backup files and defaults `bandpass_wind=True`
+    (`highpass=f=240,lowpass=f=5500`) on outdoor riding clips (`VIDEO_*.MP4`, `DJI_*.MP4`).
     """
+    if is_wind_clipped_dji_backup_wav(video_path):
+        return None
     dur_s = _probe_duration_s(video_path)
     if dur_s < 2.5:
         return None
+
+    eff_bandpass = is_outdoor_riding_clip(video_path) if bandpass_wind is None else bool(bandpass_wind)
 
     offsets: list[float] = []
     for off in (candidate_offsets_s or [0.0, 5.0]):
@@ -248,7 +281,13 @@ def identify_rover_clip_music(
         slice_specs: list[tuple[float, Path]] = []
         for idx, off in enumerate(offsets):
             w_path = tmp_dir / f"slice_{idx}.wav"
-            if _extract_query_slice_wav(video_path, w_path, start_s=off, dur_s=min(window_dur_s, dur_s - off)):
+            if _extract_query_slice_wav(
+                video_path,
+                w_path,
+                start_s=off,
+                dur_s=min(window_dur_s, dur_s - off),
+                bandpass_wind=eff_bandpass,
+            ):
                 slice_specs.append((off, w_path))
 
         if not slice_specs:
@@ -274,19 +313,85 @@ def _safe_slug(text: str) -> str:
     return cleaned.strip("_") or "Unknown"
 
 
+def _substitute_via_epidemic_sound(
+    artist: str,
+    clean_title: str,
+    *,
+    reason: str,
+    studio_root: Optional[Path] = None,
+    allow_download: bool = True,
+    exclude_project: Optional[str] = None,
+    epidemic_client: Any = None,
+) -> Optional[str]:
+    query = f"{artist} {clean_title}".strip()
+    print(f"  [BGM-INTERCEPT] '{artist} - {clean_title}' intercepted ({reason}); querying Epidemic Sound for acoustic match...")
+    client = epidemic_client or EpidemicSoundMCPClient()
+    _ref, tracks = client.search_similar_to_external_song(query, exclude_project=exclude_project)
+    if not tracks:
+        return None
+
+    best = tracks[0]
+    if isinstance(best.get("path"), str) and best["path"].strip():
+        return best["path"].strip()
+
+    eff_root = Path(studio_root) if studio_root is not None else get_studio_root()
+    cat_p = eff_root / "03_Audio_Library" / "01_Curated_BGM" / "music_catalog.json"
+    if cat_p.exists() and best.get("id"):
+        try:
+            cat_data = json.loads(cat_p.read_text(encoding="utf-8"))
+            for row in cat_data.get("tracks") or []:
+                if str(row.get("epidemic_id") or "") == str(best["id"]) and row.get("path"):
+                    cand_disk = eff_root / str(row["path"])
+                    if cand_disk.exists():
+                        return str(row["path"])
+        except Exception:
+            pass
+
+    if not allow_download or not best.get("id"):
+        return None
+
+    dl_entry = client.download_recording(
+        str(best["id"]),
+        category="03_Punchy_Climbs",
+        metadata_hint=best,
+        notes=f"Acoustically matched replacement ({reason}) for {artist} - {clean_title}",
+    )
+    return str(dl_entry.get("path")) if dl_entry.get("path") else None
+
+
 def resolve_or_fetch_matched_bgm(
     title: str,
     artist: str,
     studio_root: Optional[Path] = None,
     allow_download: bool = True,
+    exclude_project: Optional[str] = None,
+    epidemic_client: Any = None,
 ) -> Optional[str]:
     """
-    1. Searches Alexander's local DRM-free iMusic library (`personal_music/...`) first.
-    2. If streamed (e.g. Amazon Music shuffle) and not on local disk, fetches clean studio audio
-       into `~/Movies/Archival_Pulls/Matched_Ride_Music/` (`matched_ride_music/...`).
+    1. Intercepts ONLY if `(artist, title)` matches `CONTENT_ID_GLOBAL_BLOCK_ARTISTS` OR was already
+       used in a prior project (`collect_used_bgm_identifiers()`), substituting an acoustically matched
+       Epidemic Sound track via `EpidemicSoundMCPClient().search_similar_to_external_song(...)`.
+    2. For allowed commercial tracks (e.g. Deep Purple), resolves clean studio audio from `personal_music/`
+       (or `matched_ride_music/` via `yt-dlp`) and prints a 1-line post-upload reminder to verify
+       `"No impact"` on visibility while `unlisted`.
     """
     clean_title = re.sub(r"\s*\([^)]*\)\s*", " ", title).strip() or title.strip()
+    blocked_artist = match_content_id_global_block_artist(artist) or match_content_id_global_block_artist(
+        f"{artist} {clean_title}"
+    )
+    if blocked_artist:
+        return _substitute_via_epidemic_sound(
+            artist,
+            clean_title,
+            reason=f"Content ID Global-Block artist '{blocked_artist}'",
+            studio_root=studio_root,
+            allow_download=allow_download,
+            exclude_project=exclude_project,
+            epidemic_client=epidemic_client,
+        )
+
     art_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]+", artist) if len(t) >= 3]
+    candidate_rel: Optional[str] = None
 
     direct_hits = search_personal_music_library(
         query=clean_title,
@@ -296,49 +401,82 @@ def resolve_or_fetch_matched_bgm(
         studio_root=studio_root,
     )
     if direct_hits:
-        return direct_hits[0]["path"]
-
-    broad_hits = search_personal_music_library(
-        query=clean_title,
-        artist="",
-        exclude_used=False,
-        limit=25,
-        studio_root=studio_root,
-    )
-    for h in broad_hits:
-        hay = f"{h['artist']} {h['album']} {h['filename']}".lower()
-        if not art_tokens or any(tok in hay for tok in art_tokens):
-            return h["path"]
-
-    if not allow_download:
-        return None
-
-    out_dir = get_matched_ride_music_dir()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    slug_name = f"{_safe_slug(artist)}_-_{_safe_slug(clean_title)}"
-    target_mp3 = out_dir / f"{slug_name}.mp3"
-    if not target_mp3.exists():
-        yt_dlp = find_binary("yt-dlp", required=True)
-        out_tmpl = str(out_dir / f"{slug_name}.%(ext)s")
-        query = f"ytsearch1:{artist} - {clean_title} Official Audio"
-        subprocess.run(
-            [
-                yt_dlp,
-                "-x",
-                "--audio-format",
-                "mp3",
-                "--audio-quality",
-                "0",
-                "-o",
-                out_tmpl,
-                query,
-            ],
-            check=True,
-            capture_output=True,
+        candidate_rel = direct_hits[0]["path"]
+    else:
+        broad_hits = search_personal_music_library(
+            query=clean_title,
+            artist="",
+            exclude_used=False,
+            limit=25,
+            studio_root=studio_root,
         )
-    if target_mp3.exists():
-        return f"matched_ride_music/{target_mp3.name}"
-    return None
+        for h in broad_hits:
+            hay = f"{h['artist']} {h['album']} {h['filename']}".lower()
+            if not art_tokens or any(tok in hay for tok in art_tokens):
+                candidate_rel = h["path"]
+                break
+
+    used_ids = collect_used_bgm_identifiers(exclude_project=exclude_project, studio_root=studio_root)
+    slug_name = f"{_safe_slug(artist)}_-_{_safe_slug(clean_title)}"
+    art_alnum = re.sub(r"[^a-z0-9]", "", artist.lower())
+    title_alnum = re.sub(r"[^a-z0-9]", "", clean_title.lower())
+    check_keys = {
+        f"{slug_name}.mp3".lower(),
+        slug_name.lower(),
+    }
+    if art_alnum and title_alnum:
+        check_keys.add(f"{art_alnum}::{title_alnum}")
+    if candidate_rel:
+        p_cand = Path(candidate_rel)
+        check_keys.add(p_cand.name.lower())
+        check_keys.add(p_cand.stem.lower())
+
+    if used_ids.intersection(check_keys):
+        return _substitute_via_epidemic_sound(
+            artist,
+            clean_title,
+            reason="already used in a prior project",
+            studio_root=studio_root,
+            allow_download=allow_download,
+            exclude_project=exclude_project,
+            epidemic_client=epidemic_client,
+        )
+
+    resolved_rel: Optional[str] = candidate_rel
+    if not resolved_rel:
+        if not allow_download:
+            return None
+        out_dir = get_matched_ride_music_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target_mp3 = out_dir / f"{slug_name}.mp3"
+        if not target_mp3.exists():
+            yt_dlp = find_binary("yt-dlp", required=True)
+            out_tmpl = str(out_dir / f"{slug_name}.%(ext)s")
+            query = f"ytsearch1:{artist} - {clean_title} Official Audio"
+            subprocess.run(
+                [
+                    yt_dlp,
+                    "-x",
+                    "--audio-format",
+                    "mp3",
+                    "--audio-quality",
+                    "0",
+                    "-o",
+                    out_tmpl,
+                    query,
+                ],
+                check=True,
+                capture_output=True,
+            )
+        if target_mp3.exists():
+            resolved_rel = f"matched_ride_music/{target_mp3.name}"
+
+    if resolved_rel:
+        print(
+            f'  [BGM-REMINDER] Commercial track "{artist} - {clean_title}" preserved: '
+            'post-upload, verify Content ID shows "No impact" on visibility while `unlisted`.'
+        )
+    return resolved_rel
 
 
 def compute_shazamkit_exact_offset(
@@ -346,16 +484,20 @@ def compute_shazamkit_exact_offset(
     studio_track_path: Path,
     sample_offsets_s: Optional[list[float]] = None,
     window_dur_s: float = 5.8,
+    bandpass_wind: Optional[bool] = None,
 ) -> Optional[dict[str, Any]]:
     """
     Uses macOS native `ShazamKit` (`SHSignatureGenerator` + `SHCustomCatalog`) to lock the
     sub-frame (~10 ms) offset of `studio_track_path` at `t = 0.0s` of `media_path`.
     """
+    if is_wind_clipped_dji_backup_wav(media_path):
+        return None
     swift_bin = find_binary("swift", required=False) or "swift"
     clip_dur = _probe_duration_s(media_path)
     if clip_dur < 2.0 or not studio_track_path.exists():
         return None
 
+    eff_bandpass = is_outdoor_riding_clip(media_path) if bandpass_wind is None else bool(bandpass_wind)
     offsets = [
         round(off, 3)
         for off in (sample_offsets_s or [0.0, 5.0])
@@ -369,7 +511,13 @@ def compute_shazamkit_exact_offset(
         q_files: list[tuple[float, Path]] = []
         for idx, off in enumerate(offsets):
             qp = tmp_dir / f"q_{idx}.wav"
-            if _extract_query_slice_wav(media_path, qp, start_s=off, dur_s=min(window_dur_s, clip_dur - off)):
+            if _extract_query_slice_wav(
+                media_path,
+                qp,
+                start_s=off,
+                dur_s=min(window_dur_s, clip_dur - off),
+                bandpass_wind=eff_bandpass,
+            ):
                 q_files.append((off, qp))
         if not q_files:
             return None
@@ -649,6 +797,8 @@ def _is_eligible_video_cut(
         return False
     src_name = str(cut.get("source") or "")
     low = src_name.lower()
+    if is_wind_clipped_dji_backup_wav(src_name) or low.endswith(".wav"):
+        return False
     if low.startswith("bookend_") or not low.endswith((".mp4", ".mov", ".m4v")):
         return False
     if target_cut_nums is not None:
@@ -711,17 +861,28 @@ def sync_project_rover_music(
             artist=id_info["artist"],
             studio_root=get_studio_root(),
             allow_download=allow_download,
+            exclude_project=proj_dir.name,
         )
         if not bgm_rel:
             continue
 
         studio_track_p = resolve_bgm_track_path(bgm_rel, studio_root=get_studio_root())
-        sk_info = compute_shazamkit_exact_offset(
-            media_path=clip_path,
-            studio_track_path=studio_track_p,
-            sample_offsets_s=[0.0, 5.0, cut_src_in],
+        is_es_substitute = "01_curated_bgm" in bgm_rel.lower() or "_es_" in bgm_rel.lower()
+        sk_info = (
+            None
+            if is_es_substitute
+            else compute_shazamkit_exact_offset(
+                media_path=clip_path,
+                studio_track_path=studio_track_p,
+                sample_offsets_s=[0.0, 5.0, cut_src_in],
+            )
         )
-        if sk_info:
+        if is_es_substitute:
+            zero_off_s = 0.0
+            song_dur_s = _probe_duration_s(studio_track_p)
+            sync_engine = "epidemic_sound_acoustic_substitute"
+            spread_ms = None
+        elif sk_info:
             zero_off_s = sk_info["song_offset_at_clip_zero_s"]
             song_dur_s = sk_info["song_duration_s"]
             sync_engine = "apple_shazamkit_subframe"
