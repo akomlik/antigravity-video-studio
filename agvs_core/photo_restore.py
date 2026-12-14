@@ -362,9 +362,10 @@ def _extract_image_from_generate_content(response: Any) -> Optional[Image.Image]
 
 
 _REF_CONTINUITY_HEADER_TEXT = (
-    "REFERENCE COLOR CONTINUITY PHOTO(S) FROM THE SAME EVENT/ROLL "
-    "(use ONLY to match recurring people's exact clothing, jacket, pants, sweater, hat, and shoe colors "
-    "plus outdoor foliage/lighting palette — DO NOT copy pose, framing, crop, or background geometry from reference):"
+    "REFERENCE COLOR CONTINUITY / GARMENT SWATCH PHOTO(S) "
+    "(use ONLY to match recurring people's exact clothing/uniform colors or any specific uniform/garment swatch "
+    "referenced in the historical context, plus scene lighting palette — DO NOT apply a reference uniform color "
+    "to people wearing a different uniform/outfit type, and DO NOT copy pose, framing, crop, or background geometry):"
 )
 _TARGET_RESTORE_HEADER_TEXT = (
     "TARGET ARCHIVAL SCAN TO FULLY DE-SCRATCH, REMOVE ALL DUST/EMULSION LINES, AND COLORIZE IN-PLACE "
@@ -739,12 +740,12 @@ def build_restoration_prompt(
     )
 
     continuity_clause = (
-        " MULTI-PHOTO EVENT & WARDROBE COLOR CONTINUITY: One or more already-colorized reference photos from "
-        "this exact same roll/outing precede the target scan. For every recurring person visible in both the "
-        "reference photo(s) and the target scan, match their exact garment colors consistently (same jacket/coat "
-        "hue, same pants/trousers/jeans color, same sweater/collar, headwear, scarf/tie, and shoes) and harmonize "
-        "the outdoor season/foliage palette — while NEVER copying pose, framing, aspect ratio, or background "
-        "objects from the reference photo(s) onto the target scan."
+        " MULTI-PHOTO EVENT & WARDROBE COLOR CONTINUITY: One or more color reference or garment-swatch photos "
+        "precede the target scan. For every recurring person visible in both the reference photo(s) and the target "
+        "scan (or for any specific uniform/garment type matching a provided swatch and historical context), match "
+        "those exact fabric/garment hues consistently (jacket/tunic, pants/trousers/jeans, sweater/collar, headwear, "
+        "scarf/tie, and shoes) without bleeding that color onto other people wearing distinct outfits, and NEVER "
+        "copying pose, framing, aspect ratio, or background objects from the reference photo(s) onto the target scan."
         if (has_reference_images and mode in ("restore_and_colorize", "colorize_only"))
         else ""
     )
@@ -775,6 +776,18 @@ def build_restoration_prompt(
         "Keep neutral wool/cotton garments (caps, berets, collars, uniforms), tree bark, pavement, and brushed "
         "metal cameras/props true to their authentic material colors without artificial color casts, neon hues, "
         "HDR contrast, or oversaturated skin tones. "
+        "SOVIET & UKRAINIAN MILITARY UNIFORM COLOR ACCURACY: If any subject wears a Soviet Navy (VMF USSR / ВМФ СССР) "
+        "double-breasted 6-button naval officer tunic and trousers (identifiable by collar anchor/oak-leaf embroidery, "
+        "naval shoulder boards, double-breasted gold buttons, naval visor cap, or ceremonial dirk), render the wool "
+        "tunic, trousers, and necktie in PURE ACHROMATIC JET BLACK (neutral deep black wool with ZERO dark-blue, "
+        "navy-blue, or indigo cast — Soviet VMF dress wool was pure black, unlike Western US/Royal Navy dark blue!) "
+        "with warm metallic GOLD shoulder boards (погоны), GOLD collar anchor/oak-leaf embroidery, and GOLD brass "
+        "buttons (never silver/grey). Conversely, late-USSR M69/M88 Army/OVK officer parade tunics and trousers — "
+        "identifiable by a WHITE DRESS SHIRT + DARK NECKTIE + GOLD OFFICER SHOULDER BOARDS (whether or not a golden "
+        "parade belt is worn or visible, including seated officers in middle/back rows whose waists are hidden!) — "
+        "MUST ALL be rendered uniformly in the exact same sea-wave teal-green (цвет морской волны, never olive-green "
+        "and never dark navy-blue!), whereas ONLY enlisted conscripts (рядовые without white dress shirts) or "
+        "field-sweater/khaki-shirt everyday uniforms are olive-khaki. "
     )
 
     if mode == "restore_and_colorize":

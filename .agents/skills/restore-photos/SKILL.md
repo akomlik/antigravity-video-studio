@@ -7,7 +7,7 @@ description: Restores and colorizes archival B&W/color scans, outpaints 4:3/1:1/
 
 ## Purpose
 Use this skill whenever Alexander wants to:
-1. Restore physical scan blemishes (dust, scratches, Newton rings, creases, halftone dots) and/or apply period-authentic 35mm film colorization to archival B&W photos (`1977+` film era, `1980–1984` Institute classmates, reunion slideshows).
+1. Restore physical scan blemishes (dust, scratches, Newton rings, creases, halftone dots) and/or apply period-authentic 35mm film colorization to archival B&W photos (`1975+` film era, `1980–1984` Institute classmates, reunion slideshows).
 2. Outpaint `4:3`, `1:1`, or `9:16` stills into full-bleed `16:9` 4K (`3840x2160`) video hero frames without cropping or stretching faces.
 3. Audition 2–3 **AGVS Warm Vintage Editorial Illustrations / Cutaway Infographics** for narrated off-camera story beats (`AGVS ILLUSTRATED RECONSTRUCTION`) without burning English-only paragraphs into pixels (preserving `0.2s` lossless `universal_4k_remux`).
 4. Install, verify, or configure the native Adobe Lightroom Classic plugin (`AGVSRestore.lrplugin`) and macOS Keychain API authentication (`agvs-restore store-key`).
@@ -16,6 +16,9 @@ Use this skill whenever Alexander wants to:
 > - Full architecture, Lightroom Classic setup, Smart-Folder stack rules, and timeline spec guide: [`docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md`](../../../docs/ARCHIVAL_RESTORE_AND_LIGHTROOM_PLUGIN.md).
 > - Active AI image engine is configured centrally in [`studio.conf`](../../../studio.conf) under `"models": {"image_restore": "..."}` (or `$AGVS_IMAGE_MODEL_ID`).
 > - Output derivatives use generic Photoshop-style sequential naming (`<OrigStem>-01.jpg`, `<OrigStem>-02.jpg`, or `<OrigStem>-49.jpg` if `-48` already exists; 2nd-generation restores trace back to the root scan), pad/unpad non-standard darkroom crops for `0.00%` face stretch, record `XMP-xmpMM:PreservedFileName` + `Original Source File` (`EXIF and IPTC (AGVS)` Metadata panel preset) + `ModifyDate` (`Date Time`) + dynamic `Software="AGVS Restore (<model_id>)"`, and automatically hide underlying `Position 2..N` stack originals from Published Smart Folders (`Label = "stack"` + `_AGVS_Stacked_Original`; retroactive sync via `File -> Plug-in Extras -> AGVS Sync Top-of-Stack for Smart Folders`).
+> - **Soviet & Ukrainian Military Uniform Color Accuracy Law:**
+>   1. **Soviet Navy (`ВМФ СССР`) Officer Uniforms (e.g. Alexander's father Peter Komlik's 25-year land/shore naval career in Sevastopol, `8805-21..30.jpg`):** Double-breasted 6-button naval officer tunics, trousers, and ties (`тужурка и брюки ВМФ`) are **PURE ACHROMATIC JET BLACK wool (`чёрная шерсть`, NEVER Western US/Royal Navy dark blue!)** with **warm metallic GOLD** shoulder boards (`золотые погоны`), **GOLD** collar anchor & oak-leaf embroidery, and **GOLD** naval buttons. Reference swatch: `03_Style_Presets/assets/uniform_refs/soviet_vmf_black_officer_tunic_ref.jpg` (`--reference-image`).
+>   2. **Late-USSR / 1992 Ukrainian `ОВК` Ground Forces (`M69/M88`):** Single-breasted officer parade dress tunics (with white shirt & golden parade belt) are **sea-wave teal-green (`цвет морской волны`)**, while everyday officer service and enlisted (`рядовые`) uniforms are **olive-khaki (`защитный оливковый`)**.
 
 ## Core Commands (`agvs-restore`)
 

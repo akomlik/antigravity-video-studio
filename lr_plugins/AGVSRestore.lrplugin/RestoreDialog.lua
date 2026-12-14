@@ -1,6 +1,8 @@
 local LrBinding = import 'LrBinding'
 local LrDialogs = import 'LrDialogs'
+local LrFileUtils = import 'LrFileUtils'
 local LrFunctionContext = import 'LrFunctionContext'
+local LrPathUtils = import 'LrPathUtils'
 local LrPrefs = import 'LrPrefs'
 local LrView = import 'LrView'
 
@@ -19,6 +21,8 @@ function RestoreDialog.present(selectedPhotos, batchStats)
 
         props.operation = prefs.operation or "restore_and_colorize"
         props.eraHint = prefs.eraHint or ""
+        props.customReferenceImage = (prefs.customReferenceImage and LrFileUtils.exists(prefs.customReferenceImage) == "file")
+            and prefs.customReferenceImage or ""
         props.numCandidates = tonumber(prefs.numCandidates) or 1
         props.outputFormat = prefs.outputFormat or "jpg"
         props.targetResolution = prefs.targetResolution or "match_source"
@@ -101,9 +105,15 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                 },
                 f:edit_field {
                     value = LrView.bind("eraHint"),
-                    width_in_chars = 44,
+                    width_in_chars = 38,
                     immediate = true,
                     tooltip = "Optional period or subject context, e.g. '1975 school friends outdoors, spring greenery, natural 35mm film color'",
+                },
+                f:push_button {
+                    title = "Clear",
+                    action = function()
+                        props.eraHint = ""
+                    end,
                 },
             },
 
@@ -114,8 +124,52 @@ function RestoreDialog.present(selectedPhotos, batchStats)
                     width = 155,
                 },
                 f:static_text {
-                    title = "Optional context (e.g. \"1975 Soviet home portrait, natural 35mm film tones\"). Persisted across runs.",
+                    title = "Optional context (e.g. uniform/wardrobe colors, era, indoor/outdoor lighting). Persisted across runs.",
                     font = "<system/small>",
+                },
+            },
+
+            f:row {
+                spacing = f:label_spacing(),
+                f:static_text {
+                    title = "Color Reference Image:",
+                    width = 155,
+                    alignment = "right",
+                },
+                f:edit_field {
+                    value = LrView.bind("customReferenceImage"),
+                    width_in_chars = 30,
+                    immediate = true,
+                    tooltip = "Optional garment/uniform swatch or color reference photo path (.jpg/.png/.tif/.webp)",
+                },
+                f:push_button {
+                    title = "Choose...",
+                    action = function()
+                        local initDir = nil
+                        if props.customReferenceImage and props.customReferenceImage ~= "" then
+                            initDir = LrPathUtils.parent(props.customReferenceImage)
+                        elseif prefs.lastReferenceDir and LrFileUtils.exists(prefs.lastReferenceDir) == "directory" then
+                            initDir = prefs.lastReferenceDir
+                        end
+                        local chosen = LrDialogs.runOpenPanel {
+                            title = "Choose Color / Uniform / Garment Reference Image",
+                            canChooseFiles = true,
+                            canChooseDirectories = false,
+                            allowsMultipleSelection = false,
+                            initialDirectory = initDir,
+                            fileTypes = { "jpg", "jpeg", "png", "tif", "tiff", "webp", "JPG", "JPEG", "PNG", "TIF", "TIFF" },
+                        }
+                        if chosen and chosen[1] then
+                            props.customReferenceImage = chosen[1]
+                            prefs.lastReferenceDir = LrPathUtils.parent(chosen[1])
+                        end
+                    end,
+                },
+                f:push_button {
+                    title = "Clear",
+                    action = function()
+                        props.customReferenceImage = ""
+                    end,
                 },
             },
 
@@ -258,6 +312,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
         elseif action == "ok" then
             prefs.operation = props.operation
             prefs.eraHint = props.eraHint or ""
+            prefs.customReferenceImage = props.customReferenceImage or ""
             prefs.numCandidates = props.numCandidates
             prefs.outputFormat = props.outputFormat
             prefs.targetResolution = props.targetResolution
@@ -274,6 +329,7 @@ function RestoreDialog.present(selectedPhotos, batchStats)
             resultOptions = {
                 operation = props.operation,
                 eraHint = props.eraHint or "",
+                customReferenceImage = props.customReferenceImage or "",
                 numCandidates = tonumber(props.numCandidates) or 1,
                 outputFormat = props.outputFormat or "jpg",
                 targetResolution = props.targetResolution or "match_source",

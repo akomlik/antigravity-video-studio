@@ -520,6 +520,7 @@ local function getOrInitFolderContinuityPool(catalog, folderPath, continuityPool
     local folderStems = getFolderImageStems(folderPath, folderCache)
     local okFolder, lrFolder = pcall(function() return catalog:getFolderByPath(folderPath) end)
     local folderPhotos = (okFolder and lrFolder) and (lrFolder:getPhotos(false) or {}) or {}
+    local reprocessingRoots = continuityPools._reprocessingRootKeys or {}
 
     for _, p in ipairs(folderPhotos) do
         local kwSet = extractCleanKeywordSet(p)
@@ -539,12 +540,16 @@ local function getOrInitFolderContinuityPool(catalog, folderPath, continuityPool
                 if rootStem == "" or rootStem == derivStem then
                     rootStem = derivStem:match("^(.+)%-%d+$") or derivStem
                 end
-                pool.anchors[#pool.anchors + 1] = {
-                    path = pPath,
-                    rootStem = rootStem,
-                    kwSet = kwSet,
-                    order = #pool.anchors + 1,
-                }
+                -- Never seed old superseded -NN derivatives of stacks currently being re-processed in this run
+                local rootKey = folderPath .. "::" .. rootStem
+                if not reprocessingRoots[rootKey] then
+                    pool.anchors[#pool.anchors + 1] = {
+                        path = pPath,
+                        rootStem = rootStem,
+                        kwSet = kwSet,
+                        order = #pool.anchors + 1,
+                    }
+                end
             end
         end
     end
@@ -705,16 +710,76 @@ LrTasks.startAsyncTask(function()
     local importedFiles = 0
     local errors = {}
     local folderCache = {}
-    local continuityPools = {}
+    local reprocessingRootKeys = {}
+    for _, procPhoto in ipairs(photosToProcess) do
+        local srcOrig = resolveUnderlyingOriginalScan(procPhoto, folderCache)
+        local origPath = srcOrig:getRawMetadata("path") or ""
+        if origPath ~= "" then
+            local origFolder = LrPathUtils.parent(origPath) or ""
+            local origFile = resolveRootOriginalFilename(srcOrig)
+            local origStem = (LrPathUtils.removeExtension(origFile) or ""):lower()
+            if origFolder ~= "" and origStem ~= "" then
+                reprocessingRootKeys[origFolder .. "::" .. origStem] = true
+            end
+        end
+    end
+    local continuityPools = {
+        _reprocessingRootKeys = reprocessingRootKeys,
+    }
 
-    -- Track any explicitly selected colorized derivatives (e.g. user selected 23-01 anchor + 21 target)
+    -- Track any explicitly selected colorized derivatives that are NOT themselves being re-processed
+    -- (e.g. user selected 23-01 anchor + 21 unprocessed target with skipAlreadyProcessed enabled)
     local explicitSelectedColorPaths = {}
     for _, selPhoto in ipairs(targetPhotos) do
         local selPath = selPhoto:getRawMetadata("path") or ""
         local selFolder = (selPath ~= "") and LrPathUtils.parent(selPath) or ""
         if selPath ~= "" and isDerivativePhoto(selPhoto, getFolderImageStems(selFolder, folderCache)) then
-            explicitSelectedColorPaths[selPath] = true
+            local rootFile = resolveRootOriginalFilename(selPhoto)
+            local rootStem = (LrPathUtils.removeExtension(rootFile) or ""):lower()
+            local derivStem = (LrPathUtils.removeExtension(LrPathUtils.leafName(selPath) or "") or ""):lower()
+            if rootStem == "" or rootStem == derivStem then
+                rootStem = derivStem:match("^(.+)%-%d+$") or derivStem
+            end
+            if not reprocessingRootKeys[selFolder .. "::" .. rootStem] then
+                explicitSelectedColorPaths[selPath] = true
+            end
         end
+    end
+
+    local customRefPath = nil
+    if options.customReferenceImage and options.customReferenceImage ~= "" then
+        if LrFileUtils.exists(options.customReferenceImage) == "file" then
+            customRefPath = options.customReferenceImage
+        end
+    end
+
+    local function collectCombinedReferencePaths(sourcePhoto, sourceFolder, isColorOp)
+        if not isColorOp then
+            return {}
+        end
+        local combined = {}
+        local seen = {}
+        if customRefPath then
+            combined[#combined + 1] = customRefPath
+            seen[customRefPath] = true
+        end
+        if options.matchFolderWardrobe then
+            local autoRefs = selectWardrobeReferencePaths(
+                catalog,
+                sourcePhoto,
+                sourceFolder,
+                continuityPools,
+                folderCache,
+                explicitSelectedColorPaths
+            )
+            for _, rPath in ipairs(autoRefs) do
+                if not seen[rPath] and #combined < 3 then
+                    seen[rPath] = true
+                    combined[#combined + 1] = rPath
+                end
+            end
+        end
+        return combined
     end
 
     local progressScope = LrProgressScope {
@@ -782,19 +847,10 @@ LrTasks.startAsyncTask(function()
                 cliArgs[#cliArgs + 1] = "--era-hint"
                 cliArgs[#cliArgs + 1] = options.eraHint
             end
-            if options.matchFolderWardrobe and isColorizingOp then
-                local refPaths = selectWardrobeReferencePaths(
-                    catalog,
-                    sourcePhoto,
-                    sourceFolder,
-                    continuityPools,
-                    folderCache,
-                    explicitSelectedColorPaths
-                )
-                for _, refPath in ipairs(refPaths) do
-                    cliArgs[#cliArgs + 1] = "--reference-image"
-                    cliArgs[#cliArgs + 1] = refPath
-                end
+            local refPaths = collectCombinedReferencePaths(sourcePhoto, sourceFolder, isColorizingOp)
+            for _, refPath in ipairs(refPaths) do
+                cliArgs[#cliArgs + 1] = "--reference-image"
+                cliArgs[#cliArgs + 1] = refPath
             end
 
             local payload, cliErr = BridgeUtils.runCliJson(cliArgs)
@@ -942,17 +998,7 @@ LrTasks.startAsyncTask(function()
                 if not tempRenderedPath then
                     errors[#errors + 1] = fileName .. ": " .. tostring(exportErr)
                 else
-                    local refPaths = {}
-                    if options.matchFolderWardrobe and isColorizingOp then
-                        refPaths = selectWardrobeReferencePaths(
-                            catalog,
-                            sourcePhoto,
-                            sourceFolder,
-                            continuityPools,
-                            folderCache,
-                            explicitSelectedColorPaths
-                        )
-                    end
+                    local refPaths = collectCombinedReferencePaths(sourcePhoto, sourceFolder, isColorizingOp)
                     local itemId = "item_" .. tostring(#manifestItems + 1)
                     preparedEntries[itemId] = {
                         sourcePhoto = sourcePhoto,
