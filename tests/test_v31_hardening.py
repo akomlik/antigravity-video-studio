@@ -973,6 +973,59 @@ def test_continuous_roll_subclip_mining_four_anchors_and_monotonic_reverse_angle
         assert "inverted under-Garmin magnetic clip" in doc_txt, f"Missing strict safety rule in {rel_doc}"
 
 
+def test_scrub_live_video_via_api_remediates_373_and_compacts_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    import agvs_core.youtube_pub as yp
+
+    updates: list[dict] = []
+
+    class FakeVideosResource:
+        def list(self, **_kw):
+            class _Req:
+                def execute(self_inner):
+                    return {
+                        "items": [
+                            {
+                                "id": "SnamsoPyXKk",
+                                "snippet": {
+                                    "title": "First Ride with DJI Osmo Action 5 Pro & Mic Mini — Palm Springs Sunset Test (Wide vs Standard)",
+                                    "description": "Rolling out from Casa de Oro №373 (#373) for Test #1 in Palm Springs!\n#PalmSprings #4K",
+                                    "tags": ["Palm Springs", "Casa de Oro #373"],
+                                    "categoryId": "17",
+                                },
+                                "localizations": {
+                                    "ru": {
+                                        "title": "Первый выезд с DJI Osmo Action 5 Pro и Mic Mini — закатный тест в Палм-Спрингс (Wide и Standard)",
+                                        "description": "База Casa de Oro #373 в Палм-Спрингс, заезд #1.",
+                                    }
+                                },
+                                "recordingDetails": {"recordingDate": "2026-12-02T00:00:00.000Z"},
+                            }
+                        ]
+                    }
+            return _Req()
+
+        def update(self, **kw):
+            updates.append(kw)
+            class _Req:
+                def execute(self_inner):
+                    return kw["body"]
+            return _Req()
+
+    class FakeYT:
+        def videos(self):
+            return FakeVideosResource()
+
+    monkeypatch.setattr(yp, "get_youtube_service", lambda: FakeYT())
+    assert upload_cli_main(["--update-video-id", "SnamsoPyXKk", "--scrub-live", "--compact-titles"]) == 0
+    assert len(updates) == 1
+    sent = updates[0]["body"]
+    assert "373" not in json.dumps(sent)
+    assert "No. 1" in sent["snippet"]["description"]
+    assert len(sent["snippet"]["title"]) <= 65
+    assert len(sent["localizations"]["ru"]["title"]) <= 65
+
+
+
 
 
 

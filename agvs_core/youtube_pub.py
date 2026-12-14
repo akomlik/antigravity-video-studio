@@ -1475,6 +1475,7 @@ def _assert_youtube_storytelling_and_title_preflight(
     *,
     allow_long_title: bool = False,
     sync_strava: bool = False,
+    check_narration_scripts: bool = True,
     context: str = "youtube_metadata.json",
 ) -> None:
     """
@@ -1533,7 +1534,7 @@ def _assert_youtube_storytelling_and_title_preflight(
             if m_ch:
                 assert_plain_human_storytelling(m_ch.group(1), field_name=f"{context}:description.chapter")
 
-    ns_map = meta.get("narration_scripts") or {}
+    ns_map = (meta.get("narration_scripts") or {}) if check_narration_scripts else {}
     if isinstance(ns_map, dict):
         for lang_k, cues in ns_map.items():
             if isinstance(cues, dict):
@@ -1588,11 +1589,26 @@ def update_existing_video_via_api(
     skip_captions: bool = False,
     youtube: Any | None = None,
     allow_long_title: bool = False,
+    compact_titles: bool = False,
 ) -> None:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if compact_titles:
+        if isinstance(meta.get("title"), str):
+            meta["title"] = compact_mobile_video_title(meta["title"])
+        for k_t in ("title_ua", "title_ru", "title_es"):
+            if isinstance(meta.get(k_t), str) and meta[k_t].strip():
+                meta[k_t] = compact_mobile_video_title(meta[k_t])
+        for loc_v in (meta.get("localizations") or {}).values():
+            if isinstance(loc_v, dict) and isinstance(loc_v.get("title"), str):
+                loc_v["title"] = compact_mobile_video_title(loc_v["title"])
     ctx = f"{meta_path.parent.name}/youtube_metadata.json"
     _assert_youtube_metadata_pii_preflight(meta, context=ctx)
-    _assert_youtube_storytelling_and_title_preflight(meta, allow_long_title=allow_long_title, context=ctx)
+    _assert_youtube_storytelling_and_title_preflight(
+        meta,
+        allow_long_title=allow_long_title,
+        check_narration_scripts=False,
+        context=ctx,
+    )
     youtube = youtube or get_youtube_service()
     localizations = meta.get("localizations", {})
     rec_date_iso = infer_recording_date_iso(meta)
@@ -2096,9 +2112,82 @@ def metadata_cli_main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def scrub_live_video_via_api(
+    vid_id: str,
+    *,
+    youtube: Any | None = None,
+    compact_titles: bool = False,
+    allow_long_title: bool = False,
+) -> dict[str, Any]:
+    """
+    Fetch live `snippet,localizations,recordingDetails` for `vid_id`, scrub private residence
+    unit numbers (`#373`, `Casa de Oro №373`) and numeric `#\\d+` hashtags, enforce Article XX
+    and `<= 65`-char title gates, and push the cleaned metadata back via `videos().update`.
+    Works even when a historical upload (e.g. `SnamsoPyXKk`) has no local `youtube_metadata.json`.
+    """
+    yt = youtube or get_youtube_service()
+    items = yt.videos().list(part="snippet,localizations,recordingDetails", id=vid_id).execute().get("items", [])
+    if not items:
+        raise LookupError(f"YouTube video '{vid_id}' not found on authenticated channel.")
+    item = items[0]
+    snip = dict(item.get("snippet") or {})
+    locs = dict(item.get("localizations") or {})
+
+    clean_title = redact_private_residence_pii(str(snip.get("title") or ""))
+    if compact_titles:
+        clean_title = compact_mobile_video_title(clean_title)
+    clean_desc = sanitize_yt_description(str(snip.get("description") or ""))
+    clean_tags = [
+        t_clean
+        for t in (snip.get("tags") or [])
+        if (t_clean := redact_private_residence_pii(str(t)).strip())
+    ]
+
+    clean_locs: dict[str, dict[str, str]] = {}
+    for lk, lv in locs.items():
+        if not isinstance(lv, dict):
+            continue
+        lt = redact_private_residence_pii(str(lv.get("title") or clean_title))
+        if compact_titles:
+            lt = compact_mobile_video_title(lt)
+        ld = sanitize_yt_description(str(lv.get("description") or ""))
+        clean_locs[lk] = {"title": lt[:100], "description": ld}
+
+    validation_meta = {
+        "title": clean_title,
+        "description": clean_desc,
+        "tags": clean_tags,
+        "localizations": clean_locs,
+        "strava_publishing": "skip",
+    }
+    ctx = f"live_youtube:{vid_id}"
+    _assert_youtube_metadata_pii_preflight(validation_meta, context=ctx)
+    _assert_youtube_storytelling_and_title_preflight(
+        validation_meta,
+        allow_long_title=allow_long_title,
+        check_narration_scripts=False,
+        context=ctx,
+    )
+
+    snip["title"] = clean_title[:100]
+    snip["description"] = clean_desc
+    snip["tags"] = clean_tags
+    body: dict[str, Any] = {"id": vid_id, "snippet": snip}
+    parts = ["snippet"]
+    if clean_locs:
+        body["localizations"] = clean_locs
+        parts.append("localizations")
+    if item.get("recordingDetails"):
+        body["recordingDetails"] = item["recordingDetails"]
+        parts.append("recordingDetails")
+    yt.videos().update(part=",".join(parts), body=body).execute()
+    print(f"✅ Scrubbed & updated live YouTube video {vid_id} (https://youtu.be/{vid_id})")
+    return body
+
+
 def upload_cli_main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Upload or update YouTube video via YouTube Data API v3")
-    p.add_argument("--metadata", required=True, help="Path to youtube_metadata.json")
+    p.add_argument("--metadata", required=False, help="Path to youtube_metadata.json (optional when --update-video-id --scrub-live is used)")
     p.add_argument("--privacy", choices=["unlisted", "private", "public"], help="Override privacy status (default: unlisted)")
     p.add_argument("--privacy-editions", choices=["unlisted", "private", "public"], help="Privacy status for Option B secondary editions (default: unlisted; flip RU to public 18-24h later)")
     p.add_argument("--set-privacy", nargs=2, metavar=("VIDEO_ID", "PRIVACY"), help="Flip an existing video ID's privacy (unlisted/public/private) without overwriting primary metadata")
@@ -2106,6 +2195,8 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--reuse-en-id")
     p.add_argument("--delete-old-editions")
     p.add_argument("--update-video-id")
+    p.add_argument("--scrub-live", action="store_true", help="Fetch live YouTube snippet/localizations for --update-video-id, scrub PII/#373 hashtags, and update in-place")
+    p.add_argument("--compact-titles", action="store_true", help="Auto-compact primary and localized titles to <= 65 chars during --update-video-id")
     p.add_argument("--skip-playlists", action="store_true")
     p.add_argument("--register-url")
     p.add_argument("--force-reupload", action="store_true", help="Force videos.insert even if published_video_id already exists")
@@ -2114,8 +2205,27 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
     args = p.parse_args(argv)
 
+    if args.update_video_id and args.scrub_live and not args.metadata:
+        scrub_live_video_via_api(
+            args.update_video_id.strip(),
+            compact_titles=args.compact_titles,
+            allow_long_title=args.allow_long_title,
+        )
+        return 0
+    if not args.metadata:
+        p.error("the following arguments are required: --metadata (unless --update-video-id <ID> --scrub-live is passed)")
+
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if args.compact_titles and args.update_video_id:
+        if isinstance(meta.get("title"), str):
+            meta["title"] = compact_mobile_video_title(meta["title"])
+        for k_t in ("title_ua", "title_ru", "title_es"):
+            if isinstance(meta.get(k_t), str) and meta[k_t].strip():
+                meta[k_t] = compact_mobile_video_title(meta[k_t])
+        for loc_v in (meta.get("localizations") or {}).values():
+            if isinstance(loc_v, dict) and isinstance(loc_v.get("title"), str):
+                loc_v["title"] = compact_mobile_video_title(loc_v["title"])
     release_tier = _normalize_release_tier_metadata(meta)
     proj_name = str(meta.get("project_name") or meta_path.parent.name)
     prim_lang = str(meta.get("default_language") or meta.get("primary_language") or "en")
@@ -2127,6 +2237,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             meta,
             allow_long_title=args.allow_long_title,
             sync_strava=args.sync_strava,
+            check_narration_scripts=not bool(args.update_video_id),
             context=ctx,
         )
 
@@ -2179,6 +2290,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             args.update_video_id,
             args.skip_playlists,
             allow_long_title=args.allow_long_title,
+            compact_titles=args.compact_titles,
         )
         yt_url = f"https://www.youtube.com/watch?v={args.update_video_id}"
         meta["published_youtube_url"] = yt_url
