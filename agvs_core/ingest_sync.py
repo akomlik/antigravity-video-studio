@@ -1029,6 +1029,206 @@ def detect_multi_camera_overlaps(
     return overlaps
 
 
+def mine_continuous_roll_subclip_anchors(
+    media_items: list[dict[str, Any]],
+    multi_camera_overlaps: Optional[list[dict[str, Any]]] = None,
+    transcripts_by_file: Optional[dict[str, list[dict[str, Any]]]] = None,
+    min_clip_dur_s: float = 12.0,
+) -> dict[str, list[dict[str, Any]]]:
+    """
+    Mine high-signal subclip anchors across continuous (`>= 12s` and `5–20+ min`) camera rolls
+    rather than defaulting blindly to clip starts (`src_in = 0.0`):
+      (a) `whisper-cli` live speech / spoken "voice-bookmark" windows (`0.25s` pre-roll, `0.65s` tail hold)
+      (b) `editorial.max_power_w` / `editorial.max_speed_mph` athletic peak windows
+      (c) `>= 3.0s` lateral BleeqUP Rover head-turn / landmark windows
+      (d) Synchronized `multi_camera_overlaps` 180-degree reverse-angle reaction handoffs
+          (`src_in_B = src_out_A - offset_b_minus_a_s`, strictly monotonic physical time, zero time-rewinds).
+    """
+    overlaps = multi_camera_overlaps or []
+    tx_map = {k.lower(): v for k, v in (transcripts_by_file or {}).items()}
+    items_by_name = {str(m.get("filename") or ""): m for m in media_items if m.get("filename")}
+    mined_by_file: dict[str, list[dict[str, Any]]] = {}
+
+    for item in media_items:
+        if item.get("media_type") != "video" or item.get("exclude_from_timeline"):
+            continue
+        fname = str(item.get("filename") or "")
+        dur_s = float(item.get("duration_s") or 0.0)
+        if not fname or dur_s < min_clip_dur_s:
+            continue
+
+        anchors: list[dict[str, Any]] = []
+
+        # (a) whisper-cli live speech / spoken "voice-bookmark" windows
+        raw_segs = tx_map.get(fname.lower()) or item.get("transcript_segments") or []
+        for seg in raw_segs:
+            if not isinstance(seg, dict):
+                continue
+            st_raw = seg.get("start_s", seg.get("start"))
+            ed_raw = seg.get("end_s", seg.get("end"))
+            if st_raw is None and isinstance(seg.get("offsets"), dict):
+                st_raw = float(seg["offsets"].get("from", 0.0)) / 1000.0
+                ed_raw = float(seg["offsets"].get("to", 0.0)) / 1000.0
+            if st_raw is None:
+                continue
+            st_f = max(0.0, float(st_raw))
+            ed_f = min(dur_s, max(st_f + 0.5, float(ed_raw) if ed_raw is not None else st_f + 2.5))
+            txt = str(seg.get("text") or "").strip()
+            if not txt:
+                continue
+            in_s = round(max(0.0, st_f - 0.25), 2)
+            out_s = round(min(dur_s, ed_f + 0.65), 2)
+            if out_s - in_s >= 1.2:
+                anchors.append({
+                    "kind": "whisper_speech_bookmark",
+                    "src_in_s": in_s,
+                    "src_out_s": out_s,
+                    "dur_s": round(out_s - in_s, 2),
+                    "priority": 100,
+                    "label": txt[:120],
+                })
+
+        # (b) editorial.max_power_w / max_speed_mph peaks
+        ed = item.get("editorial") or {}
+        if isinstance(ed, dict):
+            max_pwr = int(ed.get("max_power_w") or 0)
+            pwr_off = float(ed.get("max_power_offset_s") or 0.0)
+            if max_pwr >= 150 and 0.0 <= pwr_off <= dur_s:
+                in_s = round(max(0.0, min(dur_s - 3.5, pwr_off - 2.0)), 2)
+                out_s = round(min(dur_s, in_s + 5.5), 2)
+                anchors.append({
+                    "kind": "max_power_peak",
+                    "src_in_s": in_s,
+                    "src_out_s": out_s,
+                    "dur_s": round(out_s - in_s, 2),
+                    "priority": 90,
+                    "metric_value": max_pwr,
+                    "label": f"Peak effort {max_pwr}W @ {pwr_off:.1f}s",
+                })
+            max_spd = float(ed.get("max_speed_mph") or 0.0)
+            spd_off = float(ed.get("max_speed_offset_s") or 0.0)
+            if max_spd >= 20.0 and 0.0 <= spd_off <= dur_s:
+                in_s = round(max(0.0, min(dur_s - 3.0, spd_off - 1.5)), 2)
+                out_s = round(min(dur_s, in_s + 4.5), 2)
+                anchors.append({
+                    "kind": "max_speed_peak",
+                    "src_in_s": in_s,
+                    "src_out_s": out_s,
+                    "dur_s": round(out_s - in_s, 2),
+                    "priority": 82,
+                    "metric_value": max_spd,
+                    "label": f"Peak speed {max_spd:.1f} mph @ {spd_off:.1f}s",
+                })
+
+        # (c) >= 3.0s lateral Rover head-turns & landmark pans
+        if item.get("source_device") == "BleeqUP_Ranger_AI":
+            for sc in (item.get("subclips") or []):
+                if not isinstance(sc, dict):
+                    continue
+                seg = sc.get("segment")
+                if isinstance(seg, (list, tuple)) and len(seg) == 2:
+                    s0, s1 = float(seg[0]), float(seg[1])
+                else:
+                    s0 = float(sc.get("start_s", 0.0) or 0.0)
+                    s1 = float(sc.get("end_s") if sc.get("end_s") is not None else (s0 + float(sc.get("dur_s", 0.0) or 0.0)))
+                span = s1 - s0
+                desc = str(sc.get("description") or sc.get("label") or "").strip()
+                desc_low = desc.lower()
+                is_head_turn = bool(sc.get("head_turn")) or any(
+                    kw in desc_low
+                    for kw in ("head-turn", "head turn", "glance", "lateral", "pan", "look", "reveal", "overlook", "sign")
+                )
+                if span >= 3.0 and is_head_turn:
+                    in_s = round(max(0.0, s0), 2)
+                    out_s = round(min(dur_s, s1), 2)
+                    if out_s - in_s >= 3.0:
+                        anchors.append({
+                            "kind": "rover_lateral_head_turn",
+                            "src_in_s": in_s,
+                            "src_out_s": out_s,
+                            "dur_s": round(out_s - in_s, 2),
+                            "priority": 88,
+                            "label": desc or f"Rover lateral head-turn ({out_s - in_s:.1f}s)",
+                        })
+
+        if anchors:
+            anchors.sort(key=lambda a: (-int(a.get("priority", 0)), float(a["src_in_s"])))
+            mined_by_file[fname] = anchors
+
+    # (d) Synchronized multi_camera_overlaps pairing forward POV with reverse-angle / companion reactions
+    #     Enforces strictly monotonic time: src_in_B = src_out_A - offset_b_minus_a_s (zero time-rewinds!)
+    for ov in overlaps:
+        fn_a = str(ov.get("clip_a") or "")
+        fn_b = str(ov.get("clip_b") or "")
+        m_a = items_by_name.get(fn_a)
+        m_b = items_by_name.get(fn_b)
+        if not m_a or not m_b:
+            continue
+        dur_a = float(m_a.get("duration_s") or 0.0)
+        dur_b = float(m_b.get("duration_s") or 0.0)
+        offset_ba = float(ov.get("offset_b_minus_a_s") or 0.0)
+        # Overlap interval expressed in Clip A's local time [ov_a_start, ov_a_end]
+        ov_a_start = max(0.0, offset_ba)
+        ov_a_end = min(dur_a, offset_ba + dur_b)
+        if ov_a_end - ov_a_start < 4.5:
+            continue
+
+        # Prefer an existing high-signal anchor on Clip A inside the overlap window; otherwise pick mid-overlap
+        cand_a_in = round(ov_a_start + min(3.0, max(0.0, (ov_a_end - ov_a_start - 7.0) * 0.35)), 2)
+        for ex in mined_by_file.get(fn_a, []):
+            if ov_a_start <= float(ex["src_in_s"]) and (float(ex["src_in_s"]) + 2.5) <= (ov_a_end - 2.0):
+                cand_a_in = float(ex["src_in_s"])
+                break
+        cut_a_dur = min(3.5, round((ov_a_end - cand_a_in) * 0.5, 2))
+        src_in_a = round(cand_a_in, 2)
+        src_out_a = round(src_in_a + max(2.0, cut_a_dur), 2)
+        # Frame-locked monotonic handoff formula: src_in_B = src_out_A - offset_b_minus_a_s
+        src_in_b = round(src_out_a - offset_ba, 2)
+        if src_in_b < 0.0 or src_in_b + 1.8 > dur_b:
+            continue
+        src_out_b = round(min(dur_b, src_in_b + 3.5), 2)
+
+        handoff = {
+            "lead_clip": fn_a,
+            "lead_device": m_a.get("source_device"),
+            "src_in_a": src_in_a,
+            "src_out_a": src_out_a,
+            "reaction_clip": fn_b,
+            "reaction_device": m_b.get("source_device"),
+            "src_in_b": src_in_b,
+            "src_out_b": src_out_b,
+            "offset_b_minus_a_s": round(offset_ba, 2),
+            "time_rewind_s": 0.0,
+        }
+        ov["reverse_angle_handoff"] = handoff
+        mined_by_file.setdefault(fn_b, []).append({
+            "kind": "reverse_angle_intercut",
+            "paired_with": fn_a,
+            "src_in_s": src_in_b,
+            "src_out_s": src_out_b,
+            "dur_s": round(src_out_b - src_in_b, 2),
+            "priority": 94,
+            "label": f"Monotonic reverse-angle handoff after {fn_a}@{src_out_a:.2f}s (0.0s rewind)",
+        })
+
+    for fname, anchors in mined_by_file.items():
+        anchors.sort(key=lambda a: (-int(a.get("priority", 0)), float(a["src_in_s"])))
+        item = items_by_name[fname]
+        item["continuous_roll_anchors"] = anchors
+        ed = item.get("editorial")
+        if (
+            isinstance(ed, dict)
+            and not ed.get("visual_anchor_locked")
+            and float(item.get("duration_s") or 0.0) >= 30.0
+        ):
+            non_zero = [a for a in anchors if float(a["src_in_s"]) >= 1.5]
+            top = non_zero[0] if non_zero else anchors[0]
+            ed["recommended_in_s"] = round(float(top["src_in_s"]), 2)
+            ed["recommended_out_s"] = round(float(top["src_out_s"]), 2)
+
+    return mined_by_file
+
+
 def ingest_project_media(
     project_dir: Path,
     genre: str = "auto",
@@ -1156,6 +1356,24 @@ def ingest_project_media(
     from agvs_core.music_catalog import recommend_music_tracks
 
     multi_cam_overlaps = detect_multi_camera_overlaps(media_items, gpx_points)
+    offline_tx_map: dict[str, list[dict[str, Any]]] = {}
+    offline_tx_file = proxy_dir / "offline_transcripts.json"
+    if offline_tx_file.exists():
+        try:
+            raw_tx = json.loads(offline_tx_file.read_text(encoding="utf-8"))
+            if isinstance(raw_tx, dict):
+                for k_fn, v_tx in raw_tx.items():
+                    if isinstance(v_tx, dict) and isinstance(v_tx.get("segments"), list):
+                        offline_tx_map[k_fn] = v_tx["segments"]
+                    elif isinstance(v_tx, list):
+                        offline_tx_map[k_fn] = v_tx
+        except Exception:
+            pass
+    mine_continuous_roll_subclip_anchors(
+        media_items,
+        multi_camera_overlaps=multi_cam_overlaps,
+        transcripts_by_file=offline_tx_map,
+    )
 
     manifest: dict[str, Any] = {
         "project_name": p_dir.name,

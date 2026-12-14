@@ -33,6 +33,14 @@ from agvs_core.youtube_pub import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_strava_network_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guarantee zero Strava API / Keychain subprocess lookups during fast v3.1 unit tests."""
+    import agvs_core.strava_intel as si
+
+    monkeypatch.setattr(si, "resolve_project_strava_activity", lambda *_a, **_kw: None)
+
+
 # ---------------------------------------------------------------------------
 # 1. Universal Residence Unit-Number & `#373` Hashtag Guard
 # ---------------------------------------------------------------------------
@@ -890,6 +898,80 @@ def test_paginate_speech_segments_snaps_to_whisper_acoustic_onsets_with_zero_bla
     assert len(fallback) == 2
     assert fallback[1]["start_s"] != pytest.approx(14.80, abs=0.05)
     assert sum(p["dur_s"] for p in fallback) == pytest.approx(8.0, abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# 9. Multi-Camera Rig, 4-Anchor Continuous-Roll Subclip Mining & Off-Bike Rules
+# ---------------------------------------------------------------------------
+def test_continuous_roll_subclip_mining_four_anchors_and_monotonic_reverse_angle() -> None:
+    from agvs_core.config import get_studio_root
+    from agvs_core.ingest_sync import (
+        detect_multi_camera_overlaps,
+        mine_continuous_roll_subclip_anchors,
+    )
+
+    rover_roll = {
+        "filename": "VIDEO_20261213_093000.MP4",
+        "media_type": "video",
+        "source_device": "BleeqUP_Ranger_AI",
+        "creation_time_utc": "2026-12-13T17:30:00Z",
+        "duration_s": 420.0,  # 7-minute continuous roll
+        "editorial": {
+            "recommended_in_s": 0.5,
+            "recommended_out_s": 4.5,
+            "max_power_w": 385,
+            "max_power_offset_s": 184.0,
+            "max_speed_mph": 31.4,
+            "max_speed_offset_s": 312.0,
+        },
+        "subclips": [
+            {"segment": [92.0, 96.2], "description": "Lateral head-turn reveal across San Jacinto mountain ridge"},
+            {"segment": [140.0, 141.8], "description": "Brief head turn (< 3.0s, must be ignored)"},
+        ],
+    }
+    rear_dji_roll = {
+        "filename": "DJI_20261213093100_0007_D.MP4",
+        "media_type": "video",
+        "source_device": "DJI_Osmo_Action_5_Pro",
+        "creation_time_utc": "2026-12-13T17:31:00Z",  # starts +60.0s after Rover roll
+        "duration_s": 360.0,
+        "editorial": {"recommended_in_s": 0.0, "recommended_out_s": 4.0},
+    }
+    items = [rover_roll, rear_dji_roll]
+    overlaps = detect_multi_camera_overlaps(items)
+    assert len(overlaps) == 1
+    assert overlaps[0]["offset_b_minus_a_s"] == pytest.approx(60.0)
+
+    transcripts = {
+        "VIDEO_20261213_093000.MP4": [
+            {"start_s": 74.0, "end_s": 78.2, "text": "Voice bookmark: look at Nina drafting right behind me on CV Link!"}
+        ]
+    }
+    mined = mine_continuous_roll_subclip_anchors(items, multi_camera_overlaps=overlaps, transcripts_by_file=transcripts)
+
+    rover_kinds = {a["kind"] for a in mined["VIDEO_20261213_093000.MP4"]}
+    assert {"whisper_speech_bookmark", "max_power_peak", "max_speed_peak", "rover_lateral_head_turn"}.issubset(rover_kinds)
+    # Short 1.8s glance must NOT be mined as a >= 3.0s lateral head-turn
+    ht_anchors = [a for a in mined["VIDEO_20261213_093000.MP4"] if a["kind"] == "rover_lateral_head_turn"]
+    assert len(ht_anchors) == 1 and ht_anchors[0]["dur_s"] >= 3.0
+    # Continuous roll editorial.recommended_in_s upgraded away from 0.5s clip start to high-signal mid-roll anchor
+    assert rover_roll["editorial"]["recommended_in_s"] >= 70.0
+
+    # Verify 180-degree reverse-angle handoff obeys src_in_B == src_out_A - offset_b_minus_a_s (zero time-rewind!)
+    handoff = overlaps[0]["reverse_angle_handoff"]
+    assert handoff["src_in_b"] == pytest.approx(handoff["src_out_a"] - handoff["offset_b_minus_a_s"], abs=0.01)
+    assert handoff["time_rewind_s"] == 0.0
+    assert any(a["kind"] == "reverse_angle_intercut" for a in mined["DJI_20261213093100_0007_D.MP4"])
+
+    # Verify hardware, safety, OsmoAudio & CAMOLO MG-05 rules codified across docs
+    root = get_studio_root()
+    for rel_doc in ("editing_constitution.md", "GEMINI.md", ".agents/skills/storyboard/SKILL.md"):
+        doc_txt = (root / rel_doc).read_text(encoding="utf-8")
+        assert "128 GB" in doc_txt and "47 GB" in doc_txt, f"Missing matched 4h storage spec in {rel_doc}"
+        assert "OsmoAudio" in doc_txt, f"Missing stopped cafe OsmoAudio exception in {rel_doc}"
+        assert "CAMOLO MG-05" in doc_txt, f"Missing CAMOLO MG-05 MagSafe tripod rule in {rel_doc}"
+        assert "inverted under-Garmin magnetic clip" in doc_txt, f"Missing strict safety rule in {rel_doc}"
+
 
 
 
