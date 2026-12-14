@@ -1015,12 +1015,17 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     b_draw.ellipse([spx - 7, spy - 7, spx + 7, spy + 7], fill=(252, 249, 242, 255))
     st_label = spec.get("start_label_ru", "СТАРТ: БОНАЙРЕ") if spec.get("lang") == "ru" else spec.get("start_label", "START: BONAIRE")
     st_label = strip_unicode_emojis(st_label)
-    f_pill = load_apple_font("section_header", 48, text=st_label)
+    pill_fs = 48
+    f_pill = load_apple_font("section_header", pill_fs, text=st_label)
     s_bbox = b_draw.textbbox((0, 0), st_label, font=f_pill)
+    while (s_bbox[2] - s_bbox[0] + 36) > (map_w - 48) and pill_fs > 26:
+        pill_fs -= 2
+        f_pill = load_apple_font("section_header", pill_fs, text=st_label)
+        s_bbox = b_draw.textbbox((0, 0), st_label, font=f_pill)
     sw_p = s_bbox[2] - s_bbox[0] + 36
     sh_p = s_bbox[3] - s_bbox[1] + 24
-    slx = min(map_w - sw_p - 20, max(20, spx - sw_p // 2))
-    sly = min(map_h - sh_p - 20, max(20, spy - 48 - sh_p))
+    slx = max(24, min(map_w - sw_p - 24, spx - sw_p // 2))
+    sly = max(24, min(map_h - sh_p - 24, spy - 48 - sh_p))
     b_draw.rounded_rectangle([slx, sly, slx + sw_p, sly + sh_p], radius=12, fill=COLOR_POLAROID_PAPER, outline=COLOR_POSTMARK_CRIMSON, width=3)
     b_draw.text((slx + 18 - s_bbox[0], sly + 12 - s_bbox[1]), st_label, font=f_pill, fill=COLOR_ESPRESSO_INK)
 
@@ -1029,12 +1034,17 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     b_draw.ellipse([sum_px[0] - 7, sum_px[1] - 7, sum_px[0] + 7, sum_px[1] + 7], fill=(252, 249, 242, 255))
     sum_label = spec.get("turnaround_label_ru", "РАЗВОРОТ") if spec.get("lang") == "ru" else spec.get("turnaround_label", "TURNAROUND")
     sum_label = strip_unicode_emojis(sum_label)
-    f_pill_sum = load_apple_font("section_header", 48, text=sum_label)
+    sum_fs = 48
+    f_pill_sum = load_apple_font("section_header", sum_fs, text=sum_label)
     sm_bbox = b_draw.textbbox((0, 0), sum_label, font=f_pill_sum)
+    while (sm_bbox[2] - sm_bbox[0] + 36) > (map_w - 48) and sum_fs > 26:
+        sum_fs -= 2
+        f_pill_sum = load_apple_font("section_header", sum_fs, text=sum_label)
+        sm_bbox = b_draw.textbbox((0, 0), sum_label, font=f_pill_sum)
     smw = sm_bbox[2] - sm_bbox[0] + 36
     smh = sm_bbox[3] - sm_bbox[1] + 24
-    smlx = min(map_w - smw - 20, max(20, sum_px[0] - smw // 2))
-    smly = min(map_h - smh - 20, max(20, sum_px[1] + 32))
+    smlx = max(24, min(map_w - smw - 24, sum_px[0] - smw // 2))
+    smly = max(24, min(map_h - smh - 24, sum_px[1] + 32))
     b_draw.rounded_rectangle([smlx, smly, smlx + smw, smly + smh], radius=12, fill=COLOR_POLAROID_PAPER, outline=COLOR_POSTMARK_CRIMSON, width=3)
     b_draw.text((smlx + 18 - sm_bbox[0], smly + 12 - sm_bbox[1]), sum_label, font=f_pill_sum, fill=COLOR_ESPRESSO_INK)
 

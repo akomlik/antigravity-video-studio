@@ -29,14 +29,17 @@ CAMERA_PROFILES: dict[str, dict[str, Any]] = {
         "lut_id": "lut_agvs_dji_hero",
         "lut_filename": "AGVS_DJI_Action5Pro_10bit_Hero.cube",
         "preset_name": "AGVS 1 · DJI Action 5 Pro (10-bit Hero Reference)",
-        "description": "Subtle filmic micro-contrast S-curve & true desert/Mediterranean sky fidelity for DJI Osmo Action 5 Pro 10-bit BT.709.",
+        "description": "100% Metal-GPU filmic micro-contrast S-curve & true desert/Mediterranean sky fidelity for DJI Osmo Action 5 Pro 10-bit BT.709.",
+        "exposure": 0.0,
         "temperature": 1.5,
         "tint": 0.0,
-        "contrast": 6.0,
-        "highlights": -4.0,
+        "contrast": 9.0,
+        "highlights": -6.0,
+        "whites": -1.0,
         "shadows": 3.0,
-        "vibrance": 4.0,
-        "saturation": 100.0,
+        "blacks": -1.0,
+        "vibrance": 5.0,
+        "saturation": 101.0,
         "look_intensity": 65.0,
         "cube_params": {
             "r_gain": 1.006,
@@ -51,17 +54,17 @@ CAMERA_PROFILES: dict[str, dict[str, Any]] = {
         "lut_id": "lut_agvs_rover_match",
         "lut_filename": "AGVS_BleeqUP_Rover_to_DJI.cube",
         "preset_name": "AGVS 2 · BleeqUP Rover -> DJI Action 5 (-0.3EV Match)",
-        "description": "Equalizes 0.0EV BleeqUP Rover glasses clips & stills (VIDEO_*.MP4 / IMG_17*.JPG) to -0.3EV DJI Action 5 Pro 10-bit BT.709: trims +0.22EV midtone lift, anchors milky HDR blacks without crushing shade, rolls off bright sky highlights achromatically, and restores chroma.",
-        "exposure": -0.16,
+        "description": "100% Metal-GPU equalization of 0.0EV BleeqUP Rover glasses clips & stills (VIDEO_*.MP4 / IMG_17*.JPG) to -0.3EV DJI Action 5 Pro 10-bit BT.709.",
+        "exposure": -0.22,
         "temperature": 3.5,
         "tint": -1.0,
-        "contrast": 12.0,
-        "highlights": -26.0,
-        "whites": -8.0,
+        "contrast": 18.0,
+        "highlights": -34.0,
+        "whites": -12.0,
         "shadows": -2.0,
-        "blacks": -7.0,
-        "vibrance": 11.0,
-        "saturation": 103.5,
+        "blacks": -10.0,
+        "vibrance": 13.0,
+        "saturation": 106.5,
         "look_intensity": 78.0,
         "cube_params": {
             "r_gain": 1.004,
@@ -77,17 +80,17 @@ CAMERA_PROFILES: dict[str, dict[str, Any]] = {
         "lut_id": "lut_agvs_iphone_match",
         "lut_filename": "AGVS_iPhone15Pro_to_DJI.cube",
         "preset_name": "AGVS 3 · iPhone 15 Pro Video -> DJI Action 5 Match",
-        "description": "Harmonizes -0.3EV iPhone 15 Pro video (IMG_*.MOV / A001_*.MOV) Smart-HDR highlights & warmth seamlessly with DJI Action 5 Pro.",
-        "exposure": -0.05,
+        "description": "100% Metal-GPU harmonization of -0.3EV iPhone 15 Pro video (IMG_*.MOV / A001_*.MOV) Smart-HDR highlights & warmth with DJI Action 5 Pro.",
+        "exposure": -0.07,
         "temperature": -2.5,
         "tint": 1.0,
-        "contrast": 5.0,
-        "highlights": -10.0,
-        "whites": -4.0,
+        "contrast": 8.0,
+        "highlights": -14.0,
+        "whites": -6.0,
         "shadows": 1.0,
-        "blacks": -2.0,
+        "blacks": -3.0,
         "vibrance": 3.0,
-        "saturation": 98.5,
+        "saturation": 98.0,
         "look_intensity": 70.0,
         "cube_params": {
             "r_gain": 0.990,
@@ -102,17 +105,17 @@ CAMERA_PROFILES: dict[str, dict[str, Any]] = {
         "lut_id": "lut_agvs_iphone_still_match",
         "lut_filename": "AGVS_iPhone15Pro_Still_to_DJI.cube",
         "preset_name": "AGVS 4 · iPhone 15 Pro Still -> -0.3EV Video Match",
-        "description": "Equalizes un-preset Smart-HDR iPhone stills (IMG_*.HEIC -> .jpg) down to the -0.3EV DJI Action 5 Pro & iPhone video baseline while keeping faces open under helmet/hat shade.",
-        "exposure": -0.15,
+        "description": "100% Metal-GPU equalization of un-preset Smart-HDR iPhone stills (IMG_*.HEIC -> .jpg) to the -0.3EV video baseline while keeping helmet-shaded faces open.",
+        "exposure": -0.20,
         "temperature": -1.5,
         "tint": 0.5,
-        "contrast": 5.0,
-        "highlights": -28.0,
-        "whites": -10.0,
-        "shadows": 8.0,
-        "blacks": -3.0,
+        "contrast": 8.0,
+        "highlights": -35.0,
+        "whites": -14.0,
+        "shadows": 9.0,
+        "blacks": -5.0,
         "vibrance": -1.0,
-        "saturation": 97.5,
+        "saturation": 96.0,
         "look_intensity": 75.0,
         "cube_params": {
             "r_gain": 0.982,
@@ -128,15 +131,17 @@ CAMERA_PROFILES: dict[str, dict[str, Any]] = {
         "lut_id": "lut_agvs_vintage_flashback",
         "lut_filename": "AGVS_Warm_Vintage_Flashback.cube",
         "preset_name": "AGVS 5 · Warm Vintage Archival Flashback",
-        "description": "Warm Mediterranean nostalgic grade with lifted parchment blacks & soft vignette for historical flashbacks.",
-        "temperature": 14.0,
+        "description": "100% Metal-GPU warm Mediterranean nostalgic grade with lifted parchment blacks & soft vignette for historical flashbacks.",
+        "exposure": -0.05,
+        "temperature": 16.0,
         "tint": 2.0,
-        "contrast": 8.0,
-        "highlights": -8.0,
-        "shadows": 5.0,
-        "faded_film": 10.0,
-        "vibrance": -4.0,
-        "saturation": 92.0,
+        "contrast": 11.0,
+        "highlights": -14.0,
+        "whites": -5.0,
+        "shadows": 6.0,
+        "faded_film": 12.0,
+        "vibrance": -5.0,
+        "saturation": 89.0,
         "vignette_on": True,
         "vignette_amount": -1.1,
         "look_intensity": 85.0,
@@ -317,10 +322,16 @@ def build_project_lut_entry(profile_key: str, studio_root: Path | None = None) -
 
 def build_camera_lumetri_effect(
     profile_key: str,
-    use_project_lut_ref: bool = True,
+    use_project_lut_ref: bool = False,
     intensity_scale: float = 1.0,
 ) -> dict[str, Any]:
-    """Construct a FilmCraft v0.21.1 `lumetri` effect instance for `profile_key`."""
+    """Construct a 100% Metal-GPU-accelerated FilmCraft v0.21.1 `lumetri` effect instance for `profile_key`.
+
+    NOTE (`crates/render/src/gpufx.rs:616`): Setting `look_lut`, `input_lut`, `curves_on`, `wheels_on`,
+    or `hsl_on` sets `gpu_capable = false` in FilmCraft's compositor and forces full-4K CPU Rayon fallback
+    (`~700-830% CPU` during playback). Leaving `use_project_lut_ref=False` keeps every V1 clip on the
+    single-pass WGSL Metal shader (`fx.wgsl:lumetri_op`) at near-zero CPU!
+    """
     if profile_key not in CAMERA_PROFILES:
         raise KeyError(f"Unknown camera color profile: {profile_key!r}")
     cfg = CAMERA_PROFILES[profile_key]
@@ -412,21 +423,8 @@ def export_agvs_filmcraft_effect_presets(
 
     presets_list: list[dict[str, Any]] = []
     for prof_key, cfg in CAMERA_PROFILES.items():
-        # Standalone Effect Presets applied via drag-and-drop in FilmCraft UI work on any project
-        # even before a `project.luts` entry is registered, so use self-contained Lumetri curves + primaries.
+        # Keep `curves_on: False` and `look_lut: ""` so drag-and-drop presets in FilmCraft UI ALSO stay 100% on Metal GPU!
         eff = build_camera_lumetri_effect(prof_key, use_project_lut_ref=False)
-        eff["params"]["curves_on"] = {"value": {"Bool": True}}
-        eff["params"]["curve_luma"] = {
-            "value": {
-                "Curve": [
-                    [0.0, float(cfg["cube_params"].get("black_lift", 0.0))],
-                    [0.25, 0.238],
-                    [0.50, 0.505],
-                    [0.78, 0.792],
-                    [1.0, round(1.0 - float(cfg["cube_params"].get("shoulder", 0.0)) * 0.25, 4)],
-                ]
-            }
-        }
         presets_list.append({
             "name": cfg["preset_name"],
             "description": cfg["description"],

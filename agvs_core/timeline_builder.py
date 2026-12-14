@@ -678,14 +678,16 @@ def check_landmark_synchronization_preflight(proj_dir: Path, cuts: list[dict[str
                 last_gpx_src = src
 
         if item and item.get("media_type") == "video" and not is_flashback_or_exempt:
-            curr_utc = _parse_iso_utc(item.get("creation_time_utc"))
-            if curr_utc is not None and last_video_utc is not None and curr_utc < last_video_utc - dt.timedelta(seconds=2):
+            base_utc = _parse_iso_utc(item.get("creation_time_utc"))
+            src_in_off = float(c.get("src_in", 0.0) or 0.0)
+            curr_utc = (base_utc + dt.timedelta(seconds=src_in_off)) if base_utc is not None else None
+            if curr_utc is not None and last_video_utc is not None and curr_utc < last_video_utc - dt.timedelta(seconds=4.5):
                 raise RouteContinuityError(
-                    f"Out-of-order chronological video cut {c.get('cut_num')} ({src}, {curr_utc.isoformat()} < {last_ride_src})."
+                    f"Out-of-order chronological video cut {c.get('cut_num')} ({src}@{src_in_off:.1f}s, {curr_utc.isoformat()} < {last_ride_src})."
                 )
             if curr_utc is not None and (last_video_utc is None or curr_utc > last_video_utc):
                 last_video_utc = curr_utc
-                last_ride_src = src
+                last_ride_src = f"{src}@{src_in_off:.1f}s"
 
 
 def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_subtitles: list[dict[str, Any]]) -> None:
@@ -1387,7 +1389,8 @@ def build_fcproj_document(
             if cam_prof:
                 if cam_prof not in used_lut_profiles:
                     used_lut_profiles.append(cam_prof)
-                clip_effects = [build_camera_lumetri_effect(cam_prof, use_project_lut_ref=True)] + clip_effects
+                # Keep `use_project_lut_ref=False` so `lumetri` executes 100% in Metal WGSL (`gpufx.rs:616`)!
+                clip_effects = [build_camera_lumetri_effect(cam_prof, use_project_lut_ref=False)] + clip_effects
 
         v1_items.append({
             "id": next_id,
@@ -2226,9 +2229,12 @@ def polish_and_render_project(
                 it["scale_to_frame"] = True
                 for eff in it.get("effects", []):
                     if eff.get("effect") == "motion":
+                        rot_v = float(eff.get("params", {}).get("rotation", {}).get("value", {}).get("Float", 0.0) or 0.0)
+                        prev_sc = float(eff.get("params", {}).get("scale", {}).get("value", {}).get("Float", 100.0) or 100.0)
+                        safe_sc = max(prev_sc if abs(rot_v) > 1e-6 else 100.0, min_rotation_cover_scale_pct(rot_v, seq_w / max(1, seq_h)))
                         eff["params"]["position"] = {"value": {"Vec2": {"x": seq_w / 2.0, "y": seq_h / 2.0}}}
                         eff["params"]["anchor"] = {"value": {"Vec2": {"x": src_w / 2.0, "y": src_h / 2.0}}}
-                        eff["params"]["scale"] = {"value": {"Float": 100.0}}
+                        eff["params"]["scale"] = {"value": {"Float": safe_sc}}
 
         last_clip = all_v1_items[-1]
         last_end_ticks = last_clip["start"] + last_clip["duration"]

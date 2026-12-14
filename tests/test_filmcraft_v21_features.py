@@ -240,6 +240,13 @@ def test_fcproj_v19_vector_graphics_and_3cam_luts_headless_render(tmp_path: Path
     assert any(e["effect"] == "graphic_shape" for e in v2_clip["effects"])
     assert any(e["effect"] == "graphic_text" for e in v3_clip["effects"])
     assert seq["video_tracks"][0]["items"][0]["effects"][0]["effect"] == "lumetri"
+    # Guard against `gpufx.rs:616` CPU Rayon fallback (~800% CPU): V1 lumetri must remain 100% Metal-GPU-capable!
+    v1_lum_params = seq["video_tracks"][0]["items"][0]["effects"][0]["params"]
+    assert v1_lum_params["look_lut"]["value"]["Text"] == ""
+    assert v1_lum_params["input_lut"]["value"]["Text"] == ""
+    assert v1_lum_params["curves_on"]["value"]["Bool"] is False
+    assert v1_lum_params["wheels_on"]["value"]["Bool"] is False
+    assert v1_lum_params["hsl_on"]["value"]["Bool"] is False
 
     cli_bin = find_binary("filmcraft-cli")
     if cli_bin:

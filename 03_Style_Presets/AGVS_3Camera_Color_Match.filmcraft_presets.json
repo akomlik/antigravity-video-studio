@@ -4,7 +4,7 @@
   "presets": [
     {
       "name": "AGVS 1 · DJI Action 5 Pro (10-bit Hero Reference)",
-      "description": "Subtle filmic micro-contrast S-curve & true desert/Mediterranean sky fidelity for DJI Osmo Action 5 Pro 10-bit BT.709.",
+      "description": "100% Metal-GPU filmic micro-contrast S-curve & true desert/Mediterranean sky fidelity for DJI Osmo Action 5 Pro 10-bit BT.709.",
       "keyframes": "Scale",
       "source_duration": 1270080000000,
       "source_size": [
@@ -23,12 +23,12 @@
             },
             "blacks": {
               "value": {
-                "Float": 0.0
+                "Float": -1.0
               }
             },
             "contrast": {
               "value": {
-                "Float": 6.0
+                "Float": 9.0
               }
             },
             "creative_on": {
@@ -77,20 +77,8 @@
                     0.0
                   ],
                   [
-                    0.25,
-                    0.238
-                  ],
-                  [
-                    0.5,
-                    0.505
-                  ],
-                  [
-                    0.78,
-                    0.792
-                  ],
-                  [
                     1.0,
-                    0.9938
+                    1.0
                   ]
                 ]
               }
@@ -116,7 +104,7 @@
             },
             "curves_on": {
               "value": {
-                "Bool": true
+                "Bool": false
               }
             },
             "exposure": {
@@ -151,7 +139,7 @@
             },
             "highlights": {
               "value": {
-                "Float": -4.0
+                "Float": -6.0
               }
             },
             "hsl_blur": {
@@ -271,7 +259,7 @@
             },
             "saturation": {
               "value": {
-                "Float": 100.0
+                "Float": 101.0
               }
             },
             "shadow_tint": {
@@ -306,7 +294,7 @@
             },
             "vibrance": {
               "value": {
-                "Float": 4.0
+                "Float": 5.0
               }
             },
             "vignette_amount": {
@@ -380,7 +368,7 @@
             },
             "whites": {
               "value": {
-                "Float": 0.0
+                "Float": -1.0
               }
             }
           }
@@ -389,7 +377,7 @@
     },
     {
       "name": "AGVS 2 · BleeqUP Rover -> DJI Action 5 (-0.3EV Match)",
-      "description": "Equalizes 0.0EV BleeqUP Rover glasses clips & stills (VIDEO_*.MP4 / IMG_17*.JPG) to -0.3EV DJI Action 5 Pro 10-bit BT.709: trims +0.22EV midtone lift, anchors milky HDR blacks without crushing shade, rolls off bright sky highlights achromatically, and restores chroma.",
+      "description": "100% Metal-GPU equalization of 0.0EV BleeqUP Rover glasses clips & stills (VIDEO_*.MP4 / IMG_17*.JPG) to -0.3EV DJI Action 5 Pro 10-bit BT.709.",
       "keyframes": "Scale",
       "source_duration": 1270080000000,
       "source_size": [
@@ -408,12 +396,12 @@
             },
             "blacks": {
               "value": {
-                "Float": -7.0
+                "Float": -10.0
               }
             },
             "contrast": {
               "value": {
-                "Float": 12.0
+                "Float": 18.0
               }
             },
             "creative_on": {
@@ -462,20 +450,8 @@
                     0.0
                   ],
                   [
-                    0.25,
-                    0.238
-                  ],
-                  [
-                    0.5,
-                    0.505
-                  ],
-                  [
-                    0.78,
-                    0.792
-                  ],
-                  [
                     1.0,
-                    0.9762
+                    1.0
                   ]
                 ]
               }
@@ -501,12 +477,12 @@
             },
             "curves_on": {
               "value": {
-                "Bool": true
+                "Bool": false
               }
             },
             "exposure": {
               "value": {
-                "Float": -0.16
+                "Float": -0.22
               }
             },
             "faded_film": {
@@ -536,7 +512,7 @@
             },
             "highlights": {
               "value": {
-                "Float": -26.0
+                "Float": -34.0
               }
             },
             "hsl_blur": {
@@ -656,7 +632,7 @@
             },
             "saturation": {
               "value": {
-                "Float": 103.5
+                "Float": 106.5
               }
             },
             "shadow_tint": {
@@ -691,7 +667,7 @@
             },
             "vibrance": {
               "value": {
-                "Float": 11.0
+                "Float": 13.0
               }
             },
             "vignette_amount": {
@@ -765,7 +741,7 @@
             },
             "whites": {
               "value": {
-                "Float": -8.0
+                "Float": -12.0
               }
             }
           }
@@ -774,7 +750,7 @@
     },
     {
       "name": "AGVS 3 · iPhone 15 Pro Video -> DJI Action 5 Match",
-      "description": "Harmonizes -0.3EV iPhone 15 Pro video (IMG_*.MOV / A001_*.MOV) Smart-HDR highlights & warmth seamlessly with DJI Action 5 Pro.",
+      "description": "100% Metal-GPU harmonization of -0.3EV iPhone 15 Pro video (IMG_*.MOV / A001_*.MOV) Smart-HDR highlights & warmth with DJI Action 5 Pro.",
       "keyframes": "Scale",
       "source_duration": 1270080000000,
       "source_size": [
@@ -793,12 +769,12 @@
             },
             "blacks": {
               "value": {
-                "Float": -2.0
+                "Float": -3.0
               }
             },
             "contrast": {
               "value": {
-                "Float": 5.0
+                "Float": 8.0
               }
             },
             "creative_on": {
@@ -847,20 +823,8 @@
                     0.0
                   ],
                   [
-                    0.25,
-                    0.238
-                  ],
-                  [
-                    0.5,
-                    0.505
-                  ],
-                  [
-                    0.78,
-                    0.792
-                  ],
-                  [
                     1.0,
-                    0.9888
+                    1.0
                   ]
                 ]
               }
@@ -886,12 +850,12 @@
             },
             "curves_on": {
               "value": {
-                "Bool": true
+                "Bool": false
               }
             },
             "exposure": {
               "value": {
-                "Float": -0.05
+                "Float": -0.07
               }
             },
             "faded_film": {
@@ -921,7 +885,7 @@
             },
             "highlights": {
               "value": {
-                "Float": -10.0
+                "Float": -14.0
               }
             },
             "hsl_blur": {
@@ -1041,7 +1005,7 @@
             },
             "saturation": {
               "value": {
-                "Float": 98.5
+                "Float": 98.0
               }
             },
             "shadow_tint": {
@@ -1150,7 +1114,7 @@
             },
             "whites": {
               "value": {
-                "Float": -4.0
+                "Float": -6.0
               }
             }
           }
@@ -1159,7 +1123,7 @@
     },
     {
       "name": "AGVS 4 · iPhone 15 Pro Still -> -0.3EV Video Match",
-      "description": "Equalizes un-preset Smart-HDR iPhone stills (IMG_*.HEIC -> .jpg) down to the -0.3EV DJI Action 5 Pro & iPhone video baseline while keeping faces open under helmet/hat shade.",
+      "description": "100% Metal-GPU equalization of un-preset Smart-HDR iPhone stills (IMG_*.HEIC -> .jpg) to the -0.3EV video baseline while keeping helmet-shaded faces open.",
       "keyframes": "Scale",
       "source_duration": 1270080000000,
       "source_size": [
@@ -1178,12 +1142,12 @@
             },
             "blacks": {
               "value": {
-                "Float": -3.0
+                "Float": -5.0
               }
             },
             "contrast": {
               "value": {
-                "Float": 5.0
+                "Float": 8.0
               }
             },
             "creative_on": {
@@ -1232,20 +1196,8 @@
                     0.0
                   ],
                   [
-                    0.25,
-                    0.238
-                  ],
-                  [
-                    0.5,
-                    0.505
-                  ],
-                  [
-                    0.78,
-                    0.792
-                  ],
-                  [
                     1.0,
-                    0.98
+                    1.0
                   ]
                 ]
               }
@@ -1271,12 +1223,12 @@
             },
             "curves_on": {
               "value": {
-                "Bool": true
+                "Bool": false
               }
             },
             "exposure": {
               "value": {
-                "Float": -0.15
+                "Float": -0.2
               }
             },
             "faded_film": {
@@ -1306,7 +1258,7 @@
             },
             "highlights": {
               "value": {
-                "Float": -28.0
+                "Float": -35.0
               }
             },
             "hsl_blur": {
@@ -1426,7 +1378,7 @@
             },
             "saturation": {
               "value": {
-                "Float": 97.5
+                "Float": 96.0
               }
             },
             "shadow_tint": {
@@ -1441,7 +1393,7 @@
             },
             "shadows": {
               "value": {
-                "Float": 8.0
+                "Float": 9.0
               }
             },
             "sharpen": {
@@ -1535,7 +1487,7 @@
             },
             "whites": {
               "value": {
-                "Float": -10.0
+                "Float": -14.0
               }
             }
           }
@@ -1544,7 +1496,7 @@
     },
     {
       "name": "AGVS 5 · Warm Vintage Archival Flashback",
-      "description": "Warm Mediterranean nostalgic grade with lifted parchment blacks & soft vignette for historical flashbacks.",
+      "description": "100% Metal-GPU warm Mediterranean nostalgic grade with lifted parchment blacks & soft vignette for historical flashbacks.",
       "keyframes": "Scale",
       "source_duration": 1270080000000,
       "source_size": [
@@ -1568,7 +1520,7 @@
             },
             "contrast": {
               "value": {
-                "Float": 8.0
+                "Float": 11.0
               }
             },
             "creative_on": {
@@ -1614,23 +1566,11 @@
                 "Curve": [
                   [
                     0.0,
-                    0.018
-                  ],
-                  [
-                    0.25,
-                    0.238
-                  ],
-                  [
-                    0.5,
-                    0.505
-                  ],
-                  [
-                    0.78,
-                    0.792
+                    0.0
                   ],
                   [
                     1.0,
-                    0.985
+                    1.0
                   ]
                 ]
               }
@@ -1656,17 +1596,17 @@
             },
             "curves_on": {
               "value": {
-                "Bool": true
+                "Bool": false
               }
             },
             "exposure": {
               "value": {
-                "Float": 0.0
+                "Float": -0.05
               }
             },
             "faded_film": {
               "value": {
-                "Float": 10.0
+                "Float": 12.0
               }
             },
             "hdr_specular": {
@@ -1691,7 +1631,7 @@
             },
             "highlights": {
               "value": {
-                "Float": -8.0
+                "Float": -14.0
               }
             },
             "hsl_blur": {
@@ -1811,7 +1751,7 @@
             },
             "saturation": {
               "value": {
-                "Float": 92.0
+                "Float": 89.0
               }
             },
             "shadow_tint": {
@@ -1826,7 +1766,7 @@
             },
             "shadows": {
               "value": {
-                "Float": 5.0
+                "Float": 6.0
               }
             },
             "sharpen": {
@@ -1836,7 +1776,7 @@
             },
             "temperature": {
               "value": {
-                "Float": 14.0
+                "Float": 16.0
               }
             },
             "tint": {
@@ -1846,7 +1786,7 @@
             },
             "vibrance": {
               "value": {
-                "Float": -4.0
+                "Float": -5.0
               }
             },
             "vignette_amount": {
@@ -1920,7 +1860,7 @@
             },
             "whites": {
               "value": {
-                "Float": 0.0
+                "Float": -5.0
               }
             }
           }
