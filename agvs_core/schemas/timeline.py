@@ -255,6 +255,7 @@ class TranslationSubtitleOverlay(BaseModel):
     english: Optional[str] = None
     russian: Optional[str] = None
     translation: Optional[str] = None
+    timed_phrases: Optional[list[dict[str, Any]]] = None
     pages: Optional[list[dict[str, Any]]] = None
 
 

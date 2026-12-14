@@ -161,19 +161,82 @@ def _split_chunk_to_max_chars(chunk: str, max_chars: int) -> list[str]:
     return out
 
 
+def _normalize_timed_phrases_for_window(
+    timed_phrases: list[dict[str, Any]] | None,
+    win_start_s: float,
+    total_dur_s: float,
+) -> list[dict[str, Any]]:
+    """
+    Normalize `whisper-cli` segment/word dicts (`start_s`/`start`/`offsets.from`) into timeline-global
+    `[{"start_s": float, "end_s": float, "text": str}, ...]` sorted monotonically within `[win_start_s, win_end_s]`.
+    Automatically detects `0.0`-relative clip/subclip timestamps vs timeline-global timestamps.
+    """
+    if not timed_phrases:
+        return []
+    parsed: list[dict[str, Any]] = []
+    for raw in timed_phrases:
+        if not isinstance(raw, dict):
+            continue
+        st_val = raw.get("start_s", raw.get("start", raw.get("from_s", raw.get("t0"))))
+        ed_val = raw.get("end_s", raw.get("end", raw.get("to_s", raw.get("t1"))))
+        if st_val is None and isinstance(raw.get("offsets"), dict):
+            off = raw["offsets"]
+            if off.get("from") is not None:
+                st_val = float(off["from"]) / 1000.0
+            if off.get("to") is not None:
+                ed_val = float(off["to"]) / 1000.0
+        if st_val is None:
+            continue
+        try:
+            st_f = float(st_val)
+            ed_f = float(ed_val) if ed_val is not None else st_f
+        except (TypeError, ValueError):
+            continue
+        parsed.append({
+            "start_s": st_f,
+            "end_s": max(st_f, ed_f),
+            "text": strip_unicode_emojis(str(raw.get("text") or "")),
+        })
+
+    if len(parsed) < 2:
+        return []
+
+    parsed.sort(key=lambda x: x["start_s"])
+    min_st = parsed[0]["start_s"]
+    max_st = parsed[-1]["start_s"]
+    if win_start_s > 0.5 and min_st < (win_start_s - 0.35) and max_st <= (total_dur_s + 0.5):
+        for item in parsed:
+            item["start_s"] = win_start_s + item["start_s"]
+            item["end_s"] = win_start_s + item["end_s"]
+
+    win_end_s = win_start_s + total_dur_s
+    in_bounds = [
+        p for p in parsed
+        if (win_start_s - 0.6) <= p["start_s"] <= (win_end_s + 0.2)
+    ]
+    return in_bounds if len(in_bounds) >= 2 else []
+
+
 def paginate_speech_segments(
     text: str,
     start_s: float,
     total_dur_s: float,
     max_chars_per_page: int = 95,
+    timed_phrases: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Split continuous multi-sentence on-camera speech (> max_chars_per_page) into
-    sequential card pages with word-proportional durations summing to total_dur_s.
+    sequential card pages summing to `total_dur_s`.
+    When `timed_phrases` (from `whisper-cli` segment/word timestamps) are provided, snaps
+    Card k -> Card k+1 transitions (`start_s`, `dur_s`) to the actual acoustic onset of the
+    next phrase—holding the active card steady across natural breathing pauses with zero blank
+    visual gap—falling back to word-count proportional timing strictly when timestamps are unavailable.
     """
     clean = strip_unicode_emojis(text)
+    win_start = round(float(start_s), 2)
+    win_dur = round(float(total_dur_s), 2)
     if not clean or len(clean) <= max_chars_per_page:
-        return [{"text": clean, "start_s": round(float(start_s), 2), "dur_s": round(float(total_dur_s), 2)}]
+        return [{"text": clean, "start_s": win_start, "dur_s": win_dur}]
 
     raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", clean) if s.strip()]
     atomic_chunks: list[str] = []
@@ -196,14 +259,74 @@ def paginate_speech_segments(
     if len(pages_text) <= 1:
         pages_text = _split_chunk_to_max_chars(clean, max_chars_per_page)
 
+    n_pages = len(pages_text)
     word_counts = [max(1, len(p.split())) for p in pages_text]
     total_words = sum(word_counts)
 
+    norm_phrases = _normalize_timed_phrases_for_window(timed_phrases, float(start_s), float(total_dur_s))
+    if n_pages >= 2 and len(norm_phrases) >= n_pages:
+        m_phr = len(norm_phrases)
+        phr_wcs = [max(1, len(p["text"].split())) if p["text"] else 1 for p in norm_phrases]
+        tot_phr_words = sum(phr_wcs)
+        phr_cum_frac = [sum(phr_wcs[:j]) / tot_phr_words for j in range(m_phr + 1)]
+        phr_first_tok = [
+            (re.findall(r"[\w]+", p["text"].lower()) or [""])[0]
+            for p in norm_phrases
+        ]
+
+        chosen_indices: list[int] = [0]
+        prev_j = 0
+        for k in range(1, n_pages):
+            target_frac = sum(word_counts[:k]) / total_words
+            min_j = prev_j + 1
+            max_j = m_phr - (n_pages - k)
+            if min_j > max_j:
+                chosen_indices = []
+                break
+            if m_phr == n_pages:
+                best_j = k
+            else:
+                page_open_tok = (re.findall(r"[\w]+", pages_text[k].lower()) or [""])[0]
+                tok_candidates = [
+                    j for j in range(min_j, max_j + 1)
+                    if page_open_tok and len(page_open_tok) >= 3 and phr_first_tok[j] == page_open_tok
+                ]
+                pool = tok_candidates if tok_candidates else list(range(min_j, max_j + 1))
+                best_j = min(pool, key=lambda j: abs(phr_cum_frac[j] - target_frac))
+            chosen_indices.append(best_j)
+            prev_j = best_j
+
+        if len(chosen_indices) == n_pages:
+            win_end = round(float(start_s) + float(total_dur_s), 2)
+            boundaries: list[float] = [win_start]
+            valid_snap = True
+            for k in range(1, n_pages):
+                onset_s = round(float(norm_phrases[chosen_indices[k]]["start_s"]), 2)
+                min_allowed = round(boundaries[-1] + 0.30, 2)
+                max_allowed = round(win_end - 0.30 * (n_pages - k), 2)
+                if min_allowed > max_allowed:
+                    valid_snap = False
+                    break
+                snapped = min(max_allowed, max(min_allowed, onset_s))
+                boundaries.append(snapped)
+            boundaries.append(win_end)
+            if valid_snap:
+                snapped_pages: list[dict[str, Any]] = []
+                for idx in range(n_pages):
+                    p_st = boundaries[idx]
+                    p_dur = round(boundaries[idx + 1] - p_st, 2)
+                    snapped_pages.append({
+                        "text": pages_text[idx],
+                        "start_s": p_st,
+                        "dur_s": p_dur,
+                    })
+                return snapped_pages
+
     pages: list[dict[str, Any]] = []
-    cur_start = round(float(start_s), 2)
+    cur_start = win_start
     allocated = 0.0
     for idx, (ptxt, wc) in enumerate(zip(pages_text, word_counts)):
-        if idx == len(pages_text) - 1:
+        if idx == n_pages - 1:
             dur = max(0.2, round(float(total_dur_s) - allocated, 2))
         else:
             dur = max(0.4, round(float(total_dur_s) * (wc / total_words), 2))
@@ -1594,15 +1717,28 @@ def _expand_auto_paginated_sub_items(ov: dict) -> list[dict]:
 
     start_s = float(ov["start_s"])
     total_dur_s = float(ov["dur_s"])
+    timed_phrases = ov.get("timed_phrases")
     base_stem = Path(ov.get("file", "sub.png")).stem
-    pages = paginate_speech_segments(primary_text, start_s=start_s, total_dur_s=total_dur_s, max_chars_per_page=max_chars)
+    pages = paginate_speech_segments(
+        primary_text,
+        start_s=start_s,
+        total_dur_s=total_dur_s,
+        max_chars_per_page=max_chars,
+        timed_phrases=timed_phrases,
+    )
     if len(pages) <= 1:
         return [ov]
 
     # If secondary language also exists (e.g. spoken_lang == "es"), paginate or slice proportionally
     secondary_ru = ov.get("russian") or ov.get("translation_ru") or ""
     ru_pages = (
-        paginate_speech_segments(secondary_ru, start_s=start_s, total_dur_s=total_dur_s, max_chars_per_page=max_chars)
+        paginate_speech_segments(
+            secondary_ru,
+            start_s=start_s,
+            total_dur_s=total_dur_s,
+            max_chars_per_page=max_chars,
+            timed_phrases=timed_phrases,
+        )
         if secondary_ru and spoken_lang not in ("en", "ru")
         else []
     )
@@ -2075,7 +2211,12 @@ def render_declarative_overlays(
                 if spoken_lang != "es":
                     trans_es = s_item.get("spanish") or ov.get("spanish") or ""
                     if trans_es and p_idx == 0:
-                        es_pages = paginate_speech_segments(trans_es, start_s=float(ov["start_s"]), total_dur_s=float(ov["dur_s"]))
+                        es_pages = paginate_speech_segments(
+                            trans_es,
+                            start_s=float(ov["start_s"]),
+                            total_dur_s=float(ov["dur_s"]),
+                            timed_phrases=ov.get("timed_phrases"),
+                        )
                         ov_base = Path(ov.get("file", base_name)).stem
                         for es_idx, es_pg in enumerate(es_pages):
                             fname_es = f"{ov_base}_es_p{es_idx + 1:02d}.png" if len(es_pages) > 1 else f"{ov_base}_es.png"

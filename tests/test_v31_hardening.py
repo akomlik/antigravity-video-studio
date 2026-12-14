@@ -827,6 +827,72 @@ def test_telemetry_hud_low_speed_hysteresis_40m_grade_and_config_version() -> No
         assert len(matches) == 1, f"Expected exactly 1 Section {sec_num} bullet in storyboard/SKILL.md, got {len(matches)}"
 
 
+# ---------------------------------------------------------------------------
+# 8. Speech Card Pagination Anchored to `whisper-cli` Timestamps (`agvs_core/vintage_cards.py`)
+# ---------------------------------------------------------------------------
+def test_paginate_speech_segments_snaps_to_whisper_acoustic_onsets_with_zero_blank_gap() -> None:
+    from agvs_core.vintage_cards import (
+        _expand_auto_paginated_sub_items,
+        paginate_speech_segments,
+    )
+
+    text = (
+        "After forty-two years of continuous service at the village bakery, Encarnacio finally retired this autumn. "
+        "Every cyclist climbing out of Pollensa still waves at her sunny terrace window."
+    )
+
+    # 1. Timeline-global whisper-cli timestamps with a 1.45s breathing pause (13.35s -> 14.80s)
+    global_phrases = [
+        {"text": "After forty-two years of continuous service at the village bakery,", "start_s": 10.15, "end_s": 11.90},
+        {"text": "Encarnacio finally retired this autumn.", "start_s": 12.00, "end_s": 13.35},
+        {"text": "Every cyclist climbing out of Pollensa still waves at her sunny terrace window.", "start_s": 14.80, "end_s": 17.90},
+    ]
+    snapped = paginate_speech_segments(
+        text,
+        start_s=10.0,
+        total_dur_s=8.0,
+        max_chars_per_page=115,
+        timed_phrases=global_phrases,
+    )
+    assert len(snapped) == 2
+    # Card 1 holds steady from 10.00s across the 13.35..14.80s breathing pause right up to 14.80s!
+    assert snapped[0]["start_s"] == pytest.approx(10.00, abs=0.01)
+    assert snapped[0]["dur_s"] == pytest.approx(4.80, abs=0.01)
+    assert snapped[1]["start_s"] == pytest.approx(14.80, abs=0.01)
+    assert snapped[1]["dur_s"] == pytest.approx(3.20, abs=0.01)
+    # Zero blank visual gap & exact total duration conservation
+    assert snapped[0]["start_s"] + snapped[0]["dur_s"] == pytest.approx(snapped[1]["start_s"], abs=1e-6)
+    assert sum(p["dur_s"] for p in snapped) == pytest.approx(8.0, abs=0.01)
+
+    # 2. Subclip-relative whisper-cli `offsets` (ms) on cross-language translation overlay
+    ov = {
+        "kind": "translation_subtitle",
+        "file": "sub_cafe.png",
+        "start_s": 25.0,
+        "dur_s": 9.0,
+        "spoken_lang": "ru",
+        "english": text,
+        "max_chars_per_page": 115,
+        "timed_phrases": [
+            {"offsets": {"from": 200, "to": 3600}, "text": "После сорока двух лет работы в пекарне Энкарнасьон вышла на пенсию."},
+            {"offsets": {"from": 5400, "to": 8850}, "text": "Каждый велосипедист из Пойенсы всё так же машет её солнечному окну."},
+        ],
+    }
+    expanded = _expand_auto_paginated_sub_items(ov)
+    assert len(expanded) == 2
+    assert expanded[0]["start_s"] == pytest.approx(25.0, abs=0.01)
+    assert expanded[0]["dur_s"] == pytest.approx(5.40, abs=0.01)
+    assert expanded[1]["start_s"] == pytest.approx(30.40, abs=0.01)
+    assert expanded[1]["dur_s"] == pytest.approx(3.60, abs=0.01)
+
+    # 3. Fallback when timed_phrases is None -> word-count proportional timing
+    fallback = paginate_speech_segments(text, start_s=10.0, total_dur_s=8.0, max_chars_per_page=115, timed_phrases=None)
+    assert len(fallback) == 2
+    assert fallback[1]["start_s"] != pytest.approx(14.80, abs=0.05)
+    assert sum(p["dur_s"] for p in fallback) == pytest.approx(8.0, abs=0.01)
+
+
+
 
 
 
