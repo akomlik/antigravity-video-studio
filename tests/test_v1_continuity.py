@@ -181,7 +181,8 @@ def test_post_bookend_continuity_and_disabled_burn_captions_and_4k_editions(tmp_
     a2_effs = seq2["audio_tracks"][1]["items"][0]["effects"]
     vol_eff = next(e for e in a2_effs if e["effect"] == "volume")
     kfs = vol_eff["params"]["level"]["keyframes"]
-    assert any(kf["value"]["Float"] <= -14.0 for kf in kfs)
+    post_intro_kfs = [kf for kf in kfs if kf["time"] >= TICKS_PER_SEC]
+    assert any(kf["value"]["Float"] == pytest.approx(-11.5, abs=0.1) for kf in post_intro_kfs)
 
 
 def test_broll_cutaway_over_continuous_boosted_dialog_stem(tmp_path: Path):

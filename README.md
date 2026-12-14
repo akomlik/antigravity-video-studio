@@ -40,7 +40,7 @@ Then run the streamlined workflow:
    /build-timeline ~/Movies/2026/2026-11-02_Nina_Pollenca_Loop
    ```
    - Presents an interactive in-chat alignment card (`ask_question`, 1 question per turn) to confirm primary language (defaulting to live spoken language), background music (with 10s audio previews via Mac speaker), telemetry HUD visibility, and publishing mode.
-   - Enforces post-bookend V1 visual continuity (`0` tick gaps), builds the ear-tested 4-track broadcast mix (`A1` camera speech normalized via `120 Hz` HPF + `dynaudnorm` to `-16 dB` mean, `A2` `180 Hz` midrange-calibrated BGM at `-15.5..-18.0 dB` riding swells with smooth `6.0–7.5 dB` keyframed ducking to `-21.5..-24.5 dB` under speech, `A3` `peak_ms`-aligned SFX, `A4` single-pass Studio-Dry VO at `-16 LUFS`), applies 2-axis Ken Burns motion to photos, pauses at the FilmCraft pre-render review gate, and exports clean 4K MP4 (`3840x2160`) with a unified `2.2s` half-sine outro fade.
+   - Enforces post-bookend V1 visual continuity (`0` tick gaps), builds the ear-tested 4-track broadcast mix (`A1` camera speech normalized via `120 Hz` HPF + `dynaudnorm` to `-16 dB` mean, `A2` `180 Hz` midrange-calibrated BGM at `-17.2 dB` base midrange RMS / `<= -15.5 LUFS` open riding swells with smooth `11.5 dB` keyframed ducking (`0.35s` ramps) to `~ -27.5 LUFS` under speech, `A3` `peak_ms`-aligned SFX, `A4` single-pass Studio-Dry VO at `-16 LUFS`), applies 2-axis Ken Burns motion to photos, pauses at the FilmCraft pre-render review gate, and exports clean 4K MP4 (`3840x2160`) with a unified `2.2s` half-sine outro fade.
    - **4K Multi-Language Edition Export (`edition_visual_mode`):** Defaults to `"universal_4k_remux"` (`0.2s` lossless `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` into `~/Movies/Exports/YEAR/<project>_RU.mp4` & `_UA.mp4`), or `"localized_4k_render"` (full `3840x2160` 4K `filmcraft-cli` render when `live_hud_ru/` or `_4K_RU.mp4` localized bookends are active—never downscaling to `1080p`).
 3. **Stage 2: Headless YouTube & Flickr Publishing:**
    ```text
@@ -76,7 +76,7 @@ Then run the streamlined workflow:
 │ • V1: Post-bookend continuity repair (0 tick gaps), 4K cuts, Ken Burns stills, 62% PiP cards  │
 │ • V2/V3/V4: Warm Vintage Parchment cards, paginated primary-translation cards, 1Hz GPX HUD    │
 │ • A1: Speech-boosted live camera dialog (-16 dB mean / -1 dB peak, 120 Hz HPF + dynaudnorm)   │
-│ • A2: 180 Hz midrange BGM (-15.5 LUFS open, 14.0 dB duck to -29.5 LUFS + ShazamKit sync)      │
+│ • A2: 180 Hz midrange BGM (-15.5 LUFS open, 11.5 dB duck to ~ -27.5 LUFS + ShazamKit sync)    │
 │ • A3: Tamed PiP B-roll audio (-6.5 dB) / peak_ms-aligned Brehov SFX (never over speech)       │
 │ • A4: Single-pass Studio-Dry Voice-Over ($GEMINI_VOICE_ID, -16 LUFS, 1.00x natural speed)     │
 │ • Exports clean 4K MP4 (burnCaptions: false) + universal_4k_remux (0.2s) or localized_4k      │
@@ -114,8 +114,8 @@ low_res_broll_mode: "pip_card"        # "pip_card" (62% framed inset over blurre
 voiceover_persona: "$GEMINI_VOICE_ID" # Inherited from environment variable GEMINI_VOICE_ID
 voiceover_target_lufs: -16.0          # Single-pass Studio-Dry EBU R128 integrated loudness (1.00x natural speed)
 live_dialog_boost: "auto"             # 120 Hz HPF + sample-accurate atrim + post-mix dynaudnorm (-16 dB mean / -1 dB peak)
-bgm_riding_midrange_rms_db: -16.0     # 180 Hz HPF midrange RMS (-16.0 dB mellow/+1.5 dB offset, -17.5 dB standard; <= -1.5 dBFS peak)
-bgm_duck_db: 6.5                      # Smooth 6.0-7.5 dB keyframed duck under VO/speech (-21.5..-24.5 dB midrange RMS)
+bgm_riding_midrange_rms_db: -17.2     # 180 Hz HPF midrange RMS (-15.7 dB mellow/+1.5 dB offset, -17.2 dB standard; <= -15.5 LUFS open)
+bgm_duck_db: 11.5                     # Smooth 11.5 dB keyframed duck under VO/speech (0.35s ramps to ~ -27.5 LUFS)
 pip_broll_music_gain_db: -6.5         # Tames smartphone B-roll music (-30 dB mean) so it never overpowers
 
 # YouTube Localization & Publishing Knobs
@@ -262,7 +262,7 @@ Because [`storytold/filmcraft`](https://github.com/storytold/filmcraft/releases)
 
 1. **Enforces `MIN_FILMCRAFT_VERSION = "0.17.0"`:** Prevents older FilmCraft versions from running without `essentialSound.*` auto-ducking, 5x faster GPU Bokeh Blur, and serialized bridge frame rendering.
 2. **Auto-Syncs `filmcraft-cli` with `FilmCraft.app`:** Updating `FilmCraft.app` inside the ArtCraft Launcher does *not* automatically update `/opt/homebrew/bin/filmcraft-cli`. Whenever `check_filmcraft_env.py` detects that `filmcraft-cli` lags behind `FilmCraft.app`, it automatically downloads the matching `filmcraft-cli-<ver>-macos-universal.zip` from GitHub, clears macOS quarantine attributes, and ad-hoc signs the binary.
-3. **Leverages Native FilmCraft `v0.17.0+` `essentialSound.*` Auto-Ducking:** [`assemble_engine.py`](./.agents/skills/build-timeline/scripts/assemble_engine.py) automatically tags `A4`/`A1` voice clips as `Dialogue` (with rumble repair + `Balanced Voice` clarity EQ), `A2` tracks as `Music`, `A1` riding clips as `Ambience`, and `A3` clips as `SFX`, and runs `essentialSound.generateDucking` so background music automatically ducks `-3.5 dB` under voiceover and swells back up during pure riding!
+3. **Leverages Native FilmCraft `v0.17.0+` `essentialSound.*` Auto-Ducking:** [`assemble_engine.py`](./.agents/skills/build-timeline/scripts/assemble_engine.py) automatically tags `A4`/`A1` voice clips as `Dialogue` (with rumble repair + `Balanced Voice` clarity EQ), `A2` tracks as `Music`, `A1` riding clips as `Ambience`, and `A3` clips as `SFX`, and runs `essentialSound.generateDucking` so background music automatically ducks `-11.5 dB` under voiceover and swells back up during pure riding!
 4. **Diffs New MCP Commands on Every Upgrade:** Whenever you update FilmCraft in the ArtCraft Launcher, run:
    ```bash
    ./.venv/bin/python .agents/skills/build-timeline/scripts/check_filmcraft_env.py --sync-cli

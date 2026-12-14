@@ -295,3 +295,86 @@ def test_article_iv2_full_bleed_stills_vs_static_chart_pillarbox(tmp_path: Path)
     assert v1_items[6]["name"] == "pillarbox_strict_vertical_doc.jpg"
 
 
+# ---------------------------------------------------------------------------
+# 4. Unified `A2` Music Ducking Constants (`agvs_core/audio_dsp.py`, `timeline_builder.py`, `README.md`)
+# ---------------------------------------------------------------------------
+def test_unified_a2_bgm_ducking_constants_and_spec_override(tmp_path: Path) -> None:
+    import inspect
+
+    from agvs_core.audio_dsp import (
+        BGM_DUCK_RAMP_S,
+        DEFAULT_BGM_DUCK_DB,
+        DEFAULT_BGM_RIDING_DB,
+        MAX_BGM_DUCKED_LUFS,
+        MAX_BGM_RIDING_LUFS,
+        build_bgm_ducking_volume_expr,
+        calculate_bgm_gains,
+    )
+    from agvs_core.timeline_builder import make_bgm_ducking_effects, resolve_spec_bgm_duck_db
+
+    assert DEFAULT_BGM_RIDING_DB == -17.2
+    assert MAX_BGM_RIDING_LUFS == -15.5
+    assert DEFAULT_BGM_DUCK_DB == 11.5
+    assert MAX_BGM_DUCKED_LUFS == -27.5
+    assert BGM_DUCK_RAMP_S == 0.35
+
+    # Verify default parameter parity across audio_dsp and timeline_builder
+    sig_calc = inspect.signature(calculate_bgm_gains)
+    assert sig_calc.parameters["base_riding_db"].default == DEFAULT_BGM_RIDING_DB
+    assert sig_calc.parameters["duck_amount_db"].default == DEFAULT_BGM_DUCK_DB
+    assert sig_calc.parameters["max_riding_lufs"].default == MAX_BGM_RIDING_LUFS
+    assert sig_calc.parameters["max_ducked_lufs"].default == MAX_BGM_DUCKED_LUFS
+
+    sig_expr = inspect.signature(build_bgm_ducking_volume_expr)
+    assert sig_expr.parameters["duck_db"].default == DEFAULT_BGM_DUCK_DB
+    assert sig_expr.parameters["ramp_s"].default == BGM_DUCK_RAMP_S
+
+    sig_fc = inspect.signature(make_bgm_ducking_effects)
+    assert sig_fc.parameters["duck_db"].default == DEFAULT_BGM_DUCK_DB
+    assert sig_fc.parameters["ramp_s"].default == BGM_DUCK_RAMP_S
+
+    # Default make_bgm_ducking_effects ducks to -11.5 dB (not -14.0 dB)
+    effs = make_bgm_ducking_effects(0.0, 12.0, [(3.0, 7.0)])
+    kfs = effs[0]["params"]["level"]["keyframes"]
+    min_kf = min(kf["value"]["Float"] for kf in kfs)
+    assert min_kf == pytest.approx(-11.5, abs=0.05)
+
+    # Verify timeline_spec.audio_mix.bgm_duck_db override resolution & build_fcproj_document wiring
+    assert resolve_spec_bgm_duck_db({}) is None
+    assert resolve_spec_bgm_duck_db({"audio_mix": {"bgm_duck_db": 9.2}}) == pytest.approx(9.2)
+
+    raw_dir = tmp_path / "raw"
+    overlays_dir = tmp_path / "ov"
+    proj_dir = tmp_path / "proj"
+    for d in (raw_dir, overlays_dir, proj_dir):
+        d.mkdir()
+    (raw_dir / "clip.mp4").write_bytes(b"\x00" * 128)
+    (raw_dir / "bgm.mp3").write_bytes(b"\x00" * 128)
+    (proj_dir / "voiceover_en_cue01_paced.wav").write_bytes(b"\x00" * 128)
+
+    doc_custom = build_fcproj_document(
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        bgm_track=raw_dir / "bgm.mp3",
+        cuts_spec=[{"cut_num": 1, "source": "clip.mp4", "dur": 10.0}],
+        expanded_overlays=[],
+        boosted_dialogs=[],
+        sfx_cues=[],
+        vo_cues=[{"id": "cue01", "start_s": 2.0}],
+        dimension_lookup=lambda _p, _s: (3840, 2160),
+        duration_lookup=lambda p: 3.5 if "voiceover" in p.name else 20.0,
+        bgm_duck_db_override=9.2,
+    )
+    seq = doc_custom["project"]["items"][str(doc_custom["view"]["active_sequence"])]["kind"]["Sequence"]
+    a2_kfs = seq["audio_tracks"][1]["items"][0]["effects"][0]["params"]["level"]["keyframes"]
+    post_intro_vals = [kf["value"]["Float"] for kf in a2_kfs if kf["time"] >= TICKS_PER_SEC]
+    assert min(post_intro_vals) == pytest.approx(-9.2, abs=0.05)
+
+    # Verify README.md reflects 11.5 dB keyframed ducking to ~ -27.5 LUFS (no stale 6.0-7.5 dB text)
+    readme_txt = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "11.5 dB" in readme_txt and "-27.5 LUFS" in readme_txt
+    assert "6.0–7.5 dB" not in readme_txt and "6.0-7.5 dB" not in readme_txt
+
+
+

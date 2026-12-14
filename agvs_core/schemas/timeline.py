@@ -37,6 +37,12 @@ class BgmPhaseSpec(BaseModel):
         return _check_rel_path(v) or v
 
 
+class AudioMixSpec(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    bgm_duck_db: Optional[float] = None
+
+
 class BookendsSpec(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -307,6 +313,7 @@ class TimelineSpec(BaseModel):
     bgm_track: Optional[str] = None
     bgm_in_s: float = 0.0
     bgm_tracks: list[BgmPhaseSpec] = Field(default_factory=list)
+    audio_mix: Optional[AudioMixSpec] = None
     hud_mode: Literal["auto", "off", "always"] = "auto"
     edition_visual_mode: Literal["universal_4k_remux", "localized_4k_render"] = "universal_4k_remux"
     voiceover_persona: Optional[str] = None

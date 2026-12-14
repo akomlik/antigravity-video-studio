@@ -17,6 +17,11 @@ from typing import Any, Callable
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from agvs_core.audio_dsp import (
+    BGM_DUCK_RAMP_S,
+    DEFAULT_BGM_DUCK_DB,
+    DEFAULT_BGM_RIDING_DB,
+    MAX_BGM_DUCKED_LUFS,
+    MAX_BGM_RIDING_LUFS,
     build_broadcast_audio_mixes,
     calculate_bgm_gains,
     compute_bgm_dynamic_lift_curve,
@@ -373,12 +378,22 @@ def make_volume_effect(fade_in_s: float | None = None, fade_out_s: float | None 
     ]
 
 
+def resolve_spec_bgm_duck_db(spec: dict[str, Any]) -> float | None:
+    """Resolve optional BGM ducking override from `timeline_spec.audio_mix.bgm_duck_db` (or top-level `bgm_duck_db`)."""
+    audio_mix = spec.get("audio_mix")
+    if isinstance(audio_mix, dict) and audio_mix.get("bgm_duck_db") is not None:
+        return float(audio_mix["bgm_duck_db"])
+    if spec.get("bgm_duck_db") is not None:
+        return float(spec["bgm_duck_db"])
+    return None
+
+
 def make_bgm_ducking_effects(
     clip_start_s: float,
     clip_dur_s: float,
     speech_windows: list[tuple[float, float]],
-    duck_db: float = 14.0,
-    ramp_s: float = 0.35,
+    duck_db: float = DEFAULT_BGM_DUCK_DB,
+    ramp_s: float = BGM_DUCK_RAMP_S,
     intro_fade_s: float = 0.0,
     source_in_s: float = 0.0,
     lift_points: list[tuple[float, float]] | None = None,
@@ -1047,6 +1062,7 @@ def build_fcproj_document(
     bgm_in_s: float = 0.0,
     overlay_render_mode: str = "vector_graphics",
     camera_color_match: bool | str = "auto",
+    bgm_duck_db_override: float | None = None,
 ) -> dict[str, Any]:
     """
     Construct an in-memory FilmCraft schema v19 `.fcproj` JSON document with:
@@ -1628,12 +1644,13 @@ def build_fcproj_document(
             _, v_dur = active_vo_map[ckey]
             vo_speech_windows.append((st_s, st_s + v_dur))
     all_speech_windows = dialog_speech_windows + vo_speech_windows
-    bgm_duck_db = 14.0
-    if bgm_track.exists() and duration_lookup is None:
+    eff_duck_arg = float(bgm_duck_db_override) if bgm_duck_db_override is not None else DEFAULT_BGM_DUCK_DB
+    bgm_duck_db = eff_duck_arg
+    if bgm_duck_db_override is None and bgm_track.exists() and duration_lookup is None:
         try:
-            bgm_duck_db = float(calculate_bgm_gains(bgm_track)["swell_boost_db"])
+            bgm_duck_db = float(calculate_bgm_gains(bgm_track, duck_amount_db=eff_duck_arg)["swell_boost_db"])
         except Exception:
-            bgm_duck_db = 14.0
+            bgm_duck_db = DEFAULT_BGM_DUCK_DB
 
     last_bgm_clip_id = None
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
@@ -1653,9 +1670,9 @@ def build_fcproj_document(
             seg_cursor_frames = bst_frames
             cur_src_in_s = (b_src_offset_s + overlap_shift_s) % bp_dur if bp_dur > 0 else 0.0
             if bp.exists() and duration_lookup is None:
-                b_cal = calculate_bgm_gains(bp, start_s=cur_src_in_s, dur_s=max(1.0, rem_frames / 30.0))
+                b_cal = calculate_bgm_gains(bp, duck_amount_db=eff_duck_arg, start_s=cur_src_in_s, dur_s=max(1.0, rem_frames / 30.0))
                 track_gain_db = float(b_cal["riding_gain_db"])
-                track_duck_db = float(b_cal["swell_boost_db"])
+                track_duck_db = eff_duck_arg if bgm_duck_db_override is not None else float(b_cal["swell_boost_db"])
             else:
                 track_gain_db = float(riding_gain_db)
                 track_duck_db = bgm_duck_db
@@ -1690,7 +1707,7 @@ def build_fcproj_document(
                         seg_dur,
                         all_speech_windows,
                         duck_db=track_duck_db,
-                        ramp_s=0.35,
+                        ramp_s=BGM_DUCK_RAMP_S,
                         intro_fade_s=0.6 if seg_cursor_frames == 0 else 0.0,
                         source_in_s=cur_src_in_s,
                         lift_points=seg_lift_pts,
@@ -1740,7 +1757,7 @@ def build_fcproj_document(
                     seg_dur,
                     all_speech_windows,
                     duck_db=bgm_duck_db,
-                    ramp_s=0.35,
+                    ramp_s=BGM_DUCK_RAMP_S,
                     intro_fade_s=0.6 if bgm_cursor_frames == 0 else 0.0,
                     source_in_s=cur_src_in_s,
                     lift_points=seg_lift_pts,
@@ -2087,6 +2104,7 @@ def build_fcproj_from_spec(
     bgm_in_s: float = 0.0,
     overlay_render_mode: str = "vector_graphics",
     camera_color_match: bool | str = "auto",
+    bgm_duck_db_override: float | None = None,
 ) -> Path:
     doc = build_fcproj_document(
         proj_dir=proj_dir,
@@ -2107,6 +2125,7 @@ def build_fcproj_from_spec(
         bgm_in_s=bgm_in_s,
         overlay_render_mode=overlay_render_mode,
         camera_color_match=camera_color_match,
+        bgm_duck_db_override=bgm_duck_db_override,
     )
     fcproj_path.parent.mkdir(parents=True, exist_ok=True)
     fcproj_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
@@ -2147,7 +2166,7 @@ def apply_v017_essential_sound_via_cli(cli_bin: str, fcproj_path: Path, seq: dic
         if not has_prebaked_ducking:
             commands.append({
                 "id": "essentialSound.set",
-                "params": {"clips": music_ids, "values": {"ducking.enabled": True, "ducking.reduceDb": -14.5, "ducking.fadeS": 0.35, "ducking.sensitivity": 6.0}},
+                "params": {"clips": music_ids, "values": {"ducking.enabled": True, "ducking.reduceDb": -DEFAULT_BGM_DUCK_DB, "ducking.fadeS": BGM_DUCK_RAMP_S, "ducking.sensitivity": 6.0}},
             })
             if dialogue_ids:
                 commands.append({"id": "essentialSound.generateDucking", "params": {"clips": music_ids}})
@@ -2868,6 +2887,7 @@ def build_project_timeline(
     generate_srt_subtitles(proj_dir, vo_cues, live_subtitles)
     prepare_boosted_dialog_stems(proj_dir, raw_dir, boosted_dialogs)
     spec_bgm_in_s = float(spec.get("bgm_in_s", 0.0) or 0.0)
+    spec_bgm_duck_db = resolve_spec_bgm_duck_db(spec)
     riding_gain_db = build_broadcast_audio_mixes(
         proj_dir,
         raw_dir,
@@ -2881,6 +2901,7 @@ def build_project_timeline(
         bgm_tracks_spec=spec.get("bgm_tracks"),
         live_subtitles=live_subtitles,
         bgm_in_s=spec_bgm_in_s,
+        bgm_duck_db=spec_bgm_duck_db,
     )
 
     build_fcproj_from_spec(
@@ -2889,6 +2910,7 @@ def build_project_timeline(
         riding_gain_db=riding_gain_db, edition="en", seq_w=seq_w, seq_h=seq_h,
         bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
         overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
+        bgm_duck_db_override=spec_bgm_duck_db,
     )
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
@@ -2896,6 +2918,7 @@ def build_project_timeline(
         riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
         bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
         overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
+        bgm_duck_db_override=spec_bgm_duck_db,
     )
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
     polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
@@ -2908,6 +2931,7 @@ def build_project_timeline(
             riding_gain_db=riding_gain_db, edition="es", seq_w=seq_w, seq_h=seq_h,
             bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
             overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
+            bgm_duck_db_override=spec_bgm_duck_db,
         )
         polish_and_render_project(fcproj_es_path, allow_used_music=allow_used_music, force_resolution=force_res)
 

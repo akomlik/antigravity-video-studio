@@ -11,6 +11,12 @@ from typing import Any
 
 from agvs_core.config import find_binary, get_studio_root
 
+DEFAULT_BGM_RIDING_DB = -17.2
+MAX_BGM_RIDING_LUFS = -15.5
+DEFAULT_BGM_DUCK_DB = 11.5
+MAX_BGM_DUCKED_LUFS = -27.5
+BGM_DUCK_RAMP_S = 0.35
+
 TRIM_ONLY_VO_FILTER = (
     "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.05:detection=peak,"
     "areverse,silenceremove=start_periods=1:start_duration=0.03:start_threshold=-58dB:start_silence=0.12:detection=peak,areverse"
@@ -217,11 +223,11 @@ def calculate_bgm_gains(
     target_riding_db: float | None = None,
     target_ducked_db: float | None = None,
     max_peak_headroom_db: float = -1.5,
-    base_riding_db: float = -17.2,
-    duck_amount_db: float = 11.5,
+    base_riding_db: float = DEFAULT_BGM_RIDING_DB,
+    duck_amount_db: float = DEFAULT_BGM_DUCK_DB,
     mellow_boost_db: float = 1.5,
-    max_riding_lufs: float = -15.5,
-    max_ducked_lufs: float = -27.5,
+    max_riding_lufs: float = MAX_BGM_RIDING_LUFS,
+    max_ducked_lufs: float = MAX_BGM_DUCKED_LUFS,
     start_s: float = 0.0,
     dur_s: float | None = None,
 ) -> dict[str, Any]:
@@ -267,7 +273,12 @@ def calculate_bgm_gains(
     ducked_gain_db = round(riding_gain_db - actual_duck_db, 1)
 
     if raw_lufs is not None and target_ducked_db is None:
-        lufs_ducked_cap_gain = round(float(max_ducked_lufs) - (raw_lufs + eq_lufs_bump), 1)
+        eff_max_ducked_lufs = (
+            float(max_ducked_lufs) - (float(duck_amount_db) - DEFAULT_BGM_DUCK_DB)
+            if abs(float(max_ducked_lufs) - MAX_BGM_DUCKED_LUFS) < 1e-6
+            else float(max_ducked_lufs)
+        )
+        lufs_ducked_cap_gain = round(eff_max_ducked_lufs - (raw_lufs + eq_lufs_bump), 1)
         ducked_gain_db = min(ducked_gain_db, lufs_ducked_cap_gain)
 
     swell_boost_db = round(riding_gain_db - ducked_gain_db, 1)
@@ -513,8 +524,8 @@ def build_dynamic_lift_volume_expr(lift_points: list[tuple[float, float]]) -> st
 
 def build_bgm_ducking_volume_expr(
     speech_windows: list[tuple[float, float]],
-    duck_db: float = 11.5,
-    ramp_s: float = 0.35,
+    duck_db: float = DEFAULT_BGM_DUCK_DB,
+    ramp_s: float = BGM_DUCK_RAMP_S,
 ) -> str:
     """
     Build a deterministic FFmpeg keyframed `volume` expression that smoothly ducks BGM by `duck_db`
@@ -785,11 +796,12 @@ def build_broadcast_audio_mixes(
     live_subtitles: list[dict[str, Any]] | None = None,
     languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
     bgm_in_s: float = 0.0,
+    bgm_duck_db: float | None = None,
 ) -> float:
     """
     Build sample-accurate 4-track broadcast audio masters (`full_audio_{lang}.m4a`) with:
     - A1 camera audio + boosted live dialogue stems
-    - A2 BGM calibrated via 180 Hz midrange RMS + keyframed 6.5 dB speech ducking (supports multi-phase bgm_tracks)
+    - A2 BGM calibrated via 180 Hz midrange RMS + keyframed 11.5 dB speech ducking (supports multi-phase bgm_tracks)
     - A3 peak-aligned SFX cues
     - A4 single-pass Studio-Dry narration cues (gracefully handling 0-VO or 0-video slideshows)
     """
@@ -925,9 +937,15 @@ def build_broadcast_audio_mixes(
             or 0.0
         ),
     )
-    bgm_calib = calculate_bgm_gains(bgm_track, start_s=eff_top_src_in, dur_s=total_dur)
+    eff_duck_arg = float(bgm_duck_db) if bgm_duck_db is not None else DEFAULT_BGM_DUCK_DB
+    bgm_calib = calculate_bgm_gains(
+        bgm_track,
+        duck_amount_db=eff_duck_arg,
+        start_s=eff_top_src_in,
+        dur_s=total_dur,
+    )
     riding_gain_db = float(bgm_calib["riding_gain_db"])
-    duck_amount_db = float(bgm_calib["swell_boost_db"])
+    duck_amount_db = float(bgm_duck_db) if bgm_duck_db is not None else float(bgm_calib["swell_boost_db"])
     eq_filter = str(bgm_calib["eq_filter"])
     eq_prefix = f"{eq_filter}," if eq_filter else ""
 
@@ -944,7 +962,7 @@ def build_broadcast_audio_mixes(
             bed_end = float(b_item.get("end_s", total_dur))
             bdur = max(0.5, bed_end - bst)
             b_src_in = max(0.0, float(b_item.get("bgm_in_s", 0.0) or 0.0))
-            bc = calculate_bgm_gains(bp, start_s=b_src_in, dur_s=bdur)
+            bc = calculate_bgm_gains(bp, duck_amount_db=eff_duck_arg, start_s=b_src_in, dur_s=bdur)
             bg_gain = float(bc["riding_gain_db"])
             beq = f"{bc['eq_filter']}," if bc["eq_filter"] else ""
             trim_prefix = f"atrim=start={b_src_in:.3f},asetpts=PTS-STARTPTS," if b_src_in > 0.001 else ""
@@ -1016,7 +1034,7 @@ def build_broadcast_audio_mixes(
             else []
         )
         speech_wins = list(dialog_windows) + sub_wins + [(st, st + dur) for st, dur, _ in avail_vo]
-        vol_expr = build_bgm_ducking_volume_expr(speech_wins, duck_db=duck_amount_db, ramp_s=0.35)
+        vol_expr = build_bgm_ducking_volume_expr(speech_wins, duck_db=duck_amount_db, ramp_s=BGM_DUCK_RAMP_S)
 
         vo_inputs: list[str] = []
         vo_parts: list[str] = []
