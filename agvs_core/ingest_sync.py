@@ -651,8 +651,8 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
         return {
             "phase": "Archival_Memory_Slide",
             "highlight_score": 80,
-            "recommended_hold_s": 4.0,
-            "framing_mode": "Blur_Pillarbox_V2" if item_info["aspect_ratio"] != "16:9_wide" else "Full_Frame_Ken_Burns",
+            "recommended_hold_s": 4.5,
+            "framing_mode": "Full_Bleed_Ken_Burns",
             "recommended_audio_gain_db": -99.0,
             "music_baseline_db": -16.0,
         }

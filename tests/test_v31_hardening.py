@@ -17,7 +17,13 @@ from agvs_core.schemas.publishing import (
     PlainHumanStorytellingViolationError,
     assert_plain_human_storytelling,
 )
-from agvs_core.timeline_builder import build_project_timeline, check_article_xx_plain_human_timeline_preflight
+from agvs_core.timeline_builder import (
+    TICKS_PER_SEC,
+    build_fcproj_document,
+    build_project_timeline,
+    check_article_xx_plain_human_timeline_preflight,
+    should_pillarbox_still_cut,
+)
 from agvs_core.youtube_pub import (
     generate_project_youtube_metadata,
     metadata_cli_main,
@@ -210,4 +216,82 @@ def test_article_xx_and_65_char_mobile_title_gates_across_timeline_and_youtube(t
     meta_p.write_text(json.dumps(meta_data), encoding="utf-8")
     with pytest.raises(PlainHumanStorytellingViolationError):
         upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Article IV.2 Full-Bleed Stills Law (`agvs_core/timeline_builder.py`)
+# ---------------------------------------------------------------------------
+def test_article_iv2_full_bleed_stills_vs_static_chart_pillarbox(tmp_path: Path) -> None:
+    from PIL import Image
+
+    raw_dir = tmp_path / "raw"
+    overlays_dir = tmp_path / "overlays"
+    proj_dir = tmp_path / "proj"
+    for d in (raw_dir, overlays_dir, proj_dir):
+        d.mkdir()
+    (raw_dir / "bgm.mp3").write_bytes(b"\x00" * 256)
+
+    photo_specs = [
+        ("photo_4x3.jpg", (400, 300)),       # 4:3
+        ("photo_3x2.jpg", (450, 300)),       # 3:2
+        ("photo_16x10.jpg", (480, 300)),     # 16:10
+        ("photo_16x9.jpg", (480, 270)),      # 16:9
+        ("portrait_3x4.jpg", (300, 400)),    # 3:4 portrait
+    ]
+    for fname, sz in photo_specs:
+        Image.new("RGB", sz, (120, 140, 160)).save(raw_dir / fname, "JPEG")
+        assert should_pillarbox_still_cut({"is_still": True, "framing": "blur_pillarbox"}, fname, sz[0], sz[1]) is False
+
+    # Non-16:9 static chart and explicit blur_pillarbox_strict ARE allowed to pillarbox
+    Image.new("RGB", (400, 500), (240, 240, 240)).save(raw_dir / "xert-fitness-signature.jpg", "JPEG")
+    Image.new("RGB", (300, 400), (200, 180, 160)).save(raw_dir / "strict_vertical_doc.jpg", "JPEG")
+    assert should_pillarbox_still_cut({"is_still": True}, "xert-fitness-signature.jpg", 400, 500) is True
+    assert should_pillarbox_still_cut({"is_still": True, "framing": "blur_pillarbox_strict"}, "strict_vertical_doc.jpg", 300, 400) is True
+
+    cuts = [
+        {"cut_num": i + 1, "source": fname, "is_still": True, "dur": 4.5, "framing": "blur_pillarbox"}
+        for i, (fname, _) in enumerate(photo_specs)
+    ] + [
+        {"cut_num": 6, "source": "xert-fitness-signature.jpg", "is_still": True, "dur": 4.5},
+        {"cut_num": 7, "source": "strict_vertical_doc.jpg", "is_still": True, "dur": 4.5, "framing": "blur_pillarbox_strict"},
+    ]
+
+    doc = build_fcproj_document(
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        overlays_dir=overlays_dir,
+        bgm_track=raw_dir / "bgm.mp3",
+        cuts_spec=cuts,
+        expanded_overlays=[],
+        boosted_dialogs=[],
+        sfx_cues=[],
+        vo_cues=[],
+        duration_lookup=lambda _p: 30.0,
+    )
+    seq = doc["project"]["items"][str(doc["view"]["active_sequence"])]["kind"]["Sequence"]
+    v1_items = seq["video_tracks"][0]["items"]
+
+    # First 5 cuts (all photographic aspect ratios including 3:4 portrait) MUST be full-bleed (no pillarbox_*.jpg)
+    # with 5-knot still_choreography keyframes and >= 1.5s landing hold
+    for idx, (fname, (sw, sh)) in enumerate(photo_specs):
+        it = v1_items[idx]
+        assert it["name"] == fname
+        assert "pillarbox_" not in it["name"]
+        mot = next(e for e in it["effects"] if e["effect"] == "motion")
+        pos_kfs = mot["params"]["position"]["keyframes"]
+        scl_kfs = mot["params"]["scale"]["keyframes"]
+        assert len(pos_kfs) == 5
+        # Verify >= 1.5s steady landing hold at end of cut
+        hold_s = (pos_kfs[-1]["time"] - pos_kfs[3]["time"]) / TICKS_PER_SEC
+        assert hold_s >= 1.48
+        assert pos_kfs[3]["value"]["Vec2"] == pos_kfs[-1]["value"]["Vec2"]
+        # Verify edge-to-edge full-bleed coverage in 3840x2160
+        for pkf, skf in zip(pos_kfs, scl_kfs):
+            k = skf["value"]["Float"] / 100.0
+            assert sw * k >= 3840 - 0.5 and sh * k >= 2160 - 0.5
+
+    # Cuts 6 & 7 (static chart + blur_pillarbox_strict) DO route to pillarbox_*.jpg
+    assert v1_items[5]["name"] == "pillarbox_xert-fitness-signature.jpg"
+    assert v1_items[6]["name"] == "pillarbox_strict_vertical_doc.jpg"
+
 

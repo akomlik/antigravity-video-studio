@@ -133,6 +133,35 @@ def probe_media_dimensions(p: Path, is_still: bool) -> tuple[int, int]:
     return (3840, 2160)
 
 
+def should_pillarbox_still_cut(
+    cut: dict[str, Any],
+    name: str,
+    src_w: int,
+    src_h: int,
+    seq_w: int = 3840,
+    seq_h: int = 2160,
+) -> bool:
+    """
+    Article IV.2 Full-Bleed Stills Law:
+    Photographic stills (4:3, 3:2, 16:10, 16:9, and 3:4 portraits) on V1 MUST render
+    full-bleed edge-to-edge in 16:9 4K via `agvs_core.still_choreography`.
+    Restrict `ensure_blur_pillarbox_still()` exclusively to static charts/cards
+    (`is_static_chart_or_card`) or explicit `cut.get("framing") == "blur_pillarbox_strict"`.
+    """
+    if not bool(cut.get("is_still", False)) or bool(cut.get("outpaint_16x9", False)):
+        return False
+    framing = str(cut.get("framing") or "").strip().lower()
+    if framing in ("full_bleed_16x9", "x3_left_viewport"):
+        return False
+    if framing == "blur_pillarbox_strict":
+        return True
+    if is_static_chart_or_card(name, src_w, src_h, seq_w=seq_w, seq_h=seq_h):
+        seq_ar = seq_w / max(1, seq_h)
+        src_ar = src_w / max(1, src_h)
+        return framing == "blur_pillarbox" or abs(src_ar - seq_ar) > 0.05
+    return False
+
+
 def ensure_blur_pillarbox_still(src_path: Path, overlays_dir: Path, seq_w: int = 3840, seq_h: int = 2160) -> Path:
     """Render non-destructive composite in overlays/ with ambient blurred backdrop and uncropped photo."""
     overlays_dir.mkdir(parents=True, exist_ok=True)
@@ -1224,6 +1253,7 @@ def build_fcproj_document(
     cuts_resolved_paths: dict[int, Path] = {}
     cuts_file_durs: dict[int, float] = {}
     cuts_src_in_override: dict[int, float] = {}
+    cuts_is_pillarboxed_still: dict[int, bool] = {}
     still_paths_for_vision: list[Path] = []
     for cut in cuts_spec:
         cnum = int(cut["cut_num"])
@@ -1235,17 +1265,33 @@ def build_fcproj_document(
         is_still = bool(cut.get("is_still", False))
         dur = float(cut["dur"])
         src_in = float(cut.get("src_in", 0.0))
+        if is_still and src.lower().startswith("pillarbox_") and cut.get("framing") != "blur_pillarbox_strict":
+            orig_stem = Path(src).stem[len("pillarbox_") :]
+            for ext_cand in (".jpg", ".JPG", ".jpeg", ".JPEG", ".png", ".PNG"):
+                raw_cand = resolve_cut_media_path(
+                    f"{orig_stem}{ext_cand}",
+                    proj_dir=proj_dir,
+                    overlays_dir=overlays_dir,
+                    raw_dir=raw_dir,
+                )
+                if raw_cand.exists():
+                    cw, ch = dim_fn(raw_cand, True)
+                    if not is_static_chart_or_card(raw_cand.name, cw, ch, seq_w=seq_w, seq_h=seq_h):
+                        src = raw_cand.name
+                    break
         p = resolve_cut_media_path(src, proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
-        # Never box photographic stills into vertical blur-pillarbox cutouts unless blur_pillarbox_strict is explicitly requested;
-        # subject-aware full-bleed 16:9 Ken Burns choreography uses the extra vertical headroom natively!
-        if is_still and cut.get("framing") == "blur_pillarbox_strict" and not cut.get("outpaint_16x9", False) and p.exists():
-            dim_fn(p, is_still)
-            p = ensure_blur_pillarbox_still(p, overlays_dir, seq_w=seq_w, seq_h=seq_h)
-            src = p.name
-        elif is_still and cut.get("framing") == "x3_left_viewport" and p.exists():
-            dim_fn(p, is_still)
-            p = ensure_x3_left_viewport_still(p, overlays_dir)
-            src = p.name
+        # Article IV.2 Full-Bleed Stills Law: photographic stills (4:3, 3:2, 16:10, 16:9, 3:4) render
+        # full-bleed via agvs_core.still_choreography; restrict ensure_blur_pillarbox_still strictly
+        # to is_static_chart_or_card(name, w, h) or cut.get("framing") == "blur_pillarbox_strict".
+        if is_still and p.exists():
+            raw_w, raw_h = dim_fn(p, True)
+            if should_pillarbox_still_cut(cut, src, raw_w, raw_h, seq_w=seq_w, seq_h=seq_h):
+                p = ensure_blur_pillarbox_still(p, overlays_dir, seq_w=seq_w, seq_h=seq_h)
+                src = p.name
+                cuts_is_pillarboxed_still[cnum] = True
+            elif cut.get("framing") == "x3_left_viewport":
+                p = ensure_x3_left_viewport_still(p, overlays_dir)
+                src = p.name
         elif not is_still and cut.get("framing") == "blur_pillarbox" and p.exists():
             raw_w, raw_h = dim_fn(p, False)
             if raw_h > raw_w or abs((raw_w / max(1, raw_h)) - (seq_w / max(1, seq_h))) > 0.15:
@@ -1340,7 +1386,7 @@ def build_fcproj_document(
                 )
             ]
             clip_scale_to_frame = False
-        elif is_still and cut.get("framing") == "blur_pillarbox_strict":
+        elif is_still and (cut.get("framing") == "blur_pillarbox_strict" or cuts_is_pillarboxed_still.get(cnum, False)):
             clip_effects = [
                 make_motion_ken_burns(
                     dur,
