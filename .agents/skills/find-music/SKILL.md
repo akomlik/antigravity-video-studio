@@ -1,22 +1,24 @@
 ---
 name: find-music
-description: Curates, filters, previews, and auto-saves matching background music from CreatorMix, YouTube Audio Library, local 03_Audio_Library/01_Curated_BGM/, or Alexander's local Mac iMusic collection (personal_music/...).
+description: Curates, filters, previews, and auto-saves matching background music primarily from Epidemic Sound MCP (agvs_core.epidemic_sound, including acoustic matching to any playlist song heard on Rover/DJI chin-mic + 4-stem downloads), plus CreatorMix, YouTube Audio Library, local 03_Audio_Library/01_Curated_BGM/, or Alexander's local Mac iMusic collection (personal_music/...).
 ---
 
-# Live Browser & Local Pool Music Matcher (`/find-music`)
+# Epidemic Sound MCP & Multi-Source Music Matcher (`/find-music`)
 
 ## Purpose
-Implements the **"Music for Video Workflow"** and the **Anti-Monotony & Mandatory Music Non-Reuse Law**:
-1. **Zero Music Reuse Across Projects:** Every video must have a unique soundscape. Tracks used in past projects (`04_Project_Catalog/*/Storyboard.md` and `.fcproj`) are automatically excluded.
-2. **Online Search Mandatory Until Local Pool $> 100$ Titles:** Because small local pools lead to repetitive soundtrack choices, `/find-music` and `/storyboard` query fresh royalty-free tracks from the **CreatorMix Direct Online Catalog** (`fetch_creatormix_catalog.py`) and **YouTube Studio Audio Library** before reusing any existing local track.
-3. **Frictionless Direct CDN Fetching:** Instead of requiring manual browser navigation for every song, `fetch_creatormix_catalog.py` queries 134+ copyright-safe tracks directly across 21 albums, filters by `< 3:00` duration, and downloads directly via CDN stream URLs into `03_Audio_Library/01_Curated_BGM/<Category>/[BPM]_[Mood]_[TrackName]_[Artist].mp3`!
+Implements the **"Epidemic Sound Primary Score + Live `A1` Speaker Cameo Workflow"** and the **Anti-Monotony & Mandatory Music Non-Reuse Law**:
+1. **Zero Music Reuse Across Projects:** Every video must have a unique soundscape. Tracks used in past projects (`04_Project_Catalog/*/timeline_spec.json`, `Storyboard.md`, and `.fcproj`) are automatically excluded.
+2. **Epidemic Sound MCP (`agvs_core.epidemic_sound`) as Primary Broadcast Catalog:** Uses Alexander's safelisted `@akomlik` **Epidemic Sound Creator** subscription (`envvar:EPIDEMIC_SOUND_MCP_API_KEY` in 1Password `Private` vault, exposed both via Antigravity `epidemic-sound` MCP and `python -m agvs_core.epidemic_sound`) to search 55,000+ broadcast-grade tracks (defaulting to instrumental so vocals never clash with VO or live speech!), acoustically match any playlist song detected on Rover/DJI chin-mic (`--similar "<Artist> <Song>"`), and download studio masters + stems into `03_Audio_Library/01_Curated_BGM/<Category>/[BPM]bpm_[Mood]_[TrackName]_ES_[Artist].mp3`!
+3. **Scene-Matched Hybrid Scoring Law (Zero Tinny `A1` Speaker Snippets!):** Never insert short tinny raw open-ear `A1` speaker-bleed clips—always keep `A2` studio-clean and matched to the **visual energy on screen**:
+   - **Dramatic Action / Hard Climbs & Fast Descents:** Clean Hi-Fi studio tracks from Alexander's on-ride playlist / `personal_music/` (when never used in a prior project and NOT on the **YouTube Global-Block Blacklist**: **AC/DC** [proven global block on *"Dogs of War"*], **Led Zeppelin**, **Eagles / Don Henley**, **The Beatles**, **Pink Floyd**, **Metallica**, **Prince**—for blacklisted artists, automatically substitute an acoustically matched **Epidemic Sound** rock track via `--similar "<Song> <Artist>"`!) or punchy Epidemic Sound tracks.
+   - **Stopped Scenic Vistas, Nature Overlooks & Leisurely Flat Recovery Cruising:** Warm, **melodic Epidemic Sound instrumentals** (`02_Scenic_Wonder` fingerstyle/ambient guitar for stopped overlooks; `01_Rolling_Cadence` laid-back `95–112 BPM` melodic acoustic/folk groove for easy cruising) so calm scenes never get steamrolled by hard rock!
 
 ## Directory & Taxonomy Standard
 All saved tracks live inside `03_Audio_Library/01_Curated_BGM/`:
 - `01_Rolling_Cadence/` — `110–125 BPM`: steady pedaling, flat roads, coastal lanes
 - `02_Scenic_Wonder/` — `80–105 BPM` Ambient / Melodic: wide panoramas, summits, rainbows, coastal hikes
 - `03_Punchy_Climbs/` — `120–140 BPM` Upbeat / Driving: out-of-the-saddle efforts, fast descents
-- `04_Warm_Social_And_Retro/` — `75–115 BPM` Acoustic / Bossa / Café / Retro: market trips (`SaPobla_Market_Trip`), café stops, parties, and 1977+ / 1980–1984 archival slideshows
+- `04_Warm_Social_And_Retro/` — `75–115 BPM` Acoustic / Bossa / Café / Retro: market trips (`SaPobla_Market_Trip`), café stops, parties, and 1975+ / 1980–1984 archival slideshows
 - `05_Short_Transitions/` — `15–30s` stingers, comedic riffs, quick intros
 
 **Filename Format:** `[BPM]_[Mood]_[TrackName]_[Artist].mp3`  
@@ -24,14 +26,27 @@ All saved tracks live inside `03_Audio_Library/01_Curated_BGM/`:
 
 ## Step-by-Step Execution Workflow
 
-### Step 1: Analyze Project / Clip Motion Profile & Duration
+### Step 1: Analyze Project / Clip Motion Profile, Diegetic Audio Across ALL Cameras & Duration
 1. Read `<project_dir>/Storyboard.md` and `<project_dir>/project_manifest.json` (or inspect the target video clip).
-2. Determine target video duration (rule: `< 3:00`) and scene phases (e.g. `01_Rolling_Cadence` $\rightarrow$ `04_Warm_Social_And_Retro`).
-3. Scan past projects in `04_Project_Catalog/` to compile the list of excluded (already used) tracks.
+2. **Mandatory All-Camera Diegetic Music Scan (`agvs_core.rover_music_sync`):** Scan audio across **ALL** camera video sources—`BleeqUP Rover` (`VIDEO_*.MP4`), `DJI Osmo Action 5 Pro` (`DJI_*.MP4` Stream `#0:1` wireless chin Mic Mini, which captures Rover's open-ear speakers even when Rover isn't recording; never scan wind-clipped `DJI_*_D.WAV`), AND `iPhone` (`IMG_*.MOV`, `A001_*.MOV` party, bar, restaurant, or street music scenes)—to surface any songs actually playing during the scene and sub-frame sync them via Apple `ShazamKit`.
+3. Determine target video duration and scene phases (e.g. `01_Rolling_Cadence` $\rightarrow$ `04_Warm_Social_And_Retro`).
+4. Scan past projects in `04_Project_Catalog/` to compile the list of excluded (already used) tracks.
 
-### Step 2: Source Fresh Music (Direct CreatorMix CLI or YouTube Studio Browser)
+### Step 2: Source Fresh Music (Epidemic Sound MCP Primary, CreatorMix / YouTube / Personal Fallback)
 
-#### Option A: Direct CreatorMix Online Search & Auto-Download (Instant, Zero Browser Friction)
+#### Option A (Recommended Primary): Epidemic Sound MCP Search, Acoustic External-Song Match & Auto-Download (`agvs_core.epidemic_sound`)
+```bash
+# 1. Find fresh instrumental Epidemic Sound tracks acoustically similar to the song playing on Rover/chin-mic:
+./.venv/bin/python -m agvs_core.epidemic_sound --similar "Dogs of War AC/DC" --dur-min 115 --dur-max 280
+
+# 2. Or search by vibe, BPM, genre, mood, and instruments (automatically excludes previously used tracks):
+./.venv/bin/python -m agvs_core.epidemic_sound --search "driving desert hard rock guitar" --bpm-min 118 --bpm-max 136
+
+# 3. Download the winning track (and optional isolated DRUMS/BASS/INSTRUMENTS stems) directly into 01_Curated_BGM:
+./.venv/bin/python -m agvs_core.epidemic_sound --download "<RECORDING_UUID>" --category "03_Punchy_Climbs" --stems
+```
+
+#### Option A2: Direct CreatorMix Online Search & Auto-Download (Zero-Cost Fallback)
 Run `fetch_creatormix_catalog.py` with your desired genre or search terms:
 ```bash
 # Search fresh, never-used tracks in a specific genre:

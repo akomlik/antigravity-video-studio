@@ -22,7 +22,7 @@ Welcome to **Alexander Komlik's (`@akomlik`) Universal AI Video Studio**. Whenev
 ## 1. Core Studio Pillars (Always Read First Before Cutting)
 
 1. **[`editing_constitution.md`](./editing_constitution.md)** — Universal multi-genre editing rules, Stage 0 `Storyboard.md` workflow, EBU R128 audio mixing (`A1` camera audio, `A2` music from `03_Audio_Library/01_Curated_BGM/`, `A3` peak-aligned SFX from `03_Audio_Library/02_SFX/`), Ken Burns rules, and the 100% chat-driven zero-IDE assembly flow.
-2. **[`my_digital_brain.md`](./my_digital_brain.md)** — Lifetime biography, key people (**Nina**, Mallorca cycling crew), 1977+ B&W film photography era, 1980–1984 university classmates era, California SJBC cycling, and harvested Mallorca trip lore.
+2. **[`my_digital_brain.md`](./my_digital_brain.md)** — Lifetime biography, key people (**Nina**, Mallorca cycling crew), 1975+ B&W film photography era (first `Смена-8М` camera & `5-А` photography club field trip), 1980–1984 university classmates era, California SJBC cycling, and harvested Mallorca trip lore.
 3. **[`03_Audio_Library/02_SFX/catalog.json`](./03_Audio_Library/02_SFX/catalog.json)** & **[`README.md`](./03_Audio_Library/02_SFX/README.md)** — 209 cinematic sound effects across 19 English folders (`01_Whooshes_Soft` through `19_Ambient_Pads`) with exact `duration_ms` and `peak_ms` for frame-accurate peak alignment on track `A3`.
 
 ---

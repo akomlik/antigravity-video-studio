@@ -52,14 +52,15 @@ Uploads the 4K English Master (`unlisted` default), sets localized `EN`/`UA`/`RU
 ```
 *(Idempotent on partial resume; to update metadata/captions/thumbnail on an already-uploaded video without re-uploading the MP4, add `--update-video-id <VIDEO_ID>`).*
 
-### Mode 2: Full 3-Edition Multi-Language Upload (`option_b` — Special Occasions & Family Stories)
-Uploads the 4K **🇺🇦 Ukrainian Edition** (`_UA.mp4`, **Unlisted**, with `thumbnail_ua.jpg`) and **🌐 Russian-Language Edition** (`_RU.mp4`, **Unlisted**, with `thumbnail_ru.jpg`) with their native Google Gemini TTS voice-over tracks and `.srt` captions, then uploads/updates the 4K **🇺🇸 English Master** (**Unlisted**, with `thumbnail.jpg`) with clickable links and a pinned language-switcher comment:
+### Mode 2: Multi-Language 4K Upload & Staggered Dual-Public Strategy (`option_b` — Travel, Architecture & Flagship Story Films)
+Uploads the 4K **🌐 Russian-Language Edition** (`_RU.mp4`, with `thumbnail_ru.jpg` and all `.srt` `[CC]` tracks) and optional **🇺🇦 Ukrainian Edition** (`_UA.mp4`, with `thumbnail_ua.jpg`) initially as **Unlisted**, then uploads/updates the 4K **🇺🇸 English Master** (`thumbnail.jpg`) with clickable cross-links and a pinned language-switcher comment:
 ```bash
 ./.venv/bin/python ./.agents/skills/publish-youtube/scripts/upload_youtube_api.py \
   --metadata "./04_Project_Catalog/YEAR/<project_name>/youtube_metadata.json" \
   --privacy unlisted \
   --option-b
 ```
+- **Staggered Dual-Public ~2× Reach Law (Proven Dec 2026 — `IYpCvtyXLsA` `77` EN vs. `tuln2Sp9_ow` `71` RU):** Once the English 4K master is live as `public` and early direct viewers have seeded high-retention watches on `_RU.mp4`, **flip the 4K Russian edition (`_RU.mp4`) from `unlisted` to `public` 12–24 hours later** (either in YouTube Studio or via `--set-privacy <RU_VIDEO_ID> public`, or pass `--privacy-editions public` directly). Flipping `unlisted -> public` sends **zero** duplicate push notifications to subscribers while tapping low-competition Russian-language 4K Browse/Suggested recommendations to nearly **2× total views**.
 
 ## Step 3: Social Promotion (Facebook & Beyond)
 When `upload_youtube_api.py` finishes, it automatically prints the copy-ready Facebook post box to the console and saves the full formatted package with the live YouTube URL to:

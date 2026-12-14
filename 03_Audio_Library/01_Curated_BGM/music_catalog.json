@@ -1489,6 +1489,183 @@
       "source_site": "CreatorMix",
       "duration_s": 208,
       "notes": "Auto-fetched from CreatorMix (Album: Ritual)"
+    },
+    {
+      "filename": "113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 113,
+      "beat_interval_s": 0.531,
+      "mood": "Determined",
+      "title": "Walking Song from Levittown",
+      "artist": "Grevens Tid",
+      "epidemic_id": "69678e3d-a79c-4447-b9b2-e939cd6b371d",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 262.1,
+      "notes": "Acoustic match to Rainbow Gates of Babylon (113 BPM classic desert rock)",
+      "saved_at": "2026-12-11T18:28:38.777994+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid.mp3",
+      "relpath": "01_Rolling_Cadence/113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/113bpm_Determined_WalkingSongFromLevittown_ES_GrevensTid/instruments.mp3"
+      }
+    },
+    {
+      "filename": "180bpm_Confident_Dragonfly_ES_GRanEriksson.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 180,
+      "beat_interval_s": 0.333,
+      "mood": "Confident",
+      "title": "Dragonfly",
+      "artist": "Göran Eriksson",
+      "epidemic_id": "a70460a1-c1a0-4f76-b249-1ed316505590",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 138.8,
+      "notes": "Acoustic match to Rainbow / Deep Purple (energetic southern rock)",
+      "saved_at": "2026-12-11T18:28:49.657471+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/180bpm_Confident_Dragonfly_ES_GRanEriksson.mp3",
+      "relpath": "01_Rolling_Cadence/180bpm_Confident_Dragonfly_ES_GRanEriksson.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/180bpm_Confident_Dragonfly_ES_GRanEriksson/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/180bpm_Confident_Dragonfly_ES_GRanEriksson/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/180bpm_Confident_Dragonfly_ES_GRanEriksson/instruments.mp3"
+      }
+    },
+    {
+      "filename": "128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 128,
+      "beat_interval_s": 0.469,
+      "mood": "Aggressive",
+      "title": "Get Back in the Game (Instrumental Version)",
+      "artist": "Clandestyne",
+      "epidemic_id": "1dbe52c9-6167-3abb-a0e4-3976dcc94305",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 185.5,
+      "notes": "128 BPM stadium hard-rock guitar riff (Instrumental)",
+      "saved_at": "2026-12-11T18:29:02.664542+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne.mp3",
+      "relpath": "03_Punchy_Climbs/128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/128bpm_Aggressive_GetBackInTheGameInstrument_ES_Clandestyne/instruments.mp3"
+      }
+    },
+    {
+      "filename": "120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 120,
+      "beat_interval_s": 0.5,
+      "mood": "Boisterous",
+      "title": "Power Trio",
+      "artist": "Roy Edwin Williams",
+      "epidemic_id": "7f4e5a0e-606c-4cef-b547-67eab48270b4",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 174.8,
+      "notes": "Acoustic match to Deep Purple Woman From Tokyo (120 BPM blues rock trio)",
+      "saved_at": "2026-12-11T18:29:27.724676+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams.mp3",
+      "relpath": "01_Rolling_Cadence/120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Boisterous_PowerTrio_ES_RoyEdwinWilliams/instruments.mp3"
+      }
+    },
+    {
+      "filename": "088bpm_Calm_DustInTheSun_ES_JimmyWahlsteen.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 88,
+      "beat_interval_s": 0.682,
+      "mood": "Calm",
+      "title": "Dust In The Sun",
+      "artist": "Jimmy Wahlsteen",
+      "epidemic_id": "917594fd-c177-3230-a49b-5c870e2d92f5",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 168.3,
+      "notes": "Warm melodic fingerstyle acoustic guitar for sunlit desert canyon & oasis panoramas",
+      "saved_at": "2026-12-11T18:57:32.898896+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/088bpm_Calm_DustInTheSun_ES_JimmyWahlsteen.mp3",
+      "relpath": "02_Scenic_Wonder/088bpm_Calm_DustInTheSun_ES_JimmyWahlsteen.mp3",
+      "stems": {
+        "instruments": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/088bpm_Calm_DustInTheSun_ES_JimmyWahlsteen/instruments.mp3"
+      }
+    },
+    {
+      "filename": "100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 100,
+      "beat_interval_s": 0.6,
+      "mood": "Hopeful",
+      "title": "Just along for the Ride",
+      "artist": "Gavin Luke",
+      "epidemic_id": "db33915b-e14f-402e-a097-5fd9def194aa",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 179.4,
+      "notes": "Laid-back 100 BPM melodic acoustic-folk road cruise (Gavin Luke - Just along for the Ride)",
+      "saved_at": "2026-12-11T18:57:45.530668+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke.mp3",
+      "relpath": "01_Rolling_Cadence/100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/100bpm_Hopeful_JustAlongForTheRide_ES_GavinLuke/instruments.mp3"
+      }
+    },
+    {
+      "filename": "105bpm_FeelGood_SummerKnot_ES_AmericanLegion.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 105,
+      "beat_interval_s": 0.571,
+      "mood": "FeelGood",
+      "title": "Summer Knot",
+      "artist": "American Legion",
+      "epidemic_id": "b93f23e5-aba0-47c8-8fea-a4572e4bb556",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 192.5,
+      "notes": "Feel-good 105 BPM sunny California acoustic groove (Summer Knot)",
+      "saved_at": "2026-12-11T18:58:00.842718+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/105bpm_FeelGood_SummerKnot_ES_AmericanLegion.mp3",
+      "relpath": "01_Rolling_Cadence/105bpm_FeelGood_SummerKnot_ES_AmericanLegion.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/105bpm_FeelGood_SummerKnot_ES_AmericanLegion/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/105bpm_FeelGood_SummerKnot_ES_AmericanLegion/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/105bpm_FeelGood_SummerKnot_ES_AmericanLegion/instruments.mp3"
+      }
+    },
+    {
+      "filename": "134bpm_Anthemic_DressedForLife_ES_RockinForDecades.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 134,
+      "beat_interval_s": 0.448,
+      "mood": "Anthemic",
+      "title": "Dressed for Life",
+      "artist": "Rockin' For Decades",
+      "epidemic_id": "03898bf4-624b-3731-87b6-747fd87614f9",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 119.4,
+      "notes": "1970s anthemic driving hard-rock guitar riff acoustically matched to AC/DC - Dogs of War",
+      "saved_at": "2026-12-11T20:38:03.612956+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/134bpm_Anthemic_DressedForLife_ES_RockinForDecades.mp3",
+      "relpath": "03_Punchy_Climbs/134bpm_Anthemic_DressedForLife_ES_RockinForDecades.mp3"
+    },
+    {
+      "filename": "090bpm_Angry_UpAndAtThem_ES_WillHarrison.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 90,
+      "beat_interval_s": 0.667,
+      "mood": "Angry",
+      "title": "Up and at Them",
+      "artist": "Will Harrison",
+      "epidemic_id": "7d892b23-e3cd-4ed8-bd65-5c58f160530f",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 179.5,
+      "notes": "90 BPM stomping blues-hard-rock guitar riff acoustically matched to AC/DC - Dogs of War",
+      "saved_at": "2026-12-11T20:38:05.381468+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/090bpm_Angry_UpAndAtThem_ES_WillHarrison.mp3",
+      "relpath": "03_Punchy_Climbs/090bpm_Angry_UpAndAtThem_ES_WillHarrison.mp3"
     }
   ]
 }

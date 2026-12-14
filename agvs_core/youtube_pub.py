@@ -181,6 +181,11 @@ def format_music_credit(filename: str) -> str:
         return f'"{clean_title}"'
     stem = Path(norm).stem
     parts = stem.split("_")
+    if len(parts) >= 5 and parts[3] == "ES":
+        bpm, mood, track, artist = parts[0], parts[1], parts[2], parts[4]
+        track_spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", track)
+        artist_spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", artist)
+        return f'"{track_spaced}" by {artist_spaced} (Epidemic Sound, {bpm})'
     if len(parts) >= 4:
         bpm, mood, track, artist = parts[0], parts[1], parts[2], parts[3]
         track_spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", track)
@@ -915,9 +920,24 @@ def generate_project_youtube_metadata(
         for st, label in chapters_en:
             desc_parts.append(f"{fmt_mmss(st)} {label}")
     if yt_links:
-        desc_parts.extend(["", "━━━━━━━━━━━━━━━━━━━━", "🔗 RELATED / FLASHBACK VIDEOS"])
+        link_labels: dict[str, str] = {}
+        for m_lbl in re.finditer(r"\[([^\]]+)\]\((https?://(?:www\.)?(?:youtube\.com/watch\?v=|youtu\.be/)[A-Za-z0-9_-]+)\)", story_body_only):
+            link_labels[m_lbl.group(2)] = m_lbl.group(1).strip()
+        desc_parts.extend(["", "━━━━━━━━━━━━━━━━━━━━", "🔗 RELATED & COMPANION VIDEOS"])
         for link in yt_links:
-            desc_parts.append(f"• Flashback clip featured in this video: {link}")
+            lbl = link_labels.get(link)
+            if lbl:
+                desc_parts.append(f"• {lbl}: {link}")
+            else:
+                desc_parts.append(f"• Related video: {link}")
+        if localizations.get("ua"):
+            ua_rel = "\n".join(f"🎬 {link_labels.get(lk, 'Пов’язане відео')}: {lk}" for lk in yt_links)
+            if yt_links[0] not in localizations["ua"]["description"]:
+                localizations["ua"]["description"] = localizations["ua"]["description"] + f"\n\n{ua_rel}"
+        if localizations.get("ru"):
+            ru_rel = "\n".join(f"🎬 {link_labels.get(lk, 'Связанное видео')}: {lk}" for lk in yt_links)
+            if yt_links[0] not in localizations["ru"]["description"]:
+                localizations["ru"]["description"] = localizations["ru"]["description"] + f"\n\n{ru_rel}"
     if music_credits:
         desc_parts.extend(["", "━━━━━━━━━━━━━━━━━━━━", "🎵 MUSIC"])
         for mc in music_credits:
@@ -1823,6 +1843,8 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Upload or update YouTube video via YouTube Data API v3")
     p.add_argument("--metadata", required=True, help="Path to youtube_metadata.json")
     p.add_argument("--privacy", choices=["unlisted", "private", "public"], help="Override privacy status (default: unlisted)")
+    p.add_argument("--privacy-editions", choices=["unlisted", "private", "public"], help="Privacy status for Option B secondary editions (default: unlisted; flip RU to public 12-24h later)")
+    p.add_argument("--set-privacy", nargs=2, metavar=("VIDEO_ID", "PRIVACY"), help="Flip an existing video ID's privacy (unlisted/public/private) without overwriting primary metadata")
     p.add_argument("--option-b", action="store_true")
     p.add_argument("--reuse-en-id")
     p.add_argument("--delete-old-editions")
@@ -1834,6 +1856,18 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
 
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    if args.set_privacy:
+        target_vid, target_priv = args.set_privacy[0].strip(), args.set_privacy[1].strip().lower()
+        if target_priv not in ("public", "unlisted", "private"):
+            raise ValueError(f"Invalid privacy status: {target_priv!r}")
+        yt_svc = get_youtube_service()
+        cur = yt_svc.videos().list(part="status", id=target_vid).execute().get("items", [])
+        status_body = cur[0]["status"] if cur else {}
+        status_body["privacyStatus"] = target_priv
+        yt_svc.videos().update(part="status", body={"id": target_vid, "status": status_body}).execute()
+        print(f"✅ Flipped {target_vid} -> {target_priv} (https://youtu.be/{target_vid})")
+        return 0
 
     if args.register_url:
         meta["published_youtube_url"] = args.register_url
@@ -1856,7 +1890,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         upload_option_b_multilingual(
             meta_path,
             privacy_primary=args.privacy or meta.get("privacy_status") or DEFAULT_YOUTUBE_PRIVACY_STATUS,
-            privacy_editions=DEFAULT_YOUTUBE_PRIVACY_STATUS,
+            privacy_editions=args.privacy_editions or meta.get("privacy_editions") or DEFAULT_YOUTUBE_PRIVACY_STATUS,
             reuse_en_id=args.reuse_en_id,
             delete_old_editions=old_eds,
             force_reupload=args.force_reupload,

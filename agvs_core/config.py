@@ -616,6 +616,65 @@ def get_gemini_voice_id(prefer_1password: bool = False) -> Optional[str]:
     return None
 
 
+def get_epidemic_sound_api_key() -> Optional[str]:
+    """
+    Resolve the personal Epidemic Sound MCP Server API key (`EPIDEMIC_SOUND_MCP_API_KEY`):
+      1. `os.environ["EPIDEMIC_SOUND_MCP_API_KEY"]` (populated automatically by `direnv-manager`)
+      2. `.env` fallback if present
+      3. `1Password` fallback (`envvar:EPIDEMIC_SOUND_MCP_API_KEY` in vault `Private`) only when missing from env.
+    Never hardcode `epidemic_live_*` tokens in tracked files.
+    """
+    val = os.environ.get("EPIDEMIC_SOUND_MCP_API_KEY", "").strip()
+    if val and not val.startswith("$"):
+        return val
+
+    env_file = STUDIO_ROOT / ".env"
+    if env_file.exists():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("EPIDEMIC_SOUND_MCP_API_KEY="):
+                    v = line.split("=", 1)[1].strip().strip("\"'")
+                    if v:
+                        os.environ["EPIDEMIC_SOUND_MCP_API_KEY"] = v
+                        return v
+        except Exception:
+            pass
+
+    op_bin = find_binary("op", required=False)
+    if op_bin:
+        try:
+            env = dict(os.environ)
+            env.setdefault("OP_BIOMETRIC_UNLOCK_ENABLED", "true")
+            res = subprocess.run(
+                [
+                    op_bin,
+                    "item",
+                    "get",
+                    "envvar:EPIDEMIC_SOUND_MCP_API_KEY",
+                    "--account",
+                    "my.1password.com",
+                    "--vault",
+                    "Private",
+                    "--fields",
+                    "credential",
+                    "--reveal",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                v = res.stdout.strip()
+                os.environ["EPIDEMIC_SOUND_MCP_API_KEY"] = v
+                return v
+        except Exception:
+            pass
+
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Permanent Residence PII Redaction / Pre-Flight Guard
 # (Only permanent San Jose home + exact private unit numbers are blocked;

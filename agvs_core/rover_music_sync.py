@@ -643,7 +643,7 @@ def _lookup_cut_timeline_starts(proj_dir: Path, cuts: list[dict[str, Any]]) -> t
 def _is_eligible_video_cut(
     cut: dict[str, Any],
     target_cut_nums: Optional[set[int]],
-    scan_all_cameras: bool,
+    scan_all_cameras: bool = True,
 ) -> bool:
     if cut.get("is_still"):
         return False
@@ -654,15 +654,20 @@ def _is_eligible_video_cut(
     if target_cut_nums is not None:
         return int(cut["cut_num"]) in target_cut_nums
     if scan_all_cameras:
+        # Always check ALL camera video sources by default:
+        #   - BleeqUP Rover (`VIDEO_*.MP4`) open-ear speakers
+        #   - DJI Osmo Action 5 Pro (`DJI_*.MP4` Stream #0:1 wireless Mic Mini hooked under chin,
+        #     which hears Rover speakers clearly even when Rover isn't recording; never use `.WAV`)
+        #   - iPhone (`IMG_*.MOV` / `A001_*.MOV`) party, bar, café, concert, or street music scenes
         return True
-    return src_name.upper().startswith("VIDEO_")
+    return src_name.upper().startswith(("VIDEO_", "DJI_"))
 
 
 def sync_project_rover_music(
     proj_dir: Path,
     apply: bool = False,
     allow_download: bool = True,
-    all_cameras: bool = False,
+    all_cameras: bool = True,
     target_cut_nums: Optional[set[int]] = None,
     phase1_bgm: Optional[str] = None,
     phase1_bgm_in_s: float = 0.0,
@@ -683,8 +688,7 @@ def sync_project_rover_music(
     raw_dir = _resolve_raw_dir_for_project(proj_dir)
     cut_starts, total_dur_s = _lookup_cut_timeline_starts(proj_dir, cuts)
 
-    has_rover_clips = any(str(c.get("source") or "").upper().startswith("VIDEO_") for c in cuts)
-    eff_all_cameras = bool(all_cameras or not has_rover_clips)
+    eff_all_cameras = bool(all_cameras)
 
     detections: list[dict[str, Any]] = []
     for cut in cuts:
@@ -807,7 +811,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     p.add_argument("--project-dir", required=True, help="Path to 04_Project_Catalog/YEAR/<project>")
     p.add_argument("--apply", action="store_true", help="Write synced bgm_track / bgm_tracks into timeline_spec.json")
-    p.add_argument("--all-cameras", action="store_true", help="Scan all camera video cuts (iPhone .MOV, DJI .MP4, Rover .MP4)")
+    p.add_argument("--all-cameras", action="store_true", default=True, help="Scan all camera video cuts by default (Rover .MP4, DJI .MP4 chin Mic Mini, iPhone .MOV party/venue clips)")
+    p.add_argument("--rover-only", action="store_true", help="Restrict scan strictly to BleeqUP Rover VIDEO_*.MP4 cuts")
     p.add_argument("--cut-nums", default="", help="Comma-separated cut_num list to scan (e.g. '15' or '6,7,8' for a bar scene)")
     p.add_argument("--phase1-bgm", default="", help="Optional Phase 1 BGM relpath before handing off to the synced diegetic track")
     p.add_argument("--phase1-in-s", type=float, default=0.0, help="Start offset (bgm_in_s) into --phase1-bgm")
@@ -826,7 +831,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         proj_dir=Path(args.project_dir),
         apply=args.apply,
         allow_download=not args.no_download,
-        all_cameras=args.all_cameras,
+        all_cameras=False if args.rover_only else args.all_cameras,
         target_cut_nums=cut_nums_set,
         phase1_bgm=args.phase1_bgm.strip() or None,
         phase1_bgm_in_s=args.phase1_in_s,
