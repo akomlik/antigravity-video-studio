@@ -47,7 +47,12 @@ from agvs_core.filmcraft_graphics import (
     is_vector_graphic_overlay,
     make_graphic_project_item,
 )
-from agvs_core.schemas import CalibrationMediaInTimelineError, RouteContinuityError
+from agvs_core.schemas import (
+    CalibrationMediaInTimelineError,
+    PlainHumanStorytellingViolationError,
+    RouteContinuityError,
+    assert_plain_human_storytelling,
+)
 from agvs_core.still_choreography import (
     STILL_PREROLL_S,
     build_ken_burns_keyframes,
@@ -560,6 +565,55 @@ def make_opacity_in_out(duration_s: float, fade_in_s: float = 0.25, fade_out_s: 
         "enabled": True,
         "params": {"opacity": {"value": {"Float": 100.0}, "keyframes": kfs}, "blend": {"value": {"Choice": 0}}},
     }
+
+
+def check_article_xx_plain_human_timeline_preflight(
+    proj_dir: Path,
+    spec: dict[str, Any],
+    narration_scripts_disk: Any = None,
+) -> None:
+    """Enforce Article XX (Plain-Human Storytelling Law) across V2 overlay badges, bookends, and VO cues."""
+    ov_text_keys = (
+        "title", "subtitle", "detail", "pill", "date_event",
+        "header", "subheader", "badge1", "badge2", "scene_label",
+        "title_ru", "subtitle_ru", "detail_ru", "pill_ru", "date_event_ru",
+        "header_ru", "subheader_ru", "badge1_ru", "badge2_ru", "scene_label_ru",
+        "title_ua", "subtitle_ua", "detail_ua",
+        "title_es", "subtitle_es", "detail_es",
+    )
+    for idx, ov in enumerate(spec.get("overlays") or [], 1):
+        if not isinstance(ov, dict):
+            continue
+        if ov.get("kind") in ("translation_subtitle", "live_telemetry_hud", "telemetry_hud"):
+            continue
+        for key in ov_text_keys:
+            val = ov.get(key)
+            if isinstance(val, str) and val.strip():
+                assert_plain_human_storytelling(val, field_name=f"{proj_dir.name}/overlays[{idx}].{key}")
+
+    bk = spec.get("bookends") or {}
+    if isinstance(bk, dict):
+        for key in ("short_title", "short_title_ru", "route_subtitle", "route_subtitle_ru", "studio_motto", "studio_motto_ru"):
+            val = bk.get(key)
+            if isinstance(val, str) and val.strip():
+                assert_plain_human_storytelling(val, field_name=f"{proj_dir.name}/bookends.{key}")
+
+    for cue in spec.get("vo_cues") or []:
+        if isinstance(cue, dict):
+            for key in ("text", "script", "en", "ru", "ua"):
+                val = cue.get(key)
+                if isinstance(val, str) and val.strip():
+                    assert_plain_human_storytelling(val, field_name=f"{proj_dir.name}/vo_cues[{cue.get('id', '?')}].{key}")
+
+    if isinstance(narration_scripts_disk, dict):
+        for lang, cues_map in narration_scripts_disk.items():
+            if isinstance(cues_map, dict):
+                for cue_id, cue_text in cues_map.items():
+                    if isinstance(cue_text, str) and cue_text.strip():
+                        assert_plain_human_storytelling(
+                            cue_text,
+                            field_name=f"{proj_dir.name}/narration_scripts.json[{lang}][{cue_id}]",
+                        )
 
 
 def verify_zero_project_scripts(proj_or_fcproj_path: Path) -> None:
@@ -2681,6 +2735,7 @@ def build_project_timeline(
         },
         context=f"{proj_dir.name}/timeline_spec.json",
     )
+    check_article_xx_plain_human_timeline_preflight(proj_dir, spec, narration_scripts_disk=narration_scripts_disk)
     bgm_rel = spec["bgm_track"]
     from agvs_core.config import resolve_bgm_track_path
 

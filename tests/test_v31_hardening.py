@@ -12,9 +12,15 @@ from agvs_core.config import (
     find_private_residence_pii_leaks,
     redact_private_residence_pii,
 )
-from agvs_core.timeline_builder import build_project_timeline
+from agvs_core.schemas.publishing import (
+    MobileTitleLengthViolationError,
+    PlainHumanStorytellingViolationError,
+    assert_plain_human_storytelling,
+)
+from agvs_core.timeline_builder import build_project_timeline, check_article_xx_plain_human_timeline_preflight
 from agvs_core.youtube_pub import (
     generate_project_youtube_metadata,
+    metadata_cli_main,
     sanitize_yt_description,
     sanitize_yt_numeric_hashtags,
     upload_cli_main,
@@ -115,3 +121,93 @@ def test_pii_preflight_fires_in_timeline_metadata_and_upload(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="Privacy Law Violation"):
         upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])
+
+
+# ---------------------------------------------------------------------------
+# 2. Article XX (Plain-Human Storytelling) & `<= 65`-Char Mobile Title Law
+# ---------------------------------------------------------------------------
+def test_plain_human_storytelling_rejects_cryptic_fit_jargon() -> None:
+    bad_phrases = [
+        ("22 ms HRV Morning Check", "chapter[1]"),
+        ("HRV dropped overnight", "vo_cue"),
+        ("Highway 74 (-7 Perf Condition)", "chapter[3]"),
+        ("Performance Condition -7 on the climb", "badge.subtitle"),
+        ("Garmin Performance Condition plunged to minus seven", "narration_scripts[en][cue03]"),
+        ("Firstbeat Stamina 42% -> 11%", "badge.detail"),
+        ("179 TSS desert loop", "title"),
+        ("Hard ride at IF: 0.84", "description"),
+        ("Threshold block IF = 0.91", "vo_cue"),
+    ]
+    for text, field in bad_phrases:
+        with pytest.raises(PlainHumanStorytellingViolationError) as exc_info:
+            assert_plain_human_storytelling(text, field_name=field)
+        msg = str(exc_info.value)
+        assert "morning fatigue" in msg and "heavy legs" in msg and "empty tank" in msg
+
+    good_phrases = [
+        "Morning Fatigue & Heavy Legs on Highway 74",
+        "Running on an empty tank three miles up the climb",
+        "If everything goes according to plan, we climb to 1,026 ft",
+    ]
+    for ok in good_phrases:
+        assert assert_plain_human_storytelling(ok, field_name="clean") == ok
+
+
+def test_article_xx_and_65_char_mobile_title_gates_across_timeline_and_youtube(tmp_path: Path) -> None:
+    proj = tmp_path / "2026" / "2026-12-03_Title_Gate"
+    proj.mkdir(parents=True)
+    for th in ("thumbnail.jpg", "thumbnail_ua.jpg", "thumbnail_ru.jpg"):
+        (proj / th).write_bytes(b"\xff\xd8\xff\xd9")
+    fake_mp4 = tmp_path / "ride.mp4"
+    fake_mp4.write_bytes(b"\x00" * 128)
+
+    # 1. V2 badge and narration_scripts.json pre-flight in timeline_builder
+    with pytest.raises(PlainHumanStorytellingViolationError):
+        check_article_xx_plain_human_timeline_preflight(
+            proj,
+            {"overlays": [{"kind": "character_badge", "title": "HWY 74", "subtitle": "Perf Condition -7"}]},
+        )
+    with pytest.raises(PlainHumanStorytellingViolationError):
+        check_article_xx_plain_human_timeline_preflight(
+            proj,
+            {"overlays": []},
+            narration_scripts_disk={"en": {"cue01": "Woke up with 22 ms HRV this morning."}},
+        )
+
+    # 2. > 65-char title rejected in generate_youtube_metadata unless --allow-long-title is passed
+    long_title = "Why I Cut My Highway 74 Climb Short — Palm Springs Desert Reality Check & Car-Free CV Link Rescue"
+    assert len(long_title) == 97
+    (proj / "Storyboard.md").write_text(
+        f"# Storyboard\n* **Primary:** `{long_title}`\n* **Title RU:** `Короткий заголовок | Палм-Спрингс`\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MobileTitleLengthViolationError, match="65-char ceiling"):
+        metadata_cli_main(["--project-dir", str(proj), "--mp4", str(fake_mp4), "--thumb-mode", "preserve"])
+
+    # Passing --allow-long-title explicitly allows metadata generation
+    assert metadata_cli_main(
+        ["--project-dir", str(proj), "--mp4", str(fake_mp4), "--thumb-mode", "preserve", "--allow-long-title"]
+    ) == 0
+
+    # 3. upload_cli_main rejects > 65-char YouTube title, > 52-char Strava title, and Article XX chapter jargon
+    meta_p = proj / "youtube_metadata.json"
+    with pytest.raises(MobileTitleLengthViolationError, match="65-char ceiling"):
+        upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])
+
+    # Fix YouTube title to <= 65 chars, but inject > 52-char Strava title
+    meta_data = json.loads(meta_p.read_text(encoding="utf-8"))
+    meta_data["title"] = "Cutting Highway 74 Short & CV Link Rescue | Palm Springs"
+    meta_data["facebook_promo"]["strava"]["ride_title"] = (
+        "Cutting My Highway 74 Mountain Climb Short Before Finding CV Link"
+    )
+    meta_p.write_text(json.dumps(meta_data), encoding="utf-8")
+    with pytest.raises(MobileTitleLengthViolationError, match="52-char ceiling"):
+        upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])
+
+    # Fix Strava title, inject cryptic 00:00 chapter jargon -> PlainHumanStorytellingViolationError
+    meta_data["facebook_promo"]["strava"]["ride_title"] = "Cutting Highway 74 Short & CV Link Rescue"
+    meta_data["chapters"] = [{"start_sec": 0.0, "timecode": "00:00", "title": "22 ms HRV & -7 Perf Condition"}]
+    meta_p.write_text(json.dumps(meta_data), encoding="utf-8")
+    with pytest.raises(PlainHumanStorytellingViolationError):
+        upload_cli_main(["--metadata", str(meta_p), "--privacy", "unlisted"])
+

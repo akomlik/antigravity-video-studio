@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from agvs_core.config import (
+    assert_no_private_residence_pii,
     find_binary,
     find_private_residence_pii_leaks,
     get_exports_dir,
@@ -23,6 +24,7 @@ from agvs_core.config import (
     redact_private_residence_pii,
     resolve_media_path,
 )
+from agvs_core.schemas.publishing import assert_plain_human_storytelling
 
 TOKEN_DIR = Path("~/.config/antigravity_flickr").expanduser()
 TOKEN_FILE = TOKEN_DIR / "token.json"
@@ -347,6 +349,12 @@ def upload_video_to_flickr(
     is_public: bool = True,
     is_family: bool = False,
 ) -> str:
+    assert_no_private_residence_pii({"title": title, "description": description, "tags": tags}, context="flickr_upload")
+    assert_plain_human_storytelling(title, field_name="flickr.title")
+    for ln in (description or "").splitlines():
+        m_ch = re.match(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$", ln)
+        if m_ch:
+            assert_plain_human_storytelling(m_ch.group(1), field_name="flickr.description.chapter")
     if video_path.stat().st_size >= 980_000_000:
         ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
         transcoded_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")

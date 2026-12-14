@@ -3,10 +3,51 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+PLAIN_HUMAN_JARGON_RE: re.Pattern[str] = re.compile(
+    r"(?i)("
+    r"\d+\s*ms\s*HRV\b"
+    r"|\bHRV\b"
+    r"|[+-]?\d+\s*Perf(?:ormance)?\s*Condition\b"
+    r"|\bPerf(?:ormance)?\s*Condition(?:\s+(?:plung(?:ed|es|ing)|dropped|fell|hit|at|to))*\s*(?:[+-]?\d+|minus\s+[a-z]+)"
+    r"|\bFirstbeat(?:\s+Stamina)?\b"
+    r"|\bTSS\b"
+    r"|\bIF\s*[:=]\s*0\.\d+"
+    r")"
+)
+
+
+class PlainHumanStorytellingViolationError(ValueError):
+    """Raised when cryptic physiological/algorithmic .FIT jargon leaks into user-facing titles, chapters, badges, or VO."""
+
+
+class MobileTitleLengthViolationError(ValueError):
+    """Raised when a YouTube title (> 65 chars) or Strava ride title (> 52 chars) exceeds mobile length limits."""
+
+
+def assert_plain_human_storytelling(text: str, field_name: str = "text") -> str:
+    """
+    Enforce GEMINI.md Article XX (Plain-Human Storytelling Law):
+    Reject raw cryptic physiological .FIT jargon (HRV, Perf Condition -7, Firstbeat Stamina, TSS, IF)
+    across YouTube/Flickr titles, 00:00 chapter titles, V2 overlay badge strings, and VO cues.
+    """
+    if not text:
+        return text
+    s = str(text)
+    m = PLAIN_HUMAN_JARGON_RE.search(s)
+    if m:
+        matched = m.group(0).strip()
+        raise PlainHumanStorytellingViolationError(
+            f"Article XX Plain-Human Storytelling Violation in {field_name}: cryptic physiological jargon "
+            f"{matched!r} detected in {s!r}. Replace raw .FIT metrics with relatable plain-human phrasing "
+            'such as "morning fatigue", "heavy legs", or "empty tank".'
+        )
+    return s
 
 
 class YoutubeChapterSpec(BaseModel):

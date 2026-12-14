@@ -21,6 +21,11 @@ from agvs_core.config import (
     get_studio_root,
     redact_private_residence_pii,
 )
+from agvs_core.schemas.publishing import (
+    MobileTitleLengthViolationError,
+    PlainHumanStorytellingViolationError,
+    assert_plain_human_storytelling,
+)
 
 TICKS_PER_SEC = 254016000000
 DEFAULT_YOUTUBE_PRIVACY_STATUS = "unlisted"
@@ -701,6 +706,7 @@ def generate_project_youtube_metadata(
     thumb_text_es: str | None = None,
     thumb_hero: Path | None = None,
     thumb_prop: Path | None = None,
+    allow_long_title: bool = False,
 ) -> dict[str, Any]:
     proj_dir = Path(proj_dir).expanduser().resolve()
     mp4_path = Path(mp4_path).expanduser().resolve()
@@ -770,15 +776,15 @@ def generate_project_youtube_metadata(
     m_title_es = re.search(r"\*\s*\*\*(?:Spanish|Title ES|ES).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_title_tr = re.search(r"\*\s*\*\*(?:Turkish|Title TR|TR).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     if m_pri:
-        title_primary = compact_mobile_video_title(m_pri.group(1).strip())
+        title_primary = m_pri.group(1).strip()
     if m_alt1:
         title_alt_1 = m_alt1.group(1).strip()
     if m_arch:
         title_alt_2 = m_arch.group(1).strip()
-    title_ua_parsed = compact_mobile_video_title(m_title_ua.group(1).strip()) if m_title_ua else title_primary
-    title_ru_parsed = compact_mobile_video_title(m_title_ru.group(1).strip()) if m_title_ru else title_primary
-    title_es_parsed = compact_mobile_video_title(m_title_es.group(1).strip()) if m_title_es else title_primary
-    title_tr_parsed = compact_mobile_video_title(m_title_tr.group(1).strip()) if m_title_tr else title_primary
+    title_ua_parsed = m_title_ua.group(1).strip() if m_title_ua else title_primary
+    title_ru_parsed = m_title_ru.group(1).strip() if m_title_ru else title_primary
+    title_es_parsed = compact_mobile_video_title(m_title_es.group(1).strip()) if m_title_es else compact_mobile_video_title(title_primary)
+    title_tr_parsed = compact_mobile_video_title(m_title_tr.group(1).strip()) if m_title_tr else compact_mobile_video_title(title_primary)
 
     m_sum = re.search(r"###\s*(?:Narrative Summary|Controlling Idea)[^\n]*\n(.*?)(?=\n###|\n##|\Z)", storyboard_text, re.DOTALL)
     if m_sum:
@@ -1007,6 +1013,19 @@ def generate_project_youtube_metadata(
         },
         context=f"{project_name}/generate_youtube_metadata",
     )
+    _assert_youtube_storytelling_and_title_preflight(
+        {
+            "title": title_primary,
+            "title_ua": title_ua_parsed if m_title_ua or ua_parts else None,
+            "title_ru": title_ru_parsed if m_title_ru or ru_parts else None,
+            "description": description_text,
+            "localizations": localizations,
+            "chapters": [{"timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
+            "narration_scripts": narration_scripts,
+        },
+        allow_long_title=allow_long_title,
+        context=f"{project_name}/generate_youtube_metadata",
+    )
 
     description_text = sanitize_yt_numeric_hashtags(description_text)
     for loc_val in localizations.values():
@@ -1123,7 +1142,12 @@ def generate_project_youtube_metadata(
         metadata["published_flickr_url"] = existing_flickr_url
 
     json_out.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-    build_facebook_promo(proj_dir, metadata, live_url=existing_url, edition_urls=existing_editions)
+    promo_out = build_facebook_promo(proj_dir, metadata, live_url=existing_url, edition_urls=existing_editions)
+    _assert_youtube_storytelling_and_title_preflight(
+        {**metadata, "facebook_promo": promo_out},
+        allow_long_title=allow_long_title,
+        context=f"{project_name}/youtube_metadata.json",
+    )
     return metadata
 
 
@@ -1401,6 +1425,100 @@ def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
     return truncated.rstrip()
 
 
+_CHAPTER_LINE_RE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$")
+
+
+def _assert_youtube_storytelling_and_title_preflight(
+    meta: dict[str, Any],
+    *,
+    allow_long_title: bool = False,
+    context: str = "youtube_metadata.json",
+) -> None:
+    """
+    Enforce Article XX (Plain-Human Storytelling Law) across YouTube/Flickr titles, 00:00 chapters,
+    and narration_scripts VO cues, plus the hard `<= 65`-char YouTube / `<= 52`-char Strava title gate.
+    """
+    from agvs_core.strava_intel import MAX_STRAVA_MOBILE_TITLE_CHARS, clean_strava_title_from_video_title
+
+    locs = meta.get("localizations") or {}
+    title_checks: list[tuple[str, str | None]] = [
+        ("title (EN)", meta.get("title")),
+        ("title_ua (UA)", meta.get("title_ua") or (locs.get("ua") or {}).get("title")),
+        ("title_ru (RU)", meta.get("title_ru") or (locs.get("ru") or {}).get("title")),
+    ]
+    for label, val in title_checks:
+        if isinstance(val, str) and val.strip():
+            clean_t = val.strip()
+            assert_plain_human_storytelling(clean_t, field_name=f"{context}:{label}")
+            if not allow_long_title and len(clean_t) > MAX_YOUTUBE_MOBILE_TITLE_CHARS:
+                suggested = compact_mobile_video_title(clean_t)
+                raise MobileTitleLengthViolationError(
+                    f"Mobile Title Length Law Violation in {context} ({label}): {len(clean_t)} chars exceeds "
+                    f"{MAX_YOUTUBE_MOBILE_TITLE_CHARS}-char ceiling: {clean_t!r}. "
+                    f"Suggested mobile-safe title ({len(suggested)} chars): {suggested!r} "
+                    "(or pass --allow-long-title)."
+                )
+
+    for lang_k, loc_obj in locs.items():
+        if isinstance(loc_obj, dict):
+            lt = loc_obj.get("title")
+            if isinstance(lt, str) and lt.strip():
+                assert_plain_human_storytelling(lt.strip(), field_name=f"{context}:localizations[{lang_k}].title")
+            ld = loc_obj.get("description")
+            if isinstance(ld, str):
+                for ln in ld.splitlines():
+                    m_ch = _CHAPTER_LINE_RE.match(ln)
+                    if m_ch:
+                        assert_plain_human_storytelling(
+                            m_ch.group(1),
+                            field_name=f"{context}:localizations[{lang_k}].chapter",
+                        )
+
+    flickr_title = (((meta.get("facebook_promo") or {}).get("flickr") or {}).get("title"))
+    if isinstance(flickr_title, str) and flickr_title.strip():
+        assert_plain_human_storytelling(flickr_title.strip(), field_name=f"{context}:flickr.title")
+
+    for idx, ch in enumerate(meta.get("chapters") or []):
+        ch_title = ch.get("title") if isinstance(ch, dict) else (ch[1] if isinstance(ch, (list, tuple)) and len(ch) >= 2 else None)
+        if isinstance(ch_title, str) and ch_title.strip():
+            assert_plain_human_storytelling(ch_title.strip(), field_name=f"{context}:chapters[{idx}].title")
+
+    desc_str = meta.get("description")
+    if isinstance(desc_str, str):
+        for ln in desc_str.splitlines():
+            m_ch = _CHAPTER_LINE_RE.match(ln)
+            if m_ch:
+                assert_plain_human_storytelling(m_ch.group(1), field_name=f"{context}:description.chapter")
+
+    ns_map = meta.get("narration_scripts") or {}
+    if isinstance(ns_map, dict):
+        for lang_k, cues in ns_map.items():
+            if isinstance(cues, dict):
+                for cue_id, cue_txt in cues.items():
+                    if isinstance(cue_txt, str) and cue_txt.strip():
+                        assert_plain_human_storytelling(
+                            cue_txt.strip(),
+                            field_name=f"{context}:narration_scripts[{lang_k}][{cue_id}]",
+                        )
+
+    skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip"
+    if not skip_strava:
+        for st_label, st_val in (
+            ("strava.ride_title", (((meta.get("facebook_promo") or {}).get("strava") or {}).get("ride_title"))),
+            ("strava_synced_title", meta.get("strava_synced_title")),
+        ):
+            if isinstance(st_val, str) and st_val.strip():
+                clean_st = st_val.strip()
+                assert_plain_human_storytelling(clean_st, field_name=f"{context}:{st_label}")
+                if not allow_long_title and len(clean_st) > MAX_STRAVA_MOBILE_TITLE_CHARS:
+                    sug_st = clean_strava_title_from_video_title(clean_st)
+                    raise MobileTitleLengthViolationError(
+                        f"Strava Mobile Title Length Law Violation in {context} ({st_label}): {len(clean_st)} chars "
+                        f"exceeds {MAX_STRAVA_MOBILE_TITLE_CHARS}-char ceiling: {clean_st!r}. "
+                        f"Suggested Strava title ({len(sug_st)} chars): {sug_st!r} (or pass --allow-long-title)."
+                    )
+
+
 def _assert_youtube_metadata_pii_preflight(meta: dict[str, Any], context: str = "youtube_metadata.json") -> None:
     assert_no_private_residence_pii(
         {
@@ -1425,9 +1543,12 @@ def update_existing_video_via_api(
     skip_playlists: bool = False,
     skip_captions: bool = False,
     youtube: Any | None = None,
+    allow_long_title: bool = False,
 ) -> None:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    _assert_youtube_metadata_pii_preflight(meta, context=f"{meta_path.parent.name}/youtube_metadata.json")
+    ctx = f"{meta_path.parent.name}/youtube_metadata.json"
+    _assert_youtube_metadata_pii_preflight(meta, context=ctx)
+    _assert_youtube_storytelling_and_title_preflight(meta, allow_long_title=allow_long_title, context=ctx)
     youtube = youtube or get_youtube_service()
     localizations = meta.get("localizations", {})
     rec_date_iso = infer_recording_date_iso(meta)
@@ -1886,6 +2007,7 @@ def metadata_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--thumb-text-es", default=None)
     p.add_argument("--thumb-hero", default=None)
     p.add_argument("--thumb-prop", default=None)
+    p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     args = p.parse_args(argv)
 
     generate_project_youtube_metadata(
@@ -1899,6 +2021,7 @@ def metadata_cli_main(argv: list[str] | None = None) -> int:
         thumb_text_es=args.thumb_text_es,
         thumb_hero=Path(args.thumb_hero).expanduser() if args.thumb_hero else None,
         thumb_prop=Path(args.thumb_prop).expanduser() if args.thumb_prop else None,
+        allow_long_title=args.allow_long_title,
     )
     return 0
 
@@ -1916,12 +2039,15 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-playlists", action="store_true")
     p.add_argument("--register-url")
     p.add_argument("--force-reupload", action="store_true", help="Force videos.insert even if published_video_id already exists")
+    p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     args = p.parse_args(argv)
 
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if not args.set_privacy:
-        _assert_youtube_metadata_pii_preflight(meta, context=f"{meta_path.parent.name}/youtube_metadata.json")
+        ctx = f"{meta_path.parent.name}/youtube_metadata.json"
+        _assert_youtube_metadata_pii_preflight(meta, context=ctx)
+        _assert_youtube_storytelling_and_title_preflight(meta, allow_long_title=args.allow_long_title, context=ctx)
 
     if args.set_privacy:
         target_vid, target_priv = args.set_privacy[0].strip(), args.set_privacy[1].strip().lower()
@@ -1943,7 +2069,12 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.update_video_id:
-        update_existing_video_via_api(meta_path, args.update_video_id, args.skip_playlists)
+        update_existing_video_via_api(
+            meta_path,
+            args.update_video_id,
+            args.skip_playlists,
+            allow_long_title=args.allow_long_title,
+        )
         yt_url = f"https://www.youtube.com/watch?v={args.update_video_id}"
         meta["published_youtube_url"] = yt_url
         meta["published_video_id"] = args.update_video_id
@@ -1965,7 +2096,12 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
 
     if should_skip_video_insert_on_resume(meta, force_reupload=args.force_reupload):
         vid_id = str(meta.get("published_video_id") or meta.get("youtube_video_id"))
-        update_existing_video_via_api(meta_path, vid_id, args.skip_playlists)
+        update_existing_video_via_api(
+            meta_path,
+            vid_id,
+            args.skip_playlists,
+            allow_long_title=args.allow_long_title,
+        )
         yt_url = f"https://www.youtube.com/watch?v={vid_id}"
         output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"))
         return 0

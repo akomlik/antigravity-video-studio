@@ -10,7 +10,16 @@ from .manifest import (
     SecuritySchemaError,
     SubClipSpec,
 )
-from .publishing import FlickrReleaseSpec, ThumbnailSpec, YoutubeChapterSpec, YoutubeMetadataSpec
+from .publishing import (
+    FlickrReleaseSpec,
+    MobileTitleLengthViolationError,
+    PLAIN_HUMAN_JARGON_RE,
+    PlainHumanStorytellingViolationError,
+    ThumbnailSpec,
+    YoutubeChapterSpec,
+    YoutubeMetadataSpec,
+    assert_plain_human_storytelling,
+)
 from .storyboard_spec import StoryboardTuningSpec
 from .timeline import (
     ArchivalTreatment,
@@ -52,7 +61,10 @@ __all__ = [
     "LiveSubtitleSpec",
     "LiveTelemetryHudOverlay",
     "MediaInventoryItem",
+    "MobileTitleLengthViolationError",
     "OverlaySpec",
+    "PLAIN_HUMAN_JARGON_RE",
+    "PlainHumanStorytellingViolationError",
     "ProjectManifest",
     "RouteContinuityError",
     "SecuritySchemaError",
@@ -67,4 +79,5 @@ __all__ = [
     "VoCueSpec",
     "YoutubeChapterSpec",
     "YoutubeMetadataSpec",
+    "assert_plain_human_storytelling",
 ]
