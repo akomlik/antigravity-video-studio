@@ -46,14 +46,14 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def parse_gpx_with_summary(
     gpx_path: Path,
-    min_grade_window_m: float = 36.0,
+    min_grade_window_m: float = 40.0,
     baro_lead_s: float = 4.5,
 ) -> tuple[list[dict[str, Any]], float, float]:
     """
     Parses a Garmin/Strava GPX 1.1 file into a unified Imperial + Metric 1Hz stream.
     Applies non-causal barometric phase-lead compensation (`baro_lead_s = 4.5s`, canceling
     Garmin Edge's internal barometric Kalman filter lag relative to instant pedal power)
-    and a symmetric centered spatial chord (`± min_grade_window_m / 2`, default `±18 m` = `36 m`)
+    and a symmetric centered spatial chord (`± min_grade_window_m / 2`, default `±20 m` = `40 m`)
     so HUD gradients match power surges and road crests in real time without backward-window lag.
     """
     root = ET.parse(gpx_path).getroot()
@@ -201,8 +201,8 @@ def parse_gpx_with_summary(
     return pts, round(tot_m / 1000.0, 2), round(tot_elev_gain_m, 1)
 
 
-def load_gpx_track(gpx_path: Path, min_grade_window_m: float = 36.0) -> list[dict[str, Any]]:
-    """Returns the smoothed 1Hz GPX trackpoint stream (`baro_lead_s = 4.5s` + `±18m` centered grade window)."""
+def load_gpx_track(gpx_path: Path, min_grade_window_m: float = 40.0) -> list[dict[str, Any]]:
+    """Returns the smoothed 1Hz GPX trackpoint stream (`baro_lead_s = 4.5s` + `±20m` centered `40m` grade window)."""
     pts, _, _ = parse_gpx_with_summary(gpx_path, min_grade_window_m=min_grade_window_m)
     return pts
 
@@ -276,8 +276,15 @@ def should_show_telemetry_hud(
     mode: str = "auto",
     window_s: float = 3.0,
     speed_threshold_mph: Optional[float] = None,
+    rolling_power_w: Optional[float] = None,
+    grade_pct: Optional[float] = None,
 ) -> bool:
-    """Evaluates whether the Telemetry HUD should be visible on a clip."""
+    """
+    Evaluates whether the Telemetry HUD should be visible on a clip.
+    In `"auto"` mode for cycling rides, applies low-speed walk-stop hysteresis so walking the bike
+    at a stop (`2.1 mph`, `0W`) never flashes the HUD: requires `rolling_speed_mph >= 4.0` OR
+    `(rolling_speed_mph >= 2.2 and (rolling_power_w >= 75.0 or abs(grade_pct) >= 3.0))`.
+    """
     if clip_name.lower().endswith((".jpg", ".jpeg", ".png", ".heic")):
         return False
 
@@ -287,18 +294,45 @@ def should_show_telemetry_hud(
     if mode_clean == "always":
         return True
 
-    if speed_threshold_mph is None:
-        act_key = (activity_type or "cycling_ride").strip().lower()
-        speed_threshold_mph = ACTIVITY_SPEED_THRESHOLDS.get(act_key, 2.0)
+    act_key = (activity_type or "cycling_ride").strip().lower()
+    is_cycling_auto = speed_threshold_mph is None and act_key in ("cycling_ride", "cycling", "ride")
+    eff_threshold = (
+        float(speed_threshold_mph)
+        if speed_threshold_mph is not None
+        else ACTIVITY_SPEED_THRESHOLDS.get(act_key, 2.0)
+    )
+
+    def _eval_cycling_hysteresis(spd: float, pwr: float, grad: float) -> bool:
+        return bool(spd >= 4.0 or (spd >= 2.2 and (pwr >= 75.0 or abs(grad) >= 3.0)))
 
     if rolling_speed_mph is not None:
-        return rolling_speed_mph > speed_threshold_mph
+        spd_val = float(rolling_speed_mph)
+        if is_cycling_auto:
+            return _eval_cycling_hysteresis(
+                spd_val,
+                float(rolling_power_w or 0.0),
+                float(grade_pct or 0.0),
+            )
+        return spd_val > eff_threshold
 
     if gpx_points and clip_ts is not None:
         pts_in_win = [p for p in gpx_points if abs((p["time"] - clip_ts).total_seconds()) <= window_s]
         if pts_in_win:
-            avg_spd = sum(p["spd_mph"] for p in pts_in_win) / len(pts_in_win)
-            return avg_spd > speed_threshold_mph
+            n_pts = len(pts_in_win)
+            avg_spd = sum(float(p.get("spd_mph", 0.0)) for p in pts_in_win) / n_pts
+            if is_cycling_auto:
+                avg_pwr = (
+                    float(rolling_power_w)
+                    if rolling_power_w is not None
+                    else (sum(float(p.get("pwr") or 0.0) for p in pts_in_win) / n_pts)
+                )
+                avg_grad = (
+                    float(grade_pct)
+                    if grade_pct is not None
+                    else (sum(float(p.get("grad_pct") or 0.0) for p in pts_in_win) / n_pts)
+                )
+                return _eval_cycling_hysteresis(avg_spd, avg_pwr, avg_grad)
+            return avg_spd > eff_threshold
 
     return False
 

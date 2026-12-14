@@ -1775,7 +1775,13 @@ def render_declarative_overlays(
 
                 if best_pt is None or best_diff > 3.0:
                     continue
-                if not should_show_telemetry_hud(src, rolling_speed_mph=best_pt["spd_mph"], mode=eff_hud_mode):
+                if not should_show_telemetry_hud(
+                    src,
+                    rolling_speed_mph=best_pt["spd_mph"],
+                    rolling_power_w=best_pt.get("pwr", 0.0),
+                    grade_pct=best_pt.get("grad_pct", 0.0),
+                    mode=eff_hud_mode,
+                ):
                     continue
 
                 pt = dict(best_pt)

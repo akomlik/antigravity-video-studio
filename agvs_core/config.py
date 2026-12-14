@@ -51,7 +51,7 @@ def load_config() -> dict:
 
     defaults = {
         "studio_name": "Antigravity Video Studio",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "storage": {
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
@@ -86,6 +86,8 @@ def load_config() -> dict:
                 defaults["models"].update(user_conf["models"])
             if "studio_name" in user_conf:
                 defaults["studio_name"] = user_conf["studio_name"]
+            if "version" in user_conf:
+                defaults["version"] = user_conf["version"]
         except Exception as e:
             print(f"Warning reading {conf_path}: {e}", file=sys.stderr)
 

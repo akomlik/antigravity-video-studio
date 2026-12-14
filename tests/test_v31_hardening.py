@@ -783,6 +783,51 @@ def test_lab_exercise_tier_playlist_strava_skip_and_drip_queue_cli(
     assert any(r["video_id"] == "iwGDvMkWehg" for r in rp.load_public_release_ledger(ledger_p))
 
 
+# ---------------------------------------------------------------------------
+# 7. Telemetry HUD Low-Speed Hysteresis, 40m Grade Window & Skill/Config Drift
+# ---------------------------------------------------------------------------
+def test_telemetry_hud_low_speed_hysteresis_40m_grade_and_config_version() -> None:
+    import inspect
+    import re
+
+    from agvs_core.config import get_studio_root, load_config
+    from agvs_core.telemetry_gpx import (
+        load_gpx_track,
+        parse_gpx_with_summary,
+        should_show_telemetry_hud,
+    )
+
+    assert inspect.signature(parse_gpx_with_summary).parameters["min_grade_window_m"].default == 40.0
+    assert inspect.signature(load_gpx_track).parameters["min_grade_window_m"].default == 40.0
+
+    # Walking the bike at a stop (2.1 mph, 0W) or coasting across a parking lot (3.1 mph, 0W, 0.4%) -> suppressed!
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=2.1, rolling_power_w=0.0, grade_pct=0.0) is False
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=3.1, rolling_power_w=20.0, grade_pct=0.8) is False
+
+    # Grinding up a steep wall at 2.4 mph with >= 75W or >= 3.0% grade -> visible!
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=2.4, rolling_power_w=135.0, grade_pct=1.0) is True
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=2.3, rolling_power_w=0.0, grade_pct=5.2) is True
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=2.3, rolling_power_w=0.0, grade_pct=-3.5) is True
+
+    # Normal riding >= 4.0 mph -> visible!
+    assert should_show_telemetry_hud("VIDEO_001.MP4", rolling_speed_mph=4.0, rolling_power_w=0.0, grade_pct=0.0) is True
+
+    #Hiking activity preserves its 0.8 mph threshold
+    assert should_show_telemetry_hud("IMG_002.MOV", rolling_speed_mph=1.4, activity_type="hike_outdoor") is True
+
+    # Verify studio.conf version == 3.1.0 and storyboard/SKILL.md 5-section deduplication
+    root = get_studio_root()
+    conf_raw = json.loads((root / "studio.conf").read_text(encoding="utf-8"))
+    assert conf_raw["version"] == "3.1.0"
+    assert load_config()["version"] == "3.1.0"
+
+    sb_skill = (root / ".agents" / "skills" / "storyboard" / "SKILL.md").read_text(encoding="utf-8")
+    for sec_num in (1, 2, 3, 4, 5):
+        matches = re.findall(rf"-\s*\*\*Section\s+{sec_num}:", sb_skill)
+        assert len(matches) == 1, f"Expected exactly 1 Section {sec_num} bullet in storyboard/SKILL.md, got {len(matches)}"
+
+
+
 
 
 
