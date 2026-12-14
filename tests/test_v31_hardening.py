@@ -1055,6 +1055,26 @@ def test_continuous_roll_subclip_mining_four_anchors_and_monotonic_reverse_angle
     assert handoff["time_rewind_s"] == 0.0
     assert any(a["kind"] == "reverse_angle_intercut" for a in mined["DJI_20261213093100_0007_D.MP4"])
 
+    # Also verify full project_manifest.json dict input + `offline_dialogue_segments` key from real roadtrip/ingest runs
+    manifest_dict = {
+        "media_inventory": [
+            {
+                "filename": "DJI_20261213135641_0024_D.MP4",
+                "media_type": "video",
+                "source_device": "DJI_Osmo_Action_5_Pro",
+                "duration_s": 195.06,
+                "offline_dialogue_segments": [
+                    {"start_s": 20.94, "end_s": 36.14, "text": "flexible on DJI mount I have my doubts about it"},
+                ],
+                "editorial": {"max_power_w": 354, "max_power_offset_s": 86.0},
+            }
+        ],
+        "multi_camera_overlaps": [],
+    }
+    mined_manifest = mine_continuous_roll_subclip_anchors(manifest_dict)
+    dji_kinds = {a["kind"] for a in mined_manifest["DJI_20261213135641_0024_D.MP4"]}
+    assert {"whisper_speech_bookmark", "max_power_peak"} <= dji_kinds
+
     # Verify hardware, safety, OsmoAudio & CAMOLO MG-05 rules codified across docs
     root = get_studio_root()
     for rel_doc in ("editing_constitution.md", "GEMINI.md", ".agents/skills/storyboard/SKILL.md"):
@@ -1115,6 +1135,18 @@ def test_scrub_live_video_via_api_remediates_373_and_compacts_title(monkeypatch:
     assert "No. 1" in sent["snippet"]["description"]
     assert len(sent["snippet"]["title"]) <= 65
     assert len(sent["localizations"]["ru"]["title"]) <= 65
+
+    # Verify space-separated leading-hyphen YouTube video IDs (e.g. `-5YtlUmyhbg`) parse cleanly across CLIs
+    from agvs_core.release_pacing import main as rq_main, normalize_cli_leading_hyphen_video_ids
+
+    assert normalize_cli_leading_hyphen_video_ids(["--update-video-id", "-5YtlUmyhbg"]) == ["--update-video-id=-5YtlUmyhbg"]
+    assert normalize_cli_leading_hyphen_video_ids(["--set-privacy", "-5YtlUmyhbg", "public"]) == [
+        "--set-privacy",
+        "ytid:-5YtlUmyhbg",
+        "public",
+    ]
+    assert upload_cli_main(["--update-video-id", "-5YtlUmyhbg", "--scrub-live", "--compact-titles"]) == 0
+    assert updates[-1]["body"]["id"] == "-5YtlUmyhbg"
 
 
 

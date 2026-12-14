@@ -1030,7 +1030,7 @@ def detect_multi_camera_overlaps(
 
 
 def mine_continuous_roll_subclip_anchors(
-    media_items: list[dict[str, Any]],
+    media_items: list[dict[str, Any]] | dict[str, Any],
     multi_camera_overlaps: Optional[list[dict[str, Any]]] = None,
     transcripts_by_file: Optional[dict[str, list[dict[str, Any]]]] = None,
     min_clip_dur_s: float = 12.0,
@@ -1044,12 +1044,17 @@ def mine_continuous_roll_subclip_anchors(
       (d) Synchronized `multi_camera_overlaps` 180-degree reverse-angle reaction handoffs
           (`src_in_B = src_out_A - offset_b_minus_a_s`, strictly monotonic physical time, zero time-rewinds).
     """
-    overlaps = multi_camera_overlaps or []
+    if isinstance(media_items, dict):
+        overlaps = multi_camera_overlaps if multi_camera_overlaps is not None else (media_items.get("multi_camera_overlaps") or [])
+        items_seq: list[dict[str, Any]] = list(media_items.get("media_inventory") or media_items.get("clips") or [])
+    else:
+        overlaps = multi_camera_overlaps or []
+        items_seq = media_items
     tx_map = {k.lower(): v for k, v in (transcripts_by_file or {}).items()}
-    items_by_name = {str(m.get("filename") or ""): m for m in media_items if m.get("filename")}
+    items_by_name = {str(m.get("filename") or ""): m for m in items_seq if m.get("filename")}
     mined_by_file: dict[str, list[dict[str, Any]]] = {}
 
-    for item in media_items:
+    for item in items_seq:
         if item.get("media_type") != "video" or item.get("exclude_from_timeline"):
             continue
         fname = str(item.get("filename") or "")
@@ -1060,7 +1065,12 @@ def mine_continuous_roll_subclip_anchors(
         anchors: list[dict[str, Any]] = []
 
         # (a) whisper-cli live speech / spoken "voice-bookmark" windows
-        raw_segs = tx_map.get(fname.lower()) or item.get("transcript_segments") or []
+        raw_segs = (
+            tx_map.get(fname.lower())
+            or item.get("transcript_segments")
+            or item.get("offline_dialogue_segments")
+            or []
+        )
         for seg in raw_segs:
             if not isinstance(seg, dict):
                 continue

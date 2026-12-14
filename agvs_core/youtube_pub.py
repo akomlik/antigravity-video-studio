@@ -30,6 +30,7 @@ from agvs_core.release_pacing import (
     check_public_release_cadence,
     extract_video_id,
     hydrate_public_release_ledger,
+    normalize_cli_leading_hyphen_video_ids,
     record_public_release,
 )
 from agvs_core.schemas.publishing import (
@@ -2290,7 +2291,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     p.add_argument("--force-immediate-public", action="store_true", help="Explicitly bypass ReleaseCadenceChallengeError spacing challenges after human confirmation")
     p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
-    args = p.parse_args(argv)
+    args = p.parse_args(normalize_cli_leading_hyphen_video_ids(argv))
 
     if args.update_video_id and args.scrub_live and not args.metadata:
         scrub_live_video_via_api(
@@ -2322,7 +2323,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         )
 
     if args.set_privacy:
-        target_vid, target_priv = args.set_privacy[0].strip(), args.set_privacy[1].strip().lower()
+        target_vid, target_priv = args.set_privacy[0].strip().removeprefix("ytid:"), args.set_privacy[1].strip().lower()
         if target_priv not in ("public", "unlisted", "private"):
             raise ValueError(f"Invalid privacy status: {target_priv!r}")
         target_lang = prim_lang

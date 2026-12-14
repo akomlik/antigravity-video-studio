@@ -604,6 +604,41 @@ def run_due_release_queue(
     }
 
 
+_LEADING_HYPHEN_VID_VALUE_FLAGS = frozenset(
+    {"--update-video-id", "--reuse-en-id", "--delete-old-editions", "--video-id", "--register-url"}
+)
+
+
+def normalize_cli_leading_hyphen_video_ids(argv: list[str] | None) -> list[str]:
+    """
+    Prevent Python `argparse` from misinterpreting 11-char Base64url YouTube video IDs that begin
+    with a hyphen (e.g. `-5YtlUmyhbg`) as unknown CLI option flags across single-arg flags and
+    `--set-privacy <VIDEO_ID> <PRIVACY>`.
+    """
+    import sys as _sys
+
+    raw = list(_sys.argv[1:] if argv is None else argv)
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok in _LEADING_HYPHEN_VID_VALUE_FLAGS and (i + 1) < len(raw):
+            nxt = raw[i + 1]
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
+                out.append(f"{tok}={nxt}")
+                i += 2
+                continue
+        elif tok == "--set-privacy" and (i + 2) < len(raw):
+            nxt = raw[i + 1]
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
+                out.extend([tok, f"ytid:{nxt}", raw[i + 2]])
+                i += 3
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="agvs-release-queue",
@@ -621,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force-immediate-public", action="store_true", help="Explicitly override cadence spacing challenges during 'run'")
     ap.add_argument("--queue-file", help="Override path to release_queue.json")
     ap.add_argument("--ledger-file", help="Override path to public_release_ledger.json")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(normalize_cli_leading_hyphen_video_ids(argv))
 
     q_path = Path(args.queue_file).expanduser().resolve() if args.queue_file else None
     l_path = Path(args.ledger_file).expanduser().resolve() if args.ledger_file else None
