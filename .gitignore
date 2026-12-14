@@ -1,5 +1,8 @@
-# System & IDE
+# System, Google Drive Pointers & IDE
 .DS_Store
+*.gdoc
+*.gsheet
+*.gslides
 .idea/
 .vscode/
 __pycache__/
