@@ -29,6 +29,7 @@ from agvs_core.youtube_pub import (
     metadata_cli_main,
     sanitize_yt_description,
     sanitize_yt_numeric_hashtags,
+    scrub_live_video_via_api,
     upload_cli_main,
 )
 
@@ -92,6 +93,97 @@ def test_yt_description_sanitizer_eliminates_numeric_pound_hashtags() -> None:
     assert "#CVLink" in cleaned
     assert sanitize_yt_numeric_hashtags("Attempt #1 at summit") == "Attempt No. 1 at summit"
     assert "373" not in redact_private_residence_pii("Welcome back to Casa de Oro #373!")
+    assert (
+        redact_private_residence_pii("подъём W Panorama Hill, our Palm Springs base №373, The Willows Historic Inn")
+        == "подъём W Panorama Hill, our Palm Springs base, The Willows Historic Inn"
+    )
+    assert (
+        redact_private_residence_pii("And there's our place, unit 373, our car parked outside.")
+        == "And there's our place, our car parked outside."
+    )
+    assert (
+        redact_private_residence_pii("А вот и наш дом, 373-й. Машина стоит наша.")
+        == "А вот и наш дом. Машина стоит наша."
+    )
+    assert (
+        redact_private_residence_pii("А ось і наш дім, 373-й, наша машина стоїть.")
+        == "А ось і наш дім, наша машина стоїть."
+    )
+
+
+def test_scrub_live_video_via_api_scrubs_descriptions_and_standard_captions() -> None:
+    calls: dict[str, list] = {"video_updates": [], "updated_caps": []}
+
+    class _Req:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class _FakeVideos:
+        def list(self, **_kw):
+            return _Req(
+                lambda: {
+                    "items": [
+                        {
+                            "id": "SnamsoPyXKk",
+                            "snippet": {
+                                "title": "First Ride with DJI Osmo Action 5 Pro & Mic Mini — Palm Springs Sunset Test (Wide vs Standard)",
+                                "description": "подъём W Panorama Hill, our Palm Springs base №373, The Willows Historic Inn",
+                                "tags": ["Palm Springs", "Casa de Oro #373"],
+                            },
+                            "localizations": {
+                                "uk": {
+                                    "title": "Перший тест DJI Osmo Action 5 Pro та Mic Mini — захід сонця в Палм-Спрінгс",
+                                    "description": "підйом W Panorama Hill, our Palm Springs base №373, The Willows",
+                                }
+                            },
+                        }
+                    ]
+                }
+            )
+
+        def update(self, **kw):
+            return _Req(lambda: calls["video_updates"].append(kw) or kw["body"])
+
+    class _FakeCaptions:
+        def list(self, **_kw):
+            return _Req(
+                lambda: {
+                    "items": [
+                        {"id": "cap_en", "snippet": {"language": "en", "name": "English", "trackKind": "standard"}},
+                        {"id": "cap_ru", "snippet": {"language": "ru", "name": "Русский", "trackKind": "standard"}},
+                        {"id": "cap_asr", "snippet": {"language": "ru", "name": "", "trackKind": "asr"}},
+                    ]
+                }
+            )
+
+        def download(self, *, id: str, **_kw):
+            payloads = {
+                "cap_en": b"1\n00:01:45,000 --> 00:01:49,000\nAnd there's our place, unit 373, our car parked outside.\n",
+                "cap_ru": "1\n00:01:45,000 --> 00:01:49,000\nА вот и наш дом, 373-й. Машина стоит наша.\n".encode("utf-8"),
+            }
+            return _Req(lambda: payloads[id])
+
+        def update(self, *, body, media_body, **_kw):
+            srt_content = Path(media_body._filename).read_text(encoding="utf-8")
+            return _Req(lambda: calls["updated_caps"].append((body["id"], body["snippet"]["language"], srt_content)))
+
+    class _FakeYT:
+        def videos(self):
+            return _FakeVideos()
+
+        def captions(self):
+            return _FakeCaptions()
+
+    res = scrub_live_video_via_api("SnamsoPyXKk", youtube=_FakeYT(), compact_titles=True)
+    assert len(res["snippet"]["title"]) <= 65
+    assert "373" not in res["snippet"]["description"]
+    assert "373" not in res["localizations"]["uk"]["description"]
+    assert [c[0] for c in calls["updated_caps"]] == ["cap_en", "cap_ru"]
+    for _cid, _lang, srt_txt in calls["updated_caps"]:
+        assert "373" not in srt_txt
 
 
 def test_pii_preflight_fires_in_timeline_metadata_and_upload(tmp_path: Path) -> None:

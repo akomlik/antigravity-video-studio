@@ -684,7 +684,7 @@ def get_epidemic_sound_api_key() -> Optional[str]:
 # strictly blocked; general neighborhoods & public streets are allowed.)
 # ---------------------------------------------------------------------------
 PRIVATE_RESIDENCE_UNIT_RE: re.Pattern[str] = re.compile(
-    r"(?i)(?:(?:#|№)\s*373\b|\b(?:casa\s+de\s+oro\s*(?:#|№)?\s*\d+\b)|\b(?:apt|apartment|unit|suite|ste|condo)\.?\s*(?:#|№)?\s*\d+\b)"
+    r"(?i)(?:(?:#|№)\s*373\b|\b373-(?:й|го|му|ім|им|я|а)\b|\b(?:casa\s+de\s+oro\s*(?:#|№)?\s*\d+\b)|\b(?:apt|apartment|unit|suite|ste|condo|квартира|кв|юнит|юніт|номер)\.?\s*(?:#|№)?\s*\d+\b)"
 )
 
 PRIVATE_RESIDENCE_PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -692,7 +692,7 @@ PRIVATE_RESIDENCE_PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bcasa\s+de\s+oro\s*(?:#|№)?\s*\d+\b", re.IGNORECASE), "our Palm Springs base"),
     (
         re.compile(
-            r"(?:(?:#|№)\s*373\b|\b(?:apt|apartment|unit|suite|ste|condo)\.?\s*(?:#|№)?\s*\d+\b)",
+            r"(?:(?:#|№)\s*373\b|\b373-(?:й|го|му|ім|им|я|а)\b|\b(?:apt|apartment|unit|suite|ste|condo|квартира|кв|юнит|юніт|номер)\.?\s*(?:#|№)?\s*\d+\b)",
             re.IGNORECASE,
         ),
         "",
@@ -709,6 +709,8 @@ def redact_private_residence_pii(text: str) -> str:
         out = pat.sub(repl, out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r" +([,.;:)!?])", r"\1", out)
+    out = re.sub(r",(\s*,)+", ",", out)
+    out = re.sub(r",\s*([.;:!?])", r"\1", out)
     return out.strip() if text == text.strip() else out
 
 

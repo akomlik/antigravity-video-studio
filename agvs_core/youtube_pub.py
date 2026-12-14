@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from typing import Any
 from agvs_core.config import (
     assert_no_private_residence_pii,
     find_binary,
+    find_private_residence_pii_leaks,
+    get_cache_dir,
     get_exports_dir,
     get_studio_root,
     redact_private_residence_pii,
@@ -1582,6 +1585,24 @@ def _assert_youtube_metadata_pii_preflight(meta: dict[str, Any], context: str = 
     )
 
 
+def _compact_metadata_titles_in_place(meta: dict[str, Any]) -> None:
+    from agvs_core.strava_intel import clean_strava_title_from_video_title
+
+    if isinstance(meta.get("title"), str):
+        meta["title"] = compact_mobile_video_title(meta["title"])
+    for k_t in ("title_ua", "title_ru", "title_es"):
+        if isinstance(meta.get(k_t), str) and meta[k_t].strip():
+            meta[k_t] = compact_mobile_video_title(meta[k_t])
+    for loc_v in (meta.get("localizations") or {}).values():
+        if isinstance(loc_v, dict) and isinstance(loc_v.get("title"), str):
+            loc_v["title"] = compact_mobile_video_title(loc_v["title"])
+    fb_strava = ((meta.get("facebook_promo") or {}).get("strava")) if isinstance(meta.get("facebook_promo"), dict) else None
+    if isinstance(fb_strava, dict) and isinstance(fb_strava.get("ride_title"), str) and fb_strava["ride_title"].strip():
+        fb_strava["ride_title"] = clean_strava_title_from_video_title(fb_strava["ride_title"])
+    if isinstance(meta.get("strava_synced_title"), str) and meta["strava_synced_title"].strip():
+        meta["strava_synced_title"] = clean_strava_title_from_video_title(meta["strava_synced_title"])
+
+
 def update_existing_video_via_api(
     meta_path: Path,
     vid_id: str,
@@ -1590,17 +1611,11 @@ def update_existing_video_via_api(
     youtube: Any | None = None,
     allow_long_title: bool = False,
     compact_titles: bool = False,
+    skip_thumbnail: bool = False,
 ) -> None:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if compact_titles:
-        if isinstance(meta.get("title"), str):
-            meta["title"] = compact_mobile_video_title(meta["title"])
-        for k_t in ("title_ua", "title_ru", "title_es"):
-            if isinstance(meta.get(k_t), str) and meta[k_t].strip():
-                meta[k_t] = compact_mobile_video_title(meta[k_t])
-        for loc_v in (meta.get("localizations") or {}).values():
-            if isinstance(loc_v, dict) and isinstance(loc_v.get("title"), str):
-                loc_v["title"] = compact_mobile_video_title(loc_v["title"])
+        _compact_metadata_titles_in_place(meta)
     ctx = f"{meta_path.parent.name}/youtube_metadata.json"
     _assert_youtube_metadata_pii_preflight(meta, context=ctx)
     _assert_youtube_storytelling_and_title_preflight(
@@ -1642,7 +1657,7 @@ def update_existing_video_via_api(
         parts.append("recordingDetails")
 
     youtube.videos().update(part=",".join(parts), body=body).execute()
-    thumb_rel = meta.get("thumbnail_file")
+    thumb_rel = None if skip_thumbnail else meta.get("thumbnail_file")
     if thumb_rel:
         thumb_p = Path(thumb_rel) if Path(thumb_rel).is_absolute() else (meta_path.parent / thumb_rel)
         if thumb_p.exists():
@@ -2181,7 +2196,77 @@ def scrub_live_video_via_api(
         body["recordingDetails"] = item["recordingDetails"]
         parts.append("recordingDetails")
     yt.videos().update(part=",".join(parts), body=body).execute()
-    print(f"✅ Scrubbed & updated live YouTube video {vid_id} (https://youtu.be/{vid_id})")
+
+    # Also scrub any non-ASR uploaded `.srt` caption tracks on `vid_id` that leak residence PII / unit numbers.
+    # Always use atomic `captions().update` (never `delete` + `insert`) and persist a local `.srt` backup first
+    # so YouTube API quota exhaustion never drops a live subtitle track.
+    scrubbed_caption_langs: list[str] = []
+    try:
+        cap_items = yt.captions().list(part="snippet", videoId=vid_id).execute().get("items", [])
+    except Exception as cap_list_exc:
+        if "quotaExceeded" in str(cap_list_exc):
+            print(f"⚠️  YouTube daily quota reached before caption scan on {vid_id}; video snippet/localizations are already scrubbed.")
+        cap_items = []
+    backup_dir = get_cache_dir() / "caption_scrub_backups"
+    for cap in cap_items:
+        cap_snip = cap.get("snippet") or {}
+        if str(cap_snip.get("trackKind") or "").strip().lower() == "asr":
+            continue
+        cid = cap.get("id")
+        if not cid:
+            continue
+        try:
+            raw_srt = yt.captions().download(id=cid, tfmt="srt").execute()
+        except Exception as dl_exc:
+            if "quotaExceeded" in str(dl_exc):
+                print(f"⚠️  YouTube daily quota reached during caption download on {vid_id}; re-run --scrub-live after midnight PT reset.")
+                break
+            continue
+        srt_text = raw_srt.decode("utf-8", errors="replace") if isinstance(raw_srt, (bytes, bytearray)) else str(raw_srt)
+        if not find_private_residence_pii_leaks(srt_text):
+            continue
+        cleaned_srt = redact_private_residence_pii(srt_text)
+        assert_no_private_residence_pii(cleaned_srt, context=f"{ctx}:caption[{cap_snip.get('language')}]")
+        lang_code = str(cap_snip.get("language", "en"))
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            (backup_dir / f"{vid_id}.{lang_code}.scrubbed.srt").write_text(cleaned_srt, encoding="utf-8")
+        except Exception:
+            pass
+        from googleapiclient.http import MediaFileUpload
+
+        tmp_fd, tmp_srt = tempfile.mkstemp(prefix=f"scrub_{vid_id}_", suffix=".srt")
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_srt)
+        try:
+            tmp_path.write_text(cleaned_srt, encoding="utf-8")
+            yt.captions().update(
+                part="snippet",
+                body={
+                    "id": cid,
+                    "snippet": {
+                        "videoId": vid_id,
+                        "language": lang_code,
+                        "name": cap_snip.get("name", ""),
+                        "isDraft": bool(cap_snip.get("isDraft", False)),
+                    },
+                },
+                media_body=MediaFileUpload(str(tmp_path), mimetype="application/x-subrip"),
+            ).execute()
+            scrubbed_caption_langs.append(lang_code)
+        except Exception as upd_exc:
+            if "quotaExceeded" in str(upd_exc):
+                print(
+                    f"⚠️  YouTube daily quota reached before updating {lang_code} caption on {vid_id} "
+                    f"(backup saved at {backup_dir / f'{vid_id}.{lang_code}.scrubbed.srt'}; re-run after midnight PT)."
+                )
+                break
+            raise
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    cap_note = f" + captions {scrubbed_caption_langs}" if scrubbed_caption_langs else ""
+    print(f"✅ Scrubbed & updated live YouTube video {vid_id}{cap_note} (https://youtu.be/{vid_id})")
     return body
 
 
@@ -2198,6 +2283,8 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--scrub-live", action="store_true", help="Fetch live YouTube snippet/localizations for --update-video-id, scrub PII/#373 hashtags, and update in-place")
     p.add_argument("--compact-titles", action="store_true", help="Auto-compact primary and localized titles to <= 65 chars during --update-video-id")
     p.add_argument("--skip-playlists", action="store_true")
+    p.add_argument("--skip-captions", action="store_true", help="Skip caption list/sync during --update-video-id to conserve YouTube API quota")
+    p.add_argument("--skip-thumbnail", action="store_true", help="Skip thumbnail re-upload during --update-video-id to conserve YouTube API quota")
     p.add_argument("--register-url")
     p.add_argument("--force-reupload", action="store_true", help="Force videos.insert even if published_video_id already exists")
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
@@ -2218,14 +2305,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     meta_path = Path(args.metadata).expanduser().resolve()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if args.compact_titles and args.update_video_id:
-        if isinstance(meta.get("title"), str):
-            meta["title"] = compact_mobile_video_title(meta["title"])
-        for k_t in ("title_ua", "title_ru", "title_es"):
-            if isinstance(meta.get(k_t), str) and meta[k_t].strip():
-                meta[k_t] = compact_mobile_video_title(meta[k_t])
-        for loc_v in (meta.get("localizations") or {}).values():
-            if isinstance(loc_v, dict) and isinstance(loc_v.get("title"), str):
-                loc_v["title"] = compact_mobile_video_title(loc_v["title"])
+        _compact_metadata_titles_in_place(meta)
     release_tier = _normalize_release_tier_metadata(meta)
     proj_name = str(meta.get("project_name") or meta_path.parent.name)
     prim_lang = str(meta.get("default_language") or meta.get("primary_language") or "en")
@@ -2289,8 +2369,10 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             meta_path,
             args.update_video_id,
             args.skip_playlists,
+            skip_captions=args.skip_captions,
             allow_long_title=args.allow_long_title,
             compact_titles=args.compact_titles,
+            skip_thumbnail=args.skip_thumbnail,
         )
         yt_url = f"https://www.youtube.com/watch?v={args.update_video_id}"
         meta["published_youtube_url"] = yt_url
