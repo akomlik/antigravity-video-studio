@@ -268,3 +268,14 @@ def test_fcproj_v19_vector_graphics_and_3cam_luts_headless_render(tmp_path: Path
             sub_max_r = max(im.getpixel((x, 1015))[0] for x in range(700, 1200, 15))
             assert badge_max_r > bg_px[0] + 150, f"Expected Warm Parchment badge on top-left, got max_r={badge_max_r} vs bg {bg_px}"
             assert sub_max_r > bg_px[0] + 150, f"Expected Warm Parchment V3 subtitle at bottom-center, got max_r={sub_max_r} vs bg {bg_px}"
+
+
+def test_min_rotation_cover_scale_pct_180_and_small_tilt() -> None:
+    from agvs_core.timeline_builder import min_rotation_cover_scale_pct
+
+    assert min_rotation_cover_scale_pct(0.0) == 100.0
+    assert min_rotation_cover_scale_pct(180.0) == 100.0
+    assert min_rotation_cover_scale_pct(-180.0) == 100.0
+    assert min_rotation_cover_scale_pct(360.0) == 100.0
+    tilt_scale = min_rotation_cover_scale_pct(-2.5)
+    assert 105.0 < tilt_scale < 112.0

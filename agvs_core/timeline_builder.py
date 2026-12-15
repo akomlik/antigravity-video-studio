@@ -501,10 +501,12 @@ def make_bgm_ducking_effects(
 def min_rotation_cover_scale_pct(rotation_deg: float, aspect_w_over_h: float = 16.0 / 9.0) -> float:
     """Minimum uniform scale (%) required so rotating an aspect-matched frame by `rotation_deg` leaves zero black corners."""
     rad = abs(math.radians(float(rotation_deg or 0.0)))
-    if rad < 1e-6:
+    sin_r = abs(math.sin(rad))
+    if sin_r < 1e-6:
         return 100.0
+    cos_r = abs(math.cos(rad))
     ratio = max(float(aspect_w_over_h), 1.0 / max(1e-6, float(aspect_w_over_h)))
-    return round((math.cos(rad) + ratio * math.sin(rad)) * 100.0 + 0.6, 2)
+    return round((cos_r + ratio * sin_r) * 100.0 + 0.6, 2)
 
 
 def make_static_motion(
