@@ -279,3 +279,65 @@ def test_min_rotation_cover_scale_pct_180_and_small_tilt() -> None:
     assert min_rotation_cover_scale_pct(360.0) == 100.0
     tilt_scale = min_rotation_cover_scale_pct(-2.5)
     assert 105.0 < tilt_scale < 112.0
+
+
+def test_vector_card_layout_guard_and_scene_equalization(tmp_path: Path) -> None:
+    from agvs_core.camera_color_match import compute_per_cut_scene_equalization
+    from agvs_core.filmcraft_graphics import (
+        assert_vector_graphic_layout_integrity,
+        build_vector_badge_layers,
+    )
+
+    # Modern action-cam flashback keeps dji_action5_10bit (no dark vintage vignette) unless flashback_grade="vintage"
+    assert detect_camera_color_profile("DJI_20261212142632_0014_D.MP4", cut={"is_flashback": True}) == "dji_action5_10bit"
+    assert (
+        detect_camera_color_profile(
+            "DJI_20261212142632_0014_D.MP4",
+            cut={"is_flashback": True, "flashback_grade": "vintage"},
+        )
+        == "vintage_flashback"
+    )
+
+    # Valid badges pass layout integrity (both standard and Era-Pill flashback)
+    layers_std = build_vector_badge_layers(
+        title="REAR MOUNT · HB -> ULTRA-WIDE",
+        subtitle="DJI Action 5 Pro + Flexible Mount · 2021 Trek Émonda SLR 9",
+    )
+    assert_vector_graphic_layout_integrity(layers_std, "Card #1")
+
+    layers_pill = build_vector_badge_layers(
+        title="Riding This Exact Whitewater Levee With Nina",
+        subtitle="Where the Desert Ravens First Teased a Low-Altitude Race",
+        pill_text="DEC 12, 2026 · 48 HOURS EARLIER",
+        position="bottom_left",
+        accent="amber",
+    )
+    assert_vector_graphic_layout_integrity(layers_pill, "Flashback Card")
+
+    # Regression guard: setting box_width=0.0 on Title switches to Point-Text baseline mode and must raise ValueError!
+    broken_layers = json.loads(json.dumps(layers_std))
+    for lyr in broken_layers:
+        if lyr.get("effect") == "graphic_text" and lyr["params"]["name"]["value"]["Text"] == "Title":
+            lyr["params"]["box_width"]["value"]["Float"] = 0.0
+            break
+    with pytest.raises(ValueError, match="VECTOR-CARD-GUARD"):
+        assert_vector_graphic_layout_integrity(broken_layers, "Broken Point-Text Card")
+
+    # Per-cut scene equalization lifts dark cuts toward sequence median exposure
+    dark_img = tmp_path / "IMG_1001.jpg"
+    mid_img = tmp_path / "IMG_1002.jpg"
+    bright_img = tmp_path / "IMG_1003.jpg"
+    Image.new("RGB", (320, 180), (42, 44, 48)).save(dark_img)
+    Image.new("RGB", (320, 180), (112, 114, 118)).save(mid_img)
+    Image.new("RGB", (320, 180), (118, 120, 124)).save(bright_img)
+    eq = compute_per_cut_scene_equalization(
+        cuts_spec=[
+            {"cut_num": 1, "source": dark_img.name, "is_still": True, "dur": 4.0},
+            {"cut_num": 2, "source": mid_img.name, "is_still": True, "dur": 4.0},
+            {"cut_num": 3, "source": bright_img.name, "is_still": True, "dur": 4.0},
+        ],
+        cuts_resolved_paths={1: dark_img, 2: mid_img, 3: bright_img},
+        cache_file=tmp_path / ".luma_cache.json",
+    )
+    assert eq[1]["exposure_delta"] > 0.25
+    assert eq[1]["shadows_delta"] > 5.0

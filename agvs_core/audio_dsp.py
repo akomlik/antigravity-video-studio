@@ -678,27 +678,41 @@ def prepare_paced_voiceovers(
     return resolved_by_lang
 
 
-def _auto_extend_clipped_speech_tail(src_path: Path, src_in: float, dur: float, max_overhang_s: float = 1.6) -> float:
-    """
-    If `src_in + dur` lands mid-word (active 240–3600 Hz speech energy right across the cut),
-    automatically extend `stem_dur` forward to the next quiet silence valley (up to `+max_overhang_s`)
-    so human sentences finish naturally as an L-cut overhang instead of chopping mid-phrase.
+def _auto_extend_clipped_speech_tail(
+    src_path: Path,
+    src_in: float,
+    dur: float,
+    max_overhang_s: float = 3.6,
+) -> float:
+    """Detect mid-word or mid-sentence cutoffs via sample-accurate speech-band RMS and auto-extend `dur` to a silence valley.
+
+    Uses `-vn` + post-input `atrim` (NEVER video-keyframe-snapped `-ss` before `-i`, which drifts 1-7s on HEVC GOPs!)
+    and scans up to `+max_overhang_s` past `src_in + dur` against the clip's adaptive noise floor so trailing words
+    after a brief breath pause (e.g. `"headwind makes it feel... harder!"`) are never chopped mid-thought.
     """
     import array as _array
 
     if not src_path.exists() or dur <= 0.1:
         return dur
     ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
-    probe_start = max(0.0, src_in + dur - 0.16)
-    probe_span = (src_in + dur - probe_start) + max_overhang_s
+    probe_pre_s = min(src_in + dur, 2.0)
+    probe_start = max(0.0, src_in + dur - probe_pre_s)
+    probe_span = (src_in + dur - probe_start) + max_overhang_s + 0.5
     res = subprocess.run(
         [
             ffmpeg_bin,
-            "-ss", f"{probe_start:.3f}",
-            "-t", f"{probe_span:.3f}",
-            "-i", str(src_path),
-            "-af", "highpass=f=240,lowpass=f=3600",
-            "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+            "-vn",
+            "-i",
+            str(src_path),
+            "-af",
+            f"atrim=start={probe_start:.3f}:duration={probe_span:.3f},asetpts=PTS-STARTPTS,highpass=f=240,lowpass=f=3600",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
         ],
         capture_output=True,
         check=False,
@@ -710,37 +724,143 @@ def _auto_extend_clipped_speech_tail(src_path: Path, src_in: float, dur: float, 
     sr = 16000
     cut_rel_idx = int(round((src_in + dur - probe_start) * sr))
     win = 1600  # 100 ms window
+    step = 800  # 50 ms step
     if cut_rel_idx + win > len(samples):
         return dur
 
-    # Measure speech RMS right across the requested cut boundary [-80ms .. +80ms]
-    b0 = max(0, cut_rel_idx - win // 2)
-    b1 = min(len(samples), b0 + win)
-    boundary_chunk = samples[b0:b1]
-    if not boundary_chunk:
-        return dur
-    boundary_rms = math.sqrt(sum(int(x) * int(x) for x in boundary_chunk) / float(len(boundary_chunk)))
-    if boundary_rms < 760.0:
+    rms_track: list[tuple[int, float]] = []
+    for idx in range(0, len(samples) - win + 1, step):
+        c = samples[idx : idx + win]
+        rms_v = math.sqrt(sum(int(x) * int(x) for x in c) / float(win))
+        rms_track.append((idx, rms_v))
+    if not rms_track:
         return dur
 
-    # Speech is still active across the cut! Scan forward in 80 ms steps for the next quiet valley
-    step = 1280  # 80 ms
-    for idx in range(cut_rel_idx, len(samples) - win + 1, step):
-        c = samples[idx : idx + win]
-        rms = math.sqrt(sum(int(x) * int(x) for x in c) / float(win))
-        if rms < 520.0:
-            ext_s = ((idx + win) / float(sr)) - (src_in + dur - probe_start) + 0.12
-            new_dur = round(dur + min(max_overhang_s, max(0.0, ext_s)), 3)
-            print(
-                f"  [SPEECH-GUARD] Extended '{src_path.name}' dialogue stem {dur:.2f}s -> {new_dur:.2f}s "
-                f"(+{new_dur - dur:.2f}s L-cut tail) to prevent mid-sentence cutoff."
-            )
-            return new_dur
+    sorted_rms = sorted(r for _, r in rms_track)
+    noise_floor = max(120.0, sorted_rms[max(0, int(len(sorted_rms) * 0.20))])
+    active_thresh = max(480.0, noise_floor * 2.35)
+    quiet_thresh = max(360.0, noise_floor * 1.65)
+
+    # Check if speech is active right across `[-0.18s .. +0.55s]` around the cut point
+    near_lo = max(0, cut_rel_idx - int(0.18 * sr))
+    near_hi = min(len(samples), cut_rel_idx + int(0.55 * sr))
+    near_active = any(r >= active_thresh for idx, r in rms_track if near_lo <= idx <= near_hi)
+    if not near_active:
+        return dur
+
+    # Scan forward from `cut_rel_idx` until we observe >= 0.45s (9 consecutive 50ms windows) of continuous quiet valley
+    quiet_need = 9
+    consec_quiet = 0
+    valley_start_idx: int | None = None
+    for idx, r in rms_track:
+        if idx < cut_rel_idx:
+            continue
+        if (idx - cut_rel_idx) / float(sr) > max_overhang_s:
+            break
+        if r <= quiet_thresh:
+            if consec_quiet == 0:
+                valley_start_idx = idx
+            consec_quiet += 1
+            if consec_quiet >= quiet_need and valley_start_idx is not None:
+                ext_s = ((valley_start_idx + win) / float(sr)) - (src_in + dur - probe_start) + 0.22
+                new_dur = round(dur + min(max_overhang_s, max(0.0, ext_s)), 3)
+                if new_dur > dur + 0.08:
+                    print(
+                        f"  [SPEECH-GUARD] Extended '{src_path.name}' dialogue stem {dur:.2f}s -> {new_dur:.2f}s "
+                        f"(+{new_dur - dur:.2f}s L-cut tail) to prevent mid-sentence cutoff."
+                    )
+                    return new_dur
+                return dur
+        else:
+            consec_quiet = 0
+            valley_start_idx = None
     return dur
 
 
+def _audit_speech_head_and_modulation(
+    src_path: Path,
+    src_in: float,
+    dur: float,
+    cut_num: int | str = "?",
+    stem_file: str = "",
+) -> None:
+    """Audit `boosted_dialogs` start boundary (`src_in`) and speech modulation crest using `-vn` + post-input `atrim`.
+
+    Catches two silent editorial glitches at build time:
+    1. Clipped sentence head: `src_in > 0.15s` starts directly inside active speech without a >= 0.15s pre-roll silence valley.
+    2. Wind-only / unmodulated stem: 90th-to-20th percentile speech-band RMS ratio < 1.45x (e.g., boosting pure wind noise on a silent cutaway).
+    """
+    import array as _array
+
+    if not src_path.exists() or dur <= 0.25:
+        return
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    pre_s = min(src_in, 1.5)
+    probe_start = max(0.0, src_in - pre_s)
+    probe_span = (src_in - probe_start) + min(dur, 12.0)
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-vn",
+            "-i",
+            str(src_path),
+            "-af",
+            f"atrim=start={probe_start:.3f}:duration={probe_span:.3f},asetpts=PTS-STARTPTS,highpass=f=240,lowpass=f=3600",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or len(res.stdout) < 4000:
+        return
+    samples = _array.array("h", res.stdout)
+    sr = 16000
+    win = 1600  # 100 ms
+    step = 800  # 50 ms
+    head_rel_idx = int(round((src_in - probe_start) * sr))
+    rms_track: list[tuple[int, float]] = []
+    for idx in range(0, len(samples) - win + 1, step):
+        c = samples[idx : idx + win]
+        rms_v = math.sqrt(sum(int(x) * int(x) for x in c) / float(win))
+        rms_track.append((idx, rms_v))
+    if len(rms_track) < 5:
+        return
+
+    in_stem = [r for idx, r in rms_track if idx >= head_rel_idx]
+    all_sorted = sorted(r for _, r in rms_track)
+    noise_floor = max(120.0, all_sorted[max(0, int(len(all_sorted) * 0.20))])
+    active_thresh = max(480.0, noise_floor * 2.35)
+
+    if len(in_stem) >= 6:
+        s_in = sorted(in_stem)
+        p20 = max(80.0, s_in[int(len(s_in) * 0.20)])
+        p90 = s_in[min(len(s_in) - 1, int(len(s_in) * 0.90))]
+        if (p90 / p20) < 1.42 and p90 < 900.0:
+            print(
+                f"  [SPEECH-AUDIT WARNING] Cut {cut_num} ('{stem_file}') has flat speech-band dynamics "
+                f"(p90/p20={p90 / p20:.2f}x) — check for wind-only or speech-free stem ducking BGM!"
+            )
+
+    if src_in > 0.20 and head_rel_idx >= int(0.20 * sr):
+        # Flag if speech energy is continuously active right across `[src_in - 0.15s .. src_in + 0.10s]`
+        pre_lo = max(0, head_rel_idx - int(0.20 * sr))
+        post_hi = min(len(samples), head_rel_idx + int(0.10 * sr))
+        boundary_vals = [r for idx, r in rms_track if pre_lo <= idx <= post_hi]
+        if boundary_vals and min(boundary_vals) >= active_thresh:
+            print(
+                f"  [SPEECH-AUDIT WARNING] Cut {cut_num} ('{stem_file}') starts inside active speech at "
+                f"src_in={src_in:.2f}s (no pre-roll silence valley — verify sentence head is not clipped!)."
+            )
+
+
 def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs: list[dict[str, Any]]) -> None:
-    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS with mid-sentence cutoff protection."""
+    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS with head & tail cutoff protection."""
     if not boosted_dialogs:
         return
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
@@ -757,17 +877,27 @@ def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs:
         dst = proj_dir / bd["stem_file"]
         src_in = float(bd.get("src_in", 0.0))
         requested_dur = float(bd.get("stem_dur", bd["dur"]))
+        if bd.get("protect_speech_head", True):
+            _audit_speech_head_and_modulation(
+                src,
+                src_in,
+                requested_dur,
+                cut_num=bd.get("cut_num", "?"),
+                stem_file=str(bd.get("stem_file", "")),
+            )
         dur = (
             _auto_extend_clipped_speech_tail(src, src_in, requested_dur)
             if "stem_dur" not in bd and bd.get("protect_speech_tail", True)
             else requested_dur
         )
         bd["_effective_stem_dur"] = dur
-        af = bd.get("filter", default_af)
+        raw_af = str(bd.get("filter") or default_af)
+        # Strip any hardcoded early `afade=t=out:...` inside custom filters so `_effective_stem_dur` is never muted early!
+        clean_af = re.sub(r",?\bafade=t=out:[^,]+", "", raw_af).strip(",")
         fout_st = max(0.0, dur - 0.025)
         chain = (
             f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.025,{af}"
+            f"afade=t=in:st=0:d=0.015,{clean_af},afade=t=out:st={fout_st:.3f}:d=0.025"
         )
         subprocess.run(
             [

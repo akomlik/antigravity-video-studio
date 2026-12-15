@@ -17,10 +17,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import statistics
+import subprocess
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import get_studio_root
+from PIL import Image
+
+from agvs_core.config import find_binary, get_studio_root
 
 TICKS_PER_SEC = 254016000000
 
@@ -190,7 +194,10 @@ def detect_camera_color_profile(
     if not base or low.startswith(_SKIP_PREFIXES):
         return None
 
-    if cut and cut.get("is_flashback") is True:
+    if cut and (
+        str(cut.get("flashback_grade", "")).strip().lower() == "vintage"
+        or (cut.get("is_flashback") is True and (is_still or cut.get("is_archival") is True))
+    ):
         return "vintage_flashback"
 
     raw_str = str(source_name or "").replace("\\", "/").lower()
@@ -320,10 +327,190 @@ def build_project_lut_entry(profile_key: str, studio_root: Path | None = None) -
     }
 
 
+def _measure_rgb24_luma_sat(rgb_bytes: bytes, w: int, h: int, flip_180: bool = False) -> tuple[float, float]:
+    """Compute glare-resistant foreground-weighted Rec.709 luma (0..1) and midtone chroma saturation (0..1)."""
+    if len(rgb_bytes) < w * h * 3:
+        return 0.43, 0.30
+    fg_lumas: list[float] = []
+    all_lumas: list[float] = []
+    mid_sats: list[float] = []
+    fg_y_start = int(h * 0.32)
+    idx = 0
+    for row in range(h):
+        eff_row = (h - 1 - row) if flip_180 else row
+        for _col in range(w):
+            r = rgb_bytes[idx] / 255.0
+            g = rgb_bytes[idx + 1] / 255.0
+            b = rgb_bytes[idx + 2] / 255.0
+            idx += 3
+            y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            if 0.025 <= y <= 0.93:
+                all_lumas.append(y)
+                if eff_row >= fg_y_start:
+                    fg_lumas.append(y)
+            if 0.10 <= y <= 0.86:
+                cmax = max(r, g, b)
+                cmin = min(r, g, b)
+                if cmax > 0.05:
+                    mid_sats.append((cmax - cmin) / cmax)
+    mean_all = (sum(all_lumas) / len(all_lumas)) if all_lumas else 0.43
+    mean_fg = (sum(fg_lumas) / len(fg_lumas)) if fg_lumas else mean_all
+    scene_luma = 0.65 * mean_fg + 0.35 * mean_all
+    scene_sat = (sum(mid_sats) / len(mid_sats)) if mid_sats else 0.30
+    return round(scene_luma, 4), round(scene_sat, 4)
+
+
+def compute_per_cut_scene_equalization(
+    cuts_spec: list[dict[str, Any]],
+    cuts_resolved_paths: dict[int, Path],
+    cuts_src_in_override: dict[int, float] | None = None,
+    cache_file: Path | None = None,
+    enabled: bool = True,
+) -> dict[int, dict[str, float]]:
+    """Measure per-cut foreground/midtone luminance & saturation and return Metal-GPU `lumetri` equalization trims.
+
+    Equalizes backlit, shaded, or overcast cuts (e.g. riding toward low afternoon sun where camera auto-exposure
+    underexposes the road/subject) to the sequence's median exposure and color richness, while preserving highlight
+    headroom and executing 100% inside FilmCraft's single-pass WGSL `lumetri` shader.
+    """
+    if not enabled or not cuts_spec:
+        return {}
+
+    cache: dict[str, dict[str, float]] = {}
+    if cache_file and cache_file.exists():
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except Exception:
+            cache = {}
+
+    ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+    sw, sh = 160, 90
+    cut_stats: dict[int, tuple[str, float, float]] = {}
+    cache_dirty = False
+
+    for cut in cuts_spec:
+        cnum = int(cut["cut_num"])
+        p = cuts_resolved_paths.get(cnum)
+        is_still = bool(cut.get("is_still", False))
+        src_name = p.name if p else str(cut.get("source", ""))
+        prof = detect_camera_color_profile(src_name, cut=cut, is_still=is_still)
+        if not prof or not p or not p.exists():
+            continue
+
+        src_in = (cuts_src_in_override or {}).get(cnum, float(cut.get("src_in", 0.0) or 0.0))
+        dur = float(cut.get("dur", 4.0) or 4.0)
+        rot_deg = float(cut.get("rotation_deg", 0.0) or 0.0) % 360.0
+        flip_180 = abs(rot_deg - 180.0) < 15.0
+        sample_t = 0.0 if is_still else round(max(0.0, src_in + min(dur * 0.45, max(0.2, dur - 0.2))), 2)
+        try:
+            mtime_ns = p.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        ckey = f"{p.name}:{mtime_ns}:{sample_t:.2f}:{int(flip_180)}"
+
+        if ckey in cache and "luma" in cache[ckey] and "sat" in cache[ckey]:
+            luma_val = float(cache[ckey]["luma"])
+            sat_val = float(cache[ckey]["sat"])
+        else:
+            luma_val, sat_val = 0.43, 0.30
+            try:
+                if is_still:
+                    with Image.open(p) as im:
+                        rgb_im = im.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR)
+                        luma_val, sat_val = _measure_rgb24_luma_sat(rgb_im.tobytes(), sw, sh, flip_180=flip_180)
+                else:
+                    proc = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-v",
+                            "error",
+                            "-ss",
+                            f"{sample_t:.2f}",
+                            "-i",
+                            str(p),
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            f"scale={sw}:{sh}",
+                            "-f",
+                            "rawvideo",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-",
+                        ],
+                        capture_output=True,
+                        timeout=8,
+                    )
+                    if proc.returncode == 0 and len(proc.stdout) >= sw * sh * 3:
+                        luma_val, sat_val = _measure_rgb24_luma_sat(proc.stdout[: sw * sh * 3], sw, sh, flip_180=flip_180)
+            except Exception:
+                pass
+            cache[ckey] = {"luma": luma_val, "sat": sat_val}
+            cache_dirty = True
+
+        cut_stats[cnum] = (prof, luma_val, sat_val)
+
+    if cache_dirty and cache_file:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(cache, indent=2, sort_keys=True), encoding="utf-8")
+        except Exception:
+            pass
+
+    if not cut_stats:
+        return {}
+
+    post_base_lumas: list[float] = []
+    all_sats: list[float] = []
+    for _cnum, (prof, luma_v, sat_v) in cut_stats.items():
+        base_exp = float(CAMERA_PROFILES[prof].get("exposure", 0.0))
+        post_base_lumas.append(luma_v * (2.0 ** (base_exp * 0.42)))
+        all_sats.append(sat_v)
+
+    target_luma = max(0.38, min(0.50, float(statistics.median(post_base_lumas))))
+    target_sat = max(0.22, min(0.44, float(statistics.median(all_sats))))
+
+    trims_by_cut: dict[int, dict[str, float]] = {}
+    cuts_by_num = {int(c["cut_num"]): c for c in cuts_spec}
+    for cnum, (prof, luma_v, sat_v) in cut_stats.items():
+        cut = cuts_by_num.get(cnum, {})
+        base_exp = float(CAMERA_PROFILES[prof].get("exposure", 0.0))
+        eff_y = max(0.08, luma_v * (2.0 ** (base_exp * 0.42)))
+        raw_ev_delta = math.log2(target_luma / eff_y) * 0.95
+        if abs(raw_ev_delta) < 0.045:
+            ev_delta = 0.0
+        else:
+            ev_delta = max(-0.38, min(0.70, raw_ev_delta))
+
+        sh_delta = max(-8.0, min(22.0, ev_delta * 28.0)) if abs(ev_delta) >= 0.045 else 0.0
+        hi_delta = -10.0 if ev_delta > 0.22 else (4.0 if ev_delta < -0.22 else 0.0)
+
+        sat_gap = target_sat - sat_v
+        vib_delta = max(-4.0, min(14.0, sat_gap * 75.0)) if abs(sat_gap) >= 0.025 else 0.0
+        sat_delta = max(-3.0, min(8.0, sat_gap * 42.0)) if abs(sat_gap) >= 0.025 else 0.0
+
+        # Optional manual per-cut fine-tuning offsets in timeline_spec.json
+        ev_delta += float(cut.get("exposure_offset_ev", 0.0) or 0.0)
+        sh_delta += float(cut.get("shadows_offset", 0.0) or 0.0)
+        sat_delta += float(cut.get("saturation_offset", 0.0) or 0.0)
+
+        trims_by_cut[cnum] = {
+            "exposure_delta": round(ev_delta, 3),
+            "shadows_delta": round(sh_delta, 2),
+            "highlights_delta": round(hi_delta, 2),
+            "vibrance_delta": round(vib_delta, 2),
+            "saturation_delta": round(sat_delta, 2),
+        }
+    return trims_by_cut
+
+
 def build_camera_lumetri_effect(
     profile_key: str,
     use_project_lut_ref: bool = False,
     intensity_scale: float = 1.0,
+    scene_trim: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Construct a 100% Metal-GPU-accelerated FilmCraft v0.21.1 `lumetri` effect instance for `profile_key`.
 
@@ -341,6 +528,16 @@ def build_camera_lumetri_effect(
     vignette_on = bool(cfg.get("vignette_on", False))
     vignette_amt = round(float(cfg.get("vignette_amount", 0.0)) * sc, 3)
 
+    trim = scene_trim or {}
+    exp_val = round(float(cfg.get("exposure", 0.0)) * sc + float(trim.get("exposure_delta", 0.0)), 3)
+    sh_val = round(max(-100.0, min(100.0, float(cfg.get("shadows", 0.0)) * sc + float(trim.get("shadows_delta", 0.0)))), 2)
+    hi_val = round(max(-100.0, min(100.0, float(cfg.get("highlights", 0.0)) * sc + float(trim.get("highlights_delta", 0.0)))), 2)
+    vib_val = round(max(-100.0, min(100.0, float(cfg.get("vibrance", 0.0)) * sc + float(trim.get("vibrance_delta", 0.0)))), 2)
+    sat_val = round(
+        max(0.0, min(200.0, 100.0 + (float(cfg.get("saturation", 100.0)) - 100.0) * sc + float(trim.get("saturation_delta", 0.0)))),
+        2,
+    )
+
     return {
         "effect": "lumetri",
         "enabled": True,
@@ -356,12 +553,12 @@ def build_camera_lumetri_effect(
             "curve_red": {"value": {"Curve": [[0.0, 0.0], [1.0, 1.0]]}},
             "curves_hdr_range": {"value": {"Float": 1000.0}},
             "curves_on": {"value": {"Bool": False}},
-            "exposure": {"value": {"Float": round(float(cfg.get("exposure", 0.0)) * sc, 3)}},
+            "exposure": {"value": {"Float": exp_val}},
             "faded_film": {"value": {"Float": round(float(cfg.get("faded_film", 0.0)) * sc, 2)}},
             "hdr_specular": {"value": {"Float": 0.0}},
             "hdr_white": {"value": {"Float": 1000.0}},
             "highlight_tint": {"value": {"Color": [0.5, 0.5, 0.5, 1.0]}},
-            "highlights": {"value": {"Float": round(float(cfg.get("highlights", 0.0)) * sc, 2)}},
+            "highlights": {"value": {"Float": hi_val}},
             "hsl_blur": {"value": {"Float": 0.0}},
             "hsl_denoise": {"value": {"Float": 0.0}},
             "hsl_hue": {"value": {"Float": 0.0}},
@@ -385,13 +582,13 @@ def build_camera_lumetri_effect(
             "look_lut": {"value": {"Text": look_lut_val}},
             "luma_vs_sat": {"value": {"Curve": []}},
             "sat_vs_sat": {"value": {"Curve": []}},
-            "saturation": {"value": {"Float": round(100.0 + (float(cfg.get("saturation", 100.0)) - 100.0) * sc, 2)}},
+            "saturation": {"value": {"Float": sat_val}},
             "shadow_tint": {"value": {"Color": [0.5, 0.5, 0.5, 1.0]}},
-            "shadows": {"value": {"Float": round(float(cfg.get("shadows", 0.0)) * sc, 2)}},
+            "shadows": {"value": {"Float": sh_val}},
             "sharpen": {"value": {"Float": 0.0}},
             "temperature": {"value": {"Float": round(float(cfg.get("temperature", 0.0)) * sc, 2)}},
             "tint": {"value": {"Float": round(float(cfg.get("tint", 0.0)) * sc, 2)}},
-            "vibrance": {"value": {"Float": round(float(cfg.get("vibrance", 0.0)) * sc, 2)}},
+            "vibrance": {"value": {"Float": vib_val}},
             "vignette_amount": {"value": {"Float": vignette_amt}},
             "vignette_feather": {"value": {"Float": 55.0}},
             "vignette_midpoint": {"value": {"Float": 50.0}},

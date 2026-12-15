@@ -12,6 +12,7 @@ and builds batch `graphics.set {"clips": [...]}` commands introduced in FilmCraf
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -330,6 +331,34 @@ def make_graphic_text_layer(
     }
 
 
+def _estimate_inter_text_width_px(text: str, font_px: float, bold: bool = True) -> float:
+    """Upper-bound pixel advance estimate for `Inter` Bold/Medium across ALL-CAPS Latin, Cyrillic, arrows & punctuation.
+
+    Prevents under-sizing `card_w` / `box_w` on uppercase titles (where average glyph advance is ~0.72-0.78em,
+    not 0.54em) so FilmCraft's `graphic_text` layout never wraps a title's final word onto the subtitle row.
+    """
+    if not text:
+        return 0.0
+    wide_chars = set("WMЖШЩЮЫФД@#%&→—")
+    narrow_chars = set("Iil1.,:;'!|·()[]- ")
+    units = 0.0
+    for ch in text:
+        if ch in wide_chars:
+            units += 0.96
+        elif ch in narrow_chars:
+            units += 0.38
+        elif ch.isupper() or ("\u0410" <= ch <= "\u042f") or ch == "Ё":
+            units += 0.75 if bold else 0.70
+        elif "\u0430" <= ch <= "\u044f" or ch == "ё":
+            units += 0.62 if bold else 0.58
+        elif ch.isdigit():
+            units += 0.64
+        else:
+            units += 0.58 if bold else 0.54
+    safety = 1.16 if bold else 1.10
+    return units * float(font_px) * safety
+
+
 def build_vector_badge_layers(
     title: str,
     subtitle: str = "",
@@ -350,24 +379,41 @@ def build_vector_badge_layers(
     clean_pill = _clean_text(pill_text)
     accent_rgba = resolve_accent_srgb(accent)
 
-    title_px = 76.0 if len(clean_title) <= 38 else (66.0 if len(clean_title) <= 50 else 58.0)
-    sub_px = 52.0 if len(clean_sub) <= 58 else 46.0
+    max_raw_card_w = 3240.0
+    pad_horiz = 216.0
+    max_single_line_w = max_raw_card_w - pad_horiz
 
-    est_title_w = len(clean_title) * title_px * 0.54
-    est_sub_w = min(len(clean_sub), 62) * sub_px * 0.50
-    est_pill_w = (len(clean_pill) * 34.0 * 0.58 + 70.0) if clean_pill else 0.0
-    raw_card_w = max(1720.0, min(2860.0, max(est_title_w, est_sub_w, est_pill_w) + 176.0))
+    title_px = 72.0
+    while title_px > 46.0 and _estimate_inter_text_width_px(clean_title, title_px, bold=True) > max_single_line_w:
+        title_px -= 2.0
+
+    sub_px = 50.0 if len(clean_sub) <= 58 else 45.0
+    full_sub_w = _estimate_inter_text_width_px(clean_sub, sub_px, bold=False)
+
+    est_title_w = _estimate_inter_text_width_px(clean_title, title_px, bold=True)
+    est_sub_target_w = min(full_sub_w, max_single_line_w)
+    est_pill_w = (_estimate_inter_text_width_px(clean_pill.upper(), 34.0, bold=True) + 120.0) if clean_pill else 0.0
+
+    raw_card_w = max(1760.0, min(max_raw_card_w, max(est_title_w, est_sub_target_w, est_pill_w) + pad_horiz))
     card_w = round(raw_card_w * sx, 1)
+    raw_inner_box_w = max(420.0, raw_card_w - 108.0)
 
-    max_chars_per_sub_line = max(28, int((raw_card_w - 140.0) / max(1.0, sub_px * 0.50)))
-    is_wrapped_sub = len(clean_sub) > max_chars_per_sub_line
+    n_title_lines = 1 if est_title_w <= raw_inner_box_w else max(2, int(math.ceil(est_title_w / max(240.0, raw_inner_box_w * 0.90))))
+    n_sub_lines = (
+        0
+        if not clean_sub
+        else (1 if full_sub_w <= raw_inner_box_w else max(2, int(math.ceil(full_sub_w / max(240.0, raw_inner_box_w * 0.90)))))
+    )
+
+    extra_title_h = (n_title_lines - 1) * (title_px * 1.28)
+    extra_sub_h = max(0, n_sub_lines - 1) * (sub_px * 1.30)
 
     if clean_pill:
-        raw_card_h = 356.0 if is_wrapped_sub else 304.0
+        raw_card_h = 318.0 + extra_title_h + extra_sub_h
     elif clean_sub:
-        raw_card_h = 304.0 if is_wrapped_sub else 238.0
+        raw_card_h = 242.0 + extra_title_h + extra_sub_h
     else:
-        raw_card_h = 164.0
+        raw_card_h = 166.0 + extra_title_h
     card_h = round(raw_card_h * sy, 1)
 
     pos_norm = (position or "bottom_left").strip().lower()
@@ -454,12 +500,16 @@ def build_vector_badge_layers(
             )
         )
         uid += 1
-        title_y = y0 + 96.0 * sy
-        sub_y = y0 + 186.0 * sy
+        title_y = y0 + 106.0 * sy
+        sub_y = y0 + (198.0 + extra_title_h) * sy
     else:
         title_y = y0 + 34.0 * sy
-        sub_y = y0 + 124.0 * sy
+        sub_y = y0 + (128.0 + extra_title_h) * sy
 
+    # IMPORTANT (`crates/render/src/graphic_clip.rs`): In FilmCraft, `box_width > 0` selects Area Text
+    # (`pos_y` = TOP-LEFT corner, glyphs draw downward), whereas `box_width == 0` selects Point Text
+    # (`pos_y` = BASELINE, glyphs draw upward above `pos_y`!). Always pass `box_width = box_w` (> 0)
+    # here so `title_y` is anchored cleanly at its top-left corner inside the card!
     layers.append(
         make_graphic_text_layer(
             uid=uid,
@@ -474,6 +524,7 @@ def build_vector_badge_layers(
             align=0,
             box_width=box_w,
             box_height=0.0,
+            leading=8.0 * sf,
         )
     )
     uid += 1
@@ -516,13 +567,13 @@ def build_vector_subtitle_layers(
     accent_rgba = resolve_accent_srgb(accent)
 
     font_px = 56.0 if len(clean_trans) <= 72 else 50.0
-    est_line_w = min(len(clean_trans), 58) * font_px * 0.52
-    raw_card_w = max(1420.0, min(3060.0, est_line_w + 180.0))
+    full_trans_w = _estimate_inter_text_width_px(clean_trans, font_px, bold=True)
+    raw_card_w = max(1420.0, min(3120.0, min(full_trans_w, 2940.0) + 180.0))
     card_w = round(raw_card_w * sx, 1)
 
-    max_chars_line = max(32, int((raw_card_w - 130.0) / max(1.0, font_px * 0.52)))
-    n_lines = 2 if len(clean_trans) > max_chars_line else 1
-    raw_card_h = (152.0 if n_lines == 1 else 222.0) + (58.0 if clean_spoken else 0.0)
+    raw_sub_box_w = max(420.0, raw_card_w - 116.0)
+    n_lines = 1 if full_trans_w <= raw_sub_box_w else max(2, int(math.ceil(full_trans_w / max(320.0, raw_sub_box_w * 0.90))))
+    raw_card_h = (152.0 + (n_lines - 1) * 70.0) + (60.0 if clean_spoken else 0.0)
     card_h = round(raw_card_h * sy, 1)
 
     cx = seq_w / 2.0
@@ -594,7 +645,7 @@ def build_vector_subtitle_layers(
     uid += 1
 
     if clean_spoken:
-        spoken_y = y0 + (108.0 if n_lines == 1 else 174.0) * sy
+        spoken_y = y0 + (108.0 + (n_lines - 1) * 70.0) * sy
         layers.append(
             make_graphic_text_layer(
                 uid=uid,
@@ -612,6 +663,72 @@ def build_vector_subtitle_layers(
             )
         )
     return layers
+
+
+def assert_vector_graphic_layout_integrity(layers: list[dict[str, Any]], clip_name: str = "") -> None:
+    """Build-time geometric bounding-box audit for FilmCraft vector cards (`V2` badges & `V3` subtitles).
+
+    Verifies that every text layer stays strictly inside its Parchment Card bounds and never collides with
+    an Era Pill or Subtitle row (accounting for FilmCraft's Area-Text `box_width > 0` top-left origin vs
+    Point-Text `box_width == 0` baseline origin).
+    """
+    card_rect: tuple[float, float, float, float] | None = None
+    text_boxes: list[tuple[str, float, float]] = []
+
+    for lyr in layers:
+        eff = lyr.get("effect")
+        p = lyr.get("params") or {}
+        lname = str((p.get("name") or {}).get("value", {}).get("Text", ""))
+        if eff == "graphic_shape" and "Card" in lname:
+            pos = (p.get("position") or {}).get("value", {}).get("Vec2", {})
+            sz = (p.get("size") or {}).get("value", {}).get("Vec2", {})
+            cx, cy = float(pos.get("x", 0.0)), float(pos.get("y", 0.0))
+            cw, ch = float(sz.get("x", 0.0)), float(sz.get("y", 0.0))
+            card_rect = (cx - cw / 2.0, cy - ch / 2.0, cx + cw / 2.0, cy + ch / 2.0)
+        elif eff == "graphic_text":
+            pos = (p.get("position") or {}).get("value", {}).get("Vec2", {})
+            px, py = float(pos.get("x", 0.0)), float(pos.get("y", 0.0))
+            fsz = float((p.get("size") or {}).get("value", {}).get("Float", 48.0))
+            bw = float((p.get("box_width") or {}).get("value", {}).get("Float", 0.0))
+            txt = str((p.get("text") or {}).get("value", {}).get("Text", ""))
+            is_bold = "Bold" in str((p.get("font_style") or {}).get("value", {}).get("Text", ""))
+            if bw <= 0.01:
+                # Point Text: `py` is baseline (glyphs ascend ~0.78*fsz above `py`)
+                y_top = py - fsz * 0.80
+                y_bot = py + fsz * 0.22
+                if lname != "Era Pill":
+                    raise ValueError(
+                        f"[VECTOR-CARD-GUARD] '{clip_name}' layer '{lname}' uses box_width=0.0 (Point-Text baseline mode), "
+                        f"which shifts text upward outside the card! Always use box_width > 0 (Area-Text top-left origin)."
+                    )
+            else:
+                # Area Text: `py` is top-left corner (glyphs descend downward, wrapping if est_w > bw)
+                est_w = _estimate_inter_text_width_px(txt, fsz, bold=is_bold)
+                n_lines = 1 if est_w <= bw else max(2, int(math.ceil(est_w / max(180.0, bw * 0.90))))
+                y_top = py
+                y_bot = py + n_lines * fsz * 1.16
+                if card_rect is not None and px + min(est_w, bw) > card_rect[2] - 8.0:
+                    raise ValueError(
+                        f"[VECTOR-CARD-GUARD] '{clip_name}' layer '{lname}' horizontal box ({px + min(est_w, bw):.1f}) "
+                        f"exceeds card right edge ({card_rect[2]:.1f})."
+                    )
+            if card_rect is not None:
+                if y_top < card_rect[1] + 6.0 or y_bot > card_rect[3] - 6.0:
+                    raise ValueError(
+                        f"[VECTOR-CARD-GUARD] '{clip_name}' layer '{lname}' vertical span [{y_top:.1f}..{y_bot:.1f}] "
+                        f"protrudes outside card vertical bounds [{card_rect[1]:.1f}..{card_rect[3]:.1f}]."
+                    )
+            text_boxes.append((lname, y_top, y_bot))
+
+    text_boxes.sort(key=lambda t: t[1])
+    for i in range(len(text_boxes) - 1):
+        n1, _t1, b1 = text_boxes[i]
+        n2, t2, _b2 = text_boxes[i + 1]
+        if b1 > t2 + 2.0:
+            raise ValueError(
+                f"[VECTOR-CARD-GUARD] '{clip_name}' vertical text collision: '{n1}' bottom ({b1:.1f}) "
+                f"overlaps '{n2}' top ({t2:.1f})!"
+            )
 
 
 def build_vector_graphic_track_clip(
@@ -660,6 +777,8 @@ def build_vector_graphic_track_clip(
         )
         clip_name = f"Badge: {_clean_text(vg.get('title', ''))[:28]}"
         label = "Rose" if target_track == "V2" else "Cerulean"
+
+    assert_vector_graphic_layout_integrity(layers, clip_name=clip_name)
 
     return {
         "id": int(clip_id),

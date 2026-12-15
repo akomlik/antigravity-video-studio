@@ -1307,6 +1307,7 @@ def _composite_bookend_mp4(
     script_ru: str,
     postmark_line1: str = "AGVS STUDIO",
     postmark_line2: str = "AGVS '26",
+    clip_rotation_deg: float = 0.0,
 ) -> Path:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
@@ -1337,9 +1338,13 @@ def _composite_bookend_mp4(
     pos_x = int(center_xy[0] - pw / 2)
     pos_y = int(center_xy[1] - ph / 2)
 
+    rot_norm = float(clip_rotation_deg or 0.0) % 360.0
+    rot_filter = "hflip,vflip," if abs(rot_norm - 180.0) < 1.0 else (
+        f"rotate={rot_norm}*PI/180:fillcolor=black," if abs(rot_norm) > 0.05 and abs(rot_norm - 360.0) > 0.05 else ""
+    )
     filtergraph = (
         f"[1:v]trim=start=0:duration={duration_s},setpts=PTS-STARTPTS,"
-        f"scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},"
+        f"{rot_filter}scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},"
         f"pad={pw}:{ph}:{margin_side}:{margin_top}:color=0x00000000[v_padded];"
         f"[v_padded][2:v]overlay=0:0:format=auto[card];"
         f"[card]rotate={tilt_deg}*PI/180:c=none:ow=rotw({tilt_deg}*PI/180):oh=roth({tilt_deg}*PI/180):bilinear=1[card_rot];"
@@ -1394,6 +1399,7 @@ def composite_intro_bookend_mp4(
         script_ru=str(s.get("intro_caption_ru") or default_ru),
         postmark_line1=pm1,
         postmark_line2=pm2,
+        clip_rotation_deg=float(s.get("intro_clip_rotation_deg", 0.0) or 0.0),
     )
 
 
@@ -1425,6 +1431,7 @@ def composite_outro_bookend_mp4(
         script_ru=str(s.get("outro_caption_ru") or default_ru),
         postmark_line1=pm1,
         postmark_line2=pm2,
+        clip_rotation_deg=float(s.get("outro_clip_rotation_deg", 0.0) or 0.0),
     )
 
 

@@ -147,7 +147,7 @@
 ## ARTICLE VII & XIX: MULTI-CAMERA RIG, CONTINUOUS-ROLL MINING, GPX TELEMETRY & ATHLETIC GROUND TRUTH
 
 1. **3-Camera Cycling & Off-Bike Rig, Matched 4-Hour Storage & Safety Guardrails (`agvs_core` Dec 2026 Field Standard):**
-   - **Camera 1 — DJI Osmo Action 5 Pro (`DJI_*.MP4`, `128 GB` SanDisk Extreme + `47 GB` internal = `~3h 58m` matched to battery, `4K30 10-bit BT.709`, `RockSteady ON`, `~92 Mbps` + DJI GPS Bluetooth Remote + DJI Mic Mini):**
+   - **Camera 1 — DJI Osmo Action 5 Pro (`DJI_*.MP4`, `128 GB` SanDisk Extreme + `47 GB` internal = `~3h 58m` matched to battery, `4K30 10-bit BT.709`, `RockSteady ON`, `Orientation Lock: AUTO`, `~92 Mbps` + DJI GPS Bluetooth Remote + DJI Mic Mini with furry windscreen & `Noise Cancelling: Strong` ON [yellow-green `TX1` LED] for `18–30+ mph` riding):**
      - **FOV Policy:** Default on-bike FOV is **`Wide`** (`Ultra-Wide` for tight rear-peloton drafting or fast twisty descents; `Standard (Dewarp)` indoors / architecture). Re-verify brake-hood / aero-bar edge clearance in `*_head.jpg` whenever filming on bikes other than the calibrated `2021 Trek Émonda SLR 9 Di2`.
      - **Two Bolted Bike Positions:** Stays bolted on the bike in **(a) Forward Under-Garmin (`83 mm` Cestbon Blendr)** or **(b) Rear-Facing Under-Saddle / Seat-Tube (`DJI Osmo Flexible Mount`)** tracking Nina or peloton riders behind.
      - **🛑 Strict Safety Rule:** **NEVER** suggest detaching the inverted under-Garmin magnetic clip while riding!

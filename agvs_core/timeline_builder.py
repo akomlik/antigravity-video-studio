@@ -36,6 +36,7 @@ from agvs_core.bookends import generate_project_bookends
 from agvs_core.camera_color_match import (
     build_camera_lumetri_effect,
     build_project_lut_entry,
+    compute_per_cut_scene_equalization,
     detect_camera_color_profile,
 )
 from agvs_core.config import (
@@ -1357,6 +1358,13 @@ def build_fcproj_document(
         cache_file=overlays_dir / ".vision_saliency_cache.json",
         enable_vision=(duration_lookup is None),
     )
+    scene_trims_by_cut = compute_per_cut_scene_equalization(
+        cuts_spec,
+        cuts_resolved_paths,
+        cuts_src_in_override=cuts_src_in_override,
+        cache_file=overlays_dir / ".scene_luma_cache.json",
+        enabled=(enable_cam_match and duration_lookup is None),
+    )
     recent_kb_styles: list[str] = []
     still_seq_idx = 0
 
@@ -1373,7 +1381,18 @@ def build_fcproj_document(
 
     curr_frame = 0
     dialog_speech_windows: list[tuple[float, float]] = []
-    for cut in cuts_spec:
+    # Pre-compute per-cut timeline start frames and voiced boundaries so `SPEECH-GUARD` L-cut overhangs
+    # play in full inside `.fcproj` across silent/still follow-on cuts without colliding with the next voice!
+    cut_start_frames_map: dict[int, int] = {}
+    tmp_frame = 0
+    for c_pre in cuts_spec:
+        cn_pre = int(c_pre["cut_num"])
+        cut_start_frames_map[cn_pre] = tmp_frame
+        tmp_frame += int(round(float(c_pre["dur"]) * 30))
+    vo_start_frames_sorted = sorted(int(round(float(vc["start_s"]) * 30)) for vc in vo_cues)
+    a1_overhang_end_frame = 0
+
+    for idx_cut, cut in enumerate(cuts_spec):
         cnum = int(cut["cut_num"])
         src = cuts_resolved_names[cnum]
         is_still = bool(cut.get("is_still", False))
@@ -1526,7 +1545,13 @@ def build_fcproj_document(
                 if cam_prof not in used_lut_profiles:
                     used_lut_profiles.append(cam_prof)
                 # Keep `use_project_lut_ref=False` so `lumetri` executes 100% in Metal WGSL (`gpufx.rs:616`)!
-                clip_effects = [build_camera_lumetri_effect(cam_prof, use_project_lut_ref=False)] + clip_effects
+                clip_effects = [
+                    build_camera_lumetri_effect(
+                        cam_prof,
+                        use_project_lut_ref=False,
+                        scene_trim=scene_trims_by_cut.get(cnum),
+                    )
+                ] + clip_effects
 
         v1_items.append({
             "id": next_id,
@@ -1556,13 +1581,42 @@ def build_fcproj_document(
             bd = bd_by_cut[cnum]
             stem_in_s = float(bd.get("stem_in", 0.0))
             stem_in_ticks = int(round(stem_in_s * 30)) * ticks_per_frame
+            eff_stem_dur_s = max(dur, float(bd.get("_effective_stem_dur", dur)) - stem_in_s)
+            eff_stem_frames = max(dur_frames, int(round(eff_stem_dur_s * 30)))
+
+            # Bound L-cut overhang before the next active speech cut or VO cue
+            max_end_frame = tmp_frame
+            for nxt_c in cuts_spec[idx_cut + 1 :]:
+                nxt_cn = int(nxt_c["cut_num"])
+                nxt_st_f = cut_start_frames_map[nxt_cn]
+                nxt_has_speech = (nxt_cn in bd_by_cut) or (
+                    not bool(nxt_c.get("is_still", False))
+                    and float(nxt_c.get("a1_gain", -14.0) if nxt_c.get("a1_gain") is not None else -14.0) > -35.0
+                )
+                if nxt_has_speech:
+                    max_end_frame = min(max_end_frame, nxt_st_f)
+                    break
+            for vf in vo_start_frames_sorted:
+                if vf >= curr_frame + dur_frames - 2:
+                    max_end_frame = min(max_end_frame, vf)
+                    break
+
+            allowed_a1_frames = max(dur_frames, min(eff_stem_frames, max_end_frame - curr_frame))
+            if eff_stem_frames > allowed_a1_frames + 4 and edition == "en":
+                blocked_s = (eff_stem_frames - allowed_a1_frames) / 30.0
+                print(
+                    f"  [SPEECH-AUDIT WARNING] Cut {cnum} ({bd['stem_file']}) needed +{blocked_s:.2f}s speech tail "
+                    f"at {cut_start_s + dur:.2f}s, but was blocked by an immediately adjacent speech/VO cue! "
+                    f"Extend Cut {cnum}'s `dur` in timeline_spec.json."
+                )
+            a1_overhang_end_frame = max(a1_overhang_end_frame, curr_frame + allowed_a1_frames)
             a1_items.append({
                 "id": cid_a1,
                 "item": bd_aids[cnum],
                 "name": bd["stem_file"],
                 "label": "Caribbean",
                 "start": start_ticks,
-                "duration": dur_ticks,
+                "duration": allowed_a1_frames * ticks_per_frame,
                 "source_in": stem_in_ticks,
                 "speed": 1.0,
                 "reverse": False,
@@ -1580,27 +1634,31 @@ def build_fcproj_document(
             and not cut.get("silent_camera_audio", False)
             and not (str(src).startswith("bookend_") and not cut.get("allow_bookend_audio", False))
         ):
-            cid_a1 = next_id
-            next_id += 1
-            a1_items.append({
-                "id": cid_a1,
-                "item": mid,
-                "name": src,
-                "label": "Iris",
-                "start": start_ticks,
-                "duration": dur_ticks,
-                "source_in": in_ticks,
-                "speed": 1.0,
-                "reverse": False,
-                "enabled": True,
-                "link": None,
-                "group": None,
-                "effects": [],
-                "markers": [],
-                "gain_db": float(a1_gain if a1_gain is not None else -14.0),
-                "frame_hold": None,
-                "scale_to_frame": False,
-            })
+            eff_a1_start_f = max(curr_frame, a1_overhang_end_frame)
+            rem_a1_frames = (curr_frame + dur_frames) - eff_a1_start_f
+            if rem_a1_frames > 0:
+                shift_ticks = (eff_a1_start_f - curr_frame) * ticks_per_frame
+                cid_a1 = next_id
+                next_id += 1
+                a1_items.append({
+                    "id": cid_a1,
+                    "item": mid,
+                    "name": src,
+                    "label": "Iris",
+                    "start": eff_a1_start_f * ticks_per_frame,
+                    "duration": rem_a1_frames * ticks_per_frame,
+                    "source_in": in_ticks + shift_ticks,
+                    "speed": 1.0,
+                    "reverse": False,
+                    "enabled": True,
+                    "link": None,
+                    "group": None,
+                    "effects": [],
+                    "markers": [],
+                    "gain_db": float(a1_gain if a1_gain is not None else -14.0),
+                    "frame_hold": None,
+                    "scale_to_frame": False,
+                })
         curr_frame += dur_frames
 
     for ov in expanded_overlays:
@@ -2719,14 +2777,22 @@ def render_dual_cam_composites(
         dur = float(comp["dur"])
         mode = str(comp.get("mode", "pip")).strip().lower()
         border_hex = str(comp.get("border_color", "#F4EFE6"))
+        rot_a = float(comp.get("rotation_deg_a", 0.0) or 0.0) % 360.0
+        rot_b = float(comp.get("rotation_deg_b", 0.0) or 0.0) % 360.0
+        rf_a = "hflip,vflip," if abs(rot_a - 180.0) < 1.0 else (
+            f"rotate={rot_a}*PI/180:fillcolor=black," if abs(rot_a) > 0.05 and abs(rot_a - 360.0) > 0.05 else ""
+        )
+        rf_b = "hflip,vflip," if abs(rot_b - 180.0) < 1.0 else (
+            f"rotate={rot_b}*PI/180:fillcolor=black," if abs(rot_b) > 0.05 and abs(rot_b - 360.0) > 0.05 else ""
+        )
 
         if mode == "split_screen":
             crop_ax = int(round((3840 - 1916) * float(comp.get("crop_x_pct_a", 0.5))))
             crop_bx = int(round((3840 - 1916) * float(comp.get("crop_x_pct_b", 0.5))))
             vf = (
                 f"color=c={border_hex}:s=3840x2160:r=30:d={dur:.3f}[bg];"
-                f"[0:v]scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30,setpts=PTS-STARTPTS[va];"
-                f"[1:v]scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30,setpts=PTS-STARTPTS[vb];"
+                f"[0:v]{rf_a}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30,setpts=PTS-STARTPTS[va];"
+                f"[1:v]{rf_b}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30,setpts=PTS-STARTPTS[vb];"
                 f"[bg][va]overlay=0:0:shortest=1[tmp];"
                 f"[tmp][vb]overlay=1924:0:shortest=1,format=yuv420p[vout]"
             )
@@ -2745,8 +2811,8 @@ def render_dual_cam_composites(
             else:
                 ox, oy = f"W-w-{margin}", f"H-h-{margin}"
             vf = (
-                f"[0:v]scale=3840:2160:flags=lanczos,fps=30,setpts=PTS-STARTPTS[va];"
-                f"[1:v]scale={pip_w}:{pip_h}:flags=lanczos,fps=30,setpts=PTS-STARTPTS,"
+                f"[0:v]{rf_a}scale=3840:2160:flags=lanczos,fps=30,setpts=PTS-STARTPTS[va];"
+                f"[1:v]{rf_b}scale={pip_w}:{pip_h}:flags=lanczos,fps=30,setpts=PTS-STARTPTS,"
                 f"pad={pip_w + 2 * pad_px}:{pip_h + 2 * pad_px}:{pad_px}:{pad_px}:color={border_hex}[vb];"
                 f"[va][vb]overlay={ox}:{oy}:shortest=1,format=yuv420p[vout]"
             )
@@ -2766,6 +2832,78 @@ def render_dual_cam_composites(
         ]
         subprocess.run(cmd, check=True, capture_output=True)
         hash_file.write_text(hash_val, encoding="utf-8")
+
+
+def render_headless_qa_proof_frames(
+    fcproj_path: Path,
+    overlays: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]],
+    max_frames: int = 6,
+) -> list[Path]:
+    """Render headless GPU proof frames via `filmcraft-cli render` into `~/Movies/Cache_And_Previews/qa_frames/<proj>/`.
+
+    Validates that every sampled `.fcproj` timestamp (vector badges, flashbacks, split-screens, HUD cuts) decodes and
+    composites cleanly on FilmCraft's Metal WGSL pipeline without offline-media errors or macOS GUI App Nap timeouts.
+    """
+    cli_bin = find_binary("filmcraft-cli", required=False)
+    if not cli_bin or not fcproj_path.exists():
+        return []
+    qa_dir = get_cache_dir() / "qa_frames" / fcproj_path.stem
+    qa_dir.mkdir(parents=True, exist_ok=True)
+
+    probe_points: list[tuple[float, str]] = []
+    for ov in overlays:
+        kind = str(ov.get("kind", "")).strip().lower()
+        if kind in {"character_badge", "flashback_badge", "lower_third", "chapter_card"}:
+            st = float(ov.get("start_s", 0.0))
+            du = float(ov.get("dur_s", 3.0))
+            probe_points.append((round(st + min(1.4, 0.45 * du), 2), kind))
+    t_cur = 0.0
+    for c in cuts_spec:
+        du = float(c.get("dur", 0.0))
+        if c.get("is_flashback") or "dualcam" in str(c.get("source", "")):
+            probe_points.append((round(t_cur + 0.5 * du, 2), f"cut{c.get('cut_num', 0):02d}"))
+        t_cur += du
+
+    # Deduplicate nearby timestamps (>= 2.5s apart) and cap at `max_frames`
+    selected: list[tuple[float, str]] = []
+    for ts, lbl in sorted(probe_points, key=lambda x: x[0]):
+        if any(abs(ts - prev_ts) < 2.5 for prev_ts, _ in selected):
+            continue
+        selected.append((ts, lbl))
+        if len(selected) >= max_frames:
+            break
+
+    rendered: list[Path] = []
+    for idx, (ts, lbl) in enumerate(selected, start=1):
+        out_png = qa_dir / f"qa_{idx:02d}_{ts:06.2f}s_{lbl}.png"
+        res = subprocess.run(
+            [
+                cli_bin,
+                "--project",
+                str(fcproj_path),
+                "render",
+                "--seconds",
+                f"{ts:.2f}",
+                "--out",
+                str(out_png),
+                "--scale",
+                "0.5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=str(get_cache_dir()),
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"[QA-RENDER FAILED] Headless GPU render failed on '{fcproj_path.name}' at t={ts:.2f}s ({lbl}): "
+                f"{(res.stderr or res.stdout).strip()}"
+            )
+        rendered.append(out_png)
+    if rendered:
+        print(f"  [QA-RENDER] Verified {len(rendered)} headless GPU proof frames -> {qa_dir}")
+    return rendered
 
 
 def build_project_timeline(
@@ -2943,6 +3081,8 @@ def build_project_timeline(
     )
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
     polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
+    if not mux_audio_only:
+        render_headless_qa_proof_frames(fcproj_path, overlays_spec, cuts_spec)
 
     has_es_edition = (proj_dir / "full_audio_es.m4a").exists()
     if has_es_edition:
