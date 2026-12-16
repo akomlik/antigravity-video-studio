@@ -80,3 +80,36 @@ Free `CreatorMix` and YouTube Audio Library tracks work well ducked under dense 
   1. ***"From Lotus #84 to Road Bikes"*** — Origin story bridging `2000–2009` SCCA & GGLC Autocross leadership (`491` Lightroom photos + Salinas/Marina action shots + `2010–2011` Fort Ord / Mt. Hamilton crossover folders) to SJBC Masters & Mallorca cycling.
   2. ***Petra & Father Junípero Serra (`Mallorca ↔ California`)*** — Next Petra ride weaving in the newly cataloged April 13, 2019 Serra Museum SJBC 4K stills (`05_Stock_Mallorca/P1120024.jpg`–`APC_1609_*.jpg`) and May 2024 Franz & Anne monument shots (`IMG_7914.jpg`).
   3. ***Spring 2027 Mallorca Block (`Apr 1 – Jun 18, 2027`)*** — Inaugural true-4K60 under-Garmin camera season, including `"scenic_tv_feature"` (`8–18 min`) 4K TV cuts for iconic Tramuntana/Formentor days (and potential ride meetup with Kim & Mike!).
+
+---
+
+## 5. Completed Milestone (`Dec 15, 2026`, `a5027fd`) — AGVS v3.2: Autonomous Closed-Loop Multimodal QA Critic & Broadcast Hardening
+
+Eliminated manual human technical video QA by fixing all P0–P3 engine regressions uncovered on `2026-12-14_HB_Test_Chasing_Ravens` and wiring an automated Closed-Loop Multimodal QA Critic (`agvs_core/qa_critic.py`) directly into `/build-timeline` **before** the Mandatory Human Pre-Render Gate:
+
+- **4-Stage Closed-Loop Self-Healing (`run_autonomous_timeline_qa(project_dir, max_iterations=3)`):**
+  1. **Fast 720p Full-Audio Review Proxy:** Parallel `1280×720` (`h264_videotoolbox`, `950 kbps`, `~54 MB`) compositor burning in real `V1` rotations/Ken Burns stills/bookends/split-screens, all `V2`/`V3`/`V4` PNG & materialized 4K vector overlays, and mixed broadcast audio into `~/Movies/Cache_And_Previews/<project>_qa_proxy.mp4`.
+  2. **`0`-Token Deterministic `ffprobe` / `ffmpeg` + Spec Audit:** Catches decode/macroblock errors, `total_v1_ticks != max_audio_track_ticks` / `blackdetect` EOF padding, `< 4.5s` outro credit hold, `A1` RMS wind jumps `> 9 dB`, uncaptioned foreign `whisper-cli` speech segments, VO-to-GPX peak drift `> 3.0s`, duplicate source subclips, missing split-screen corner labels, `> 6` outro bullets, and decimal-speed / redundant-HUD-watt clutter.
+  3. **Cold-Eyes Zero-History Gemini 4 Carbon Multimodal Video Critic (`google-genai` Files API):** Uploads `<project>_qa_proxy.mp4` (with 3-attempt transient DNS/network retry), prompts a fresh zero-history Gemini 4 Carbon reviewer (`QAReport` / `QADefect` / `QASpecPatch`), and catches visual defects invisible to metadata (`90°` sideways off-head camera, fingers/thigh/gravel rig-swap occlusion, `< 2.0s` downward pavement flash cuts, same-corridor duplicate B-roll, visual-VO mismatch).
+  4. **Declarative `timeline_spec.json` Self-Healing Loop:** Auto-patches cuts (inheriting `rotation_deg` and selecting cross-clip unused scenic anchors `>= 180s` UTC away), rebuilds `.fcproj` + mixes + proxy up to `3` passes until **`P0 == 0` and `P1 == 0`**, and writes `qa_audit_report.md`.
+- **Broadcast Engine Hardening Verified on `2026-12-14_HB_Test_Chasing_Ravens` (`Pass 1 [5 P0, 24 P1] -> Pass 2 [0 P0, 3 P1] -> Pass 3 [0 P0, 0 P1, 0 P2] -> PASSED`):**
+  - **Timeline Continuity:** Two-stage IDR-safe seek + closed-GOP VideoToolbox transcode + `luma_fade -> cross_dissolve` sanitization, `total_v1_ticks == max_audio_track_ticks`, `whisper-cli` silence-valley finale protection + `0.35s` `A1` J/L crossfades, and VO-to-GPX peak auto-sync.
+  - **Audio DSP:** `BGM_SPEECH_MERGE_GAP_S = 2.5`, 4th-order `240 Hz` HPF + lexical-token `whisper-cli` `-12 dB` inter-word wind gate (dropping `21 mph` pre-speech wind roar from `-22.1 dBFS` to **`-45.5 dBFS`**), `-2.0 dB` @ `2.2 kHz` rock BGM dip under `A4` VO, and `< 30 ms` TTS vocal-fry tail auditor + auto-retry.
+  - **Overlays & Bookends:** Deterministic 4K Pillow PNG `V3` speech cards (`use_vector_gfx = False`, sentence-aligned `60pt Crimson` + `76pt Espresso Bold`, `48` chars/page, sub-window `whisper-cli -l auto` foreign speech coverage & homoglyph cleanup), `5.5s` `<= 6`-bullet `44–50pt` locality-safe live-Polaroid outro, shaded topo map fallback + pin inset padding, `HB · LOCKED` / `WIDE · LEAN` split-screen labels, and strict ban on `.X MPH` decimal speeds & redundant HUD watt dumps on titles, bookends, and `V2` cards.
+  - **Regression Suite:** `36 passed in 2.58s` (`< 3.0s` v3.2 suite), `133 passed` full AGVS repo, `8 passed in 0.01s` `bleequp-ranger-sync`.
+
+---
+
+## 6. Next Planned Milestone — AGVS v3.3: Zero-Bloat Storage Hygiene, 3-Stage Media Lifecycle & Auto-HEIC $\rightarrow$ Lightroom Import
+
+1. **CrashPlan Cloud Backup Transient Exclusions (`emonda` — Completed Dec 15, 2026):**
+   - Live regex exclusions configured on `emonda` (`Git: Yes` + `.*/Movies/Archival_Pulls/.*`, `.*/Movies/Cache_And_Previews/.*`, `.*/Movies/Exports/.*`, `.*/.proxies/.*`, `.*/.flashback_candidates/.*`).
+2. **Strict Google Drive Recipe-vs-Scratch Separation (`studio.conf -> build_scratch_dir`):**
+   - Keep **only** the `< 2 MB` declarative reconstruction recipe inside `04_Project_Catalog/YEAR/<project>/` on Google Drive (`Storyboard.md`, `timeline_spec.json`, `narration_scripts.json`, `project_manifest.json`, `.fcproj`, `.srt` captions, `youtube_metadata.json`, `qa_audit_report.md`, `thumbnail*.jpg`).
+   - Route all regenerable build intermediates (`*_master.wav`, `full_audio_*.wav`/`.m4a`, `dialog_cut*.wav`, `voiceover_*.wav`, `overlays/live_hud/*.png`, `bookend_*.mp4`, `dualcam_*.mp4`, `*_qa_proxy.mp4`) to local `~/Movies/Cache_And_Previews/build/<project>/` outside Google Drive—dropping Google Drive uplink per build from `~500 MB` to `< 1 MB`.
+3. **3-Stage Post-Publish Media Lifecycle (`agvs-hygiene`):**
+   - **Stage A (Immediate Post-Publish Purge):** Once verified live on YouTube + Flickr, purge `Exports/`, `Cache_And_Previews/build/<project>/`, `.proxies/`, and `.HEIC`-derived `.jpg` duplicates, leaving only true camera originals in `~/Movies/YEAR/<project>/` + the `< 2 MB` catalog recipe.
+   - **Stage B (`> 30–60 Days` Hot $\rightarrow$ Cold SSD Tiering):** Migrate published `~/Movies/YEAR/<project>/` folders to `/Volumes/Crucial-4T/Movies/YEAR/` with automatic `/relink-archive`.
+   - **Stage C (`> 365 Days` Cold Sunset Purge):** Once verified live in 4K on `@akomlik` YouTube (pullable anytime via `fetch_yt_broll_clip.py`) and stills are verified in Lightroom Classic, purge year-old multi-GB raw `.MP4` camera rolls while retaining `Storyboard.md` forever.
+4. **Automated Keeper `.HEIC` / Still Photo Import into Lightroom Classic (`lightroom` MCP):**
+   - Filter out `calibration_clock_only` Garmin-clock calibration shots and burst duplicates, auto-import genuine ride/trip `.HEIC` & `IMG_*.JPG` stills into `~/Pictures/Lightroom`, and stamp interpolated GPX coordinates + ride keywords automatically.

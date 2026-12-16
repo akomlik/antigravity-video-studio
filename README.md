@@ -1,6 +1,6 @@
-# AGVS — Antigravity Video Studio v3 (`@akomlik`)
+# AGVS — Antigravity Video Studio v3.2 (`@akomlik`)
 
-Welcome to **AGVS v3 (Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS bookends, YouTube Publishing & Composite Thumbnail specs), rendering GPX route maps & telemetry HUDs, synthesizing warm replicated voice-over (`EN` / `UA` / `RU`), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), and publishing 1 or 3 localized 4K editions to YouTube and Flickr via their native APIs.
+Welcome to **AGVS v3.2 (Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine, an **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic`)**, and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS live-Polaroid bookends, YouTube Publishing & Composite Thumbnail specs), rendering shaded GPX route maps & telemetry HUDs, synthesizing Studio-Dry voice-over (`EN` / `UA` / `RU`), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), self-healing every timeline via `ffprobe` + a fresh-context **Gemini 4 Carbon** multimodal video critic until `P0 == 0` and `P1 == 0` (`qa_audit_report.md`), and publishing localized 4K editions to YouTube and Flickr via their native APIs.
 
 > **Environment Setup (Bring Your Own Env Manager):**
 > Set `GEMINI_API_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `FLICKR_*` credentials using whichever method you prefer (see [Section 9](#9-optional-zero-plaintext-secret-management-with-1password--direnv-alexanders-protocol) for Alexander's 1Password `envvar:*` protocol, or use `.zshrc` / local `.env`), then launch **Gemini** or **Antigravity** from that shell session so all skills and scripts inherit your environment variables automatically with zero wrapper dependencies:
@@ -35,12 +35,14 @@ Then run the streamlined workflow:
    ```
    - **Automated Ingest & Telemetry (`agvs_core.ingest_sync` + `ranger_sync`):** Converts `.HEIC` $\rightarrow$ `.jpg`, extracts `.proxies/` video thumbnails & contact strips, syncs Garmin `.gpx` telemetry (`mi`, `ft`, `mph` with `>= 40m` grade smoothing), and scans Lightroom `.lrcat` route flashbacks.
    - **Creative Director & Lore Weaving:** Weaves emotional flashbacks from [`my_digital_brain.md`](./my_digital_brain.md), polishes the narrative arc around a single Controlling Idea (`Сверхзадача`), writes trilingual voiceover scripts, and designs the composite thumbnail.
-2. **Stage 1: Interactive Assembly & 4K Export (`/build-timeline`):**
+2. **Stage 1: Interactive Assembly, Autonomous Closed-Loop QA & 4K Export (`/build-timeline`):**
    ```text
    /build-timeline ~/Movies/2026/2026-11-02_Nina_Pollenca_Loop
    ```
    - Presents an interactive in-chat alignment card (`ask_question`, 1 question per turn) to confirm primary language (defaulting to live spoken language), background music (with 10s audio previews via Mac speaker), telemetry HUD visibility, and publishing mode.
-   - Enforces post-bookend V1 visual continuity (`0` tick gaps), builds the ear-tested 4-track broadcast mix (`A1` camera speech normalized via `120 Hz` HPF + `dynaudnorm` to `-16 dB` mean, `A2` `180 Hz` midrange-calibrated BGM at `-17.2 dB` base midrange RMS / `<= -15.5 LUFS` open riding swells with smooth `11.5 dB` keyframed ducking (`0.35s` ramps) to `~ -27.5 LUFS` under speech, `A3` `peak_ms`-aligned SFX, `A4` single-pass Studio-Dry VO at `-16 LUFS`), applies 2-axis Ken Burns motion to photos, pauses at the FilmCraft pre-render review gate, and exports clean 4K MP4 (`3840x2160`) with a unified `2.2s` half-sine outro fade.
+   - Enforces IDR-safe closed-GOP subclips (`0` datamosh smears) and strict `total_v1_ticks == max_audio_track_ticks` clamping (`0` trailing black EOF frames), builds the v3.2 4-track broadcast mix (`A1` camera speech with 4th-order `240 Hz` HPF + lexical-token `-12 dB` inter-word wind gate + `0.35s` J/L crossfades on `speed_mph >= 12` normalized to `-16 LUFS`, `A2` BGM with `2.5s` anti-pumping speech-merge ducking plateau + `-2.0 dB` @ `2.2 kHz` rock guitar dip under VO, `A3` `peak_ms`-aligned SFX, `A4` Studio-Dry VO at `-16 LUFS` with `< 30 ms` TTS vocal-fry tail audit + auto-retry), renders deterministic 4K Pillow PNG `V3` bilingual speech cards (`Line 1: 60pt Crimson` original + `Line 2: 76pt Espresso Bold` translation, `48` chars/page), and applies subject-aware full-bleed Ken Burns motion to photos.
+   - **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic.run_autonomous_timeline_qa`):** Before pausing for human review, automatically renders a fast `1280×720` (`h264_videotoolbox`) full-audio review proxy to `~/Movies/Cache_And_Previews/<project>_qa_proxy.mp4`, runs a `0`-token deterministic `ffprobe`/`ffmpeg` + manifest/spec audit, uploads the proxy to a fresh zero-history **Gemini 4 Carbon** multimodal Files API reviewer (`QAReport` Pydantic v2 schema checking for `90°` sideways/upside-down cameras, finger/gravel lens occlusion, `< 2.0s` pavement flash cuts, duplicate B-roll, missing bilingual cards, wind jumps, and VO-to-GPX sprint peak lag `> 3.0s`), and self-heals `timeline_spec.json` across up to `3` passes until **`P0 == 0` and `P1 == 0`** (`qa_audit_report.md` saved in the project catalog folder).
+   - Once `P0 == 0` and `P1 == 0`, pauses at the FilmCraft pre-render human gate and exports clean 4K MP4 (`3840x2160`) with a `5.5s` `<= 6`-bullet `44–50pt` live-Polaroid outro (`>= 4.5s` legible hold + `<= 0.8s` `dip_to_black`).
    - **4K Multi-Language Edition Export (`edition_visual_mode`):** Defaults to `"universal_4k_remux"` (`0.2s` lossless `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` into `~/Movies/Exports/YEAR/<project>_RU.mp4` & `_UA.mp4`), or `"localized_4k_render"` (full `3840x2160` 4K `filmcraft-cli` render when `live_hud_ru/` or `_4K_RU.mp4` localized bookends are active—never downscaling to `1080p`).
 3. **Stage 2: Headless YouTube & Flickr Publishing:**
    ```text
@@ -52,7 +54,7 @@ Then run the streamlined workflow:
 
 ---
 
-## 2. End-to-End AGVS v3 Architecture Diagram (`agvs_core/`)
+## 2. End-to-End AGVS v3.2 Architecture Diagram (`agvs_core/`)
 
 > Architectural reference & v3 modular blueprint: [`docs/ARCHITECTURE_AUDIT_v3.md`](./docs/ARCHITECTURE_AUDIT_v3.md)
 
@@ -71,14 +73,17 @@ Then run the streamlined workflow:
 └───────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                 ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────────────┐
-│ STAGE 1: Declarative Assembly & Render (/build-timeline -> agvs_core.timeline_builder)        │
+│ STAGE 1: Declarative Assembly, Closed-Loop QA & Render (/build-timeline -> timeline_builder)  │
 │ • Pydantic v2 Validation: ProjectManifest + TimelineSpec + StoryboardTuningSpec pre-flight    │
-│ • V1: Post-bookend continuity repair (0 tick gaps), 4K cuts, Ken Burns stills, 62% PiP cards  │
-│ • V2/V3/V4: Warm Vintage Parchment cards, paginated primary-translation cards, 1Hz GPX HUD    │
-│ • A1: Speech-boosted live camera dialog (-16 dB mean / -1 dB peak, 120 Hz HPF + dynaudnorm)   │
-│ • A2: 180 Hz midrange BGM (-15.5 LUFS open, 11.5 dB duck to ~ -27.5 LUFS + ShazamKit sync)    │
-│ • A3: Tamed PiP B-roll audio (-6.5 dB) / peak_ms-aligned Brehov SFX (never over speech)       │
-│ • A4: Single-pass Studio-Dry Voice-Over ($GEMINI_VOICE_ID, -16 LUFS, 1.00x natural speed)     │
+│ • V1: IDR-safe 4K cuts, Vision full-bleed Ken Burns stills, labeled split-screens, 0 EOF gap  │
+│ • V2/V3/V4: Clean V2 story badges (no decimal speed/HUD watt dumps), 4K PNG V3 bilingual      │
+│   speech cards (60pt Crimson + 76pt Espresso Bold, 48 chars/page), 1Hz GPX HUD & shaded maps  │
+│ • A1: 240Hz 4th-order HPF + -12dB lexical inter-word wind gate + 0.35s J/L crossfades         │
+│ • A2: 2.5s anti-pump ducking plateau (-11.5dB) + -2.0dB @ 2.2kHz rock dip under VO            │
+│ • A3/A4: peak_ms-aligned SFX + Studio-Dry VO (-16 LUFS, <=3.0s GPX peak sync, vocal-fry gate) │
+│ • CLOSED-LOOP QA CRITIC (agvs_core.qa_critic, up to 3 passes BEFORE human sign-off):          │
+│   720p VideoToolbox proxy -> 0-token ffprobe/spec audit + cold-eyes Gemini 4 Carbon Files API │
+│   multimodal video review -> auto-heals timeline_spec.json until P0==0 & P1==0 + audit report │
 │ • Exports clean 4K MP4 (burnCaptions: false) + universal_4k_remux (0.2s) or localized_4k      │
 └───────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                 ▼
@@ -204,7 +209,7 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 
 | Folder / File | Location | Purpose |
 | :--- | :--- | :--- |
-| **Workspace Root & Core Package** | `./` & `./agvs_core/` | `pyproject.toml`, `studio.conf`, `agvs_core/` (schemas, ingest, GPX, audio DSP, vintage cards, bookends, timeline builder, YouTube/Flickr pub, Cockpit `services/`), and `tests/` (`< 15s` golden regression suite). |
+| **Workspace Root & Core Package** | `./` & `./agvs_core/` | `pyproject.toml`, `studio.conf`, `agvs_core/` (schemas, ingest, GPX, audio DSP, vintage cards, bookends, timeline builder, **`qa_critic.py` autonomous multimodal QA**, YouTube/Flickr pub, Cockpit `services/`), and `tests/` (`133` unit tests; `< 3s` v3.2 suite). |
 | **Agent Skills (Thin CLI Shims)** | `.agents/skills/` | All 13 slash-command skills (`storyboard`, `build-timeline`, `publish-youtube`, `publish-flickr`, `restore-photos`, `lr-organize`, `clone-graphic-style`, `roadtrip`, `find-music`, `swap-music`, `ingest-media`, `interview-brain`, `relink-archive`) backed by `<= 40`-line CLI shims over `agvs_core`. |
 | **Native Lightroom Classic Plugin** | `lr_plugins/AGVSRestore.lrplugin/` | Native Lua plugin (`AGVS Restore & Colorize` + `AGVS Sync Top-of-Stack for Smart Folders` + `EXIF and IPTC (AGVS)` tagset), installed locally via `./.venv/bin/agvs-restore install-lr-plugin`. |
 | **Voice Cloning & Consent** | `03_Audio_Library/00_Voice_Cloning/` | Reference speech & mandatory spoken consent staging ([`README.md`](./03_Audio_Library/00_Voice_Cloning/README.md) guide for 1Password `$GEMINI_VOICE_ID` setup). |
@@ -222,7 +227,7 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | Slash Command | Stage | Purpose |
 | :--- | :--- | :--- |
 | **`/storyboard <path>`** | Stage 0 | Converts `.HEIC` $\rightarrow$ `.jpg`, generates `.proxies/`, co-develops `Storyboard.md` (with Section 5 Publishing & Thumbnail Spec), and updates `my_digital_brain.md`. |
-| **`/build-timeline <path>`** | Stage 1 | Interactive in-chat alignment card (`ask_question`), enforces V1 visual continuity (auto-repairs black gaps), builds 4-track broadcast mix (`A1` speech, `A2` music auto-ducking, `A3` SFX, `A4` VO), applies Ken Burns motion, and exports 4K MP4. |
+| **`/build-timeline <path>`** | Stage 1 | Interactive alignment card (`ask_question`), builds v3.2 4-track broadcast mix & `.fcproj`, runs **Autonomous Closed-Loop Multimodal QA (`run_autonomous_timeline_qa` up to 3 self-healing passes until `P0=0` & `P1=0` + `qa_audit_report.md`)** before human review, and exports 4K MP4. |
 | **`/publish-youtube <path>`** | Stage 2 | Mandatory human review gate, generates Imperial metadata, `00:00` chapters, hash-cached `.srt` tracks (`en`, `ua` $\rightarrow$ `uk`, `ru` saving 1,200 quota units), and Composite Thumbnail, then uploads to `@akomlik` and prints Facebook promo. |
 | **`/find-music [query]`** | Tool | Curates, non-reuse checks, & searches fresh tracks across CreatorMix CDN, YouTube Audio Library, `03_Audio_Library/01_Curated_BGM/`, and local Mac iMusic (`--personal` / `--artist`). |
 | **`/swap-music [track]`** | Tool | Swaps `A2` music (`0.4s` via `--mux-audio-only`) or runs **`agvs_core.rover_music_sync`** (`shazamio` + macOS native `ShazamKit`) to sub-frame phase-lock (`~5–14 ms`) clean Hi-Fi studio audio onto live music captured by Rover glasses or iPhone bar/venue clips. |

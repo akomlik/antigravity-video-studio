@@ -915,11 +915,11 @@ def test_telemetry_hud_low_speed_hysteresis_40m_grade_and_config_version() -> No
     #Hiking activity preserves its 0.8 mph threshold
     assert should_show_telemetry_hud("IMG_002.MOV", rolling_speed_mph=1.4, activity_type="hike_outdoor") is True
 
-    # Verify studio.conf version == 3.1.0 and storyboard/SKILL.md 5-section deduplication
+    # Verify studio.conf version >= 3.2.0 and storyboard/SKILL.md 5-section deduplication
     root = get_studio_root()
     conf_raw = json.loads((root / "studio.conf").read_text(encoding="utf-8"))
-    assert conf_raw["version"] == "3.1.0"
-    assert load_config()["version"] == "3.1.0"
+    assert tuple(int(x) for x in str(conf_raw["version"]).split(".")) >= (3, 2, 0)
+    assert tuple(int(x) for x in str(load_config()["version"]).split(".")) >= (3, 2, 0)
 
     sb_skill = (root / ".agents" / "skills" / "storyboard" / "SKILL.md").read_text(encoding="utf-8")
     for sec_num in (1, 2, 3, 4, 5):

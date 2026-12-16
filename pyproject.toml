@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-video-studio"
-version = "3.0.0"
+version = "3.2.0"
 description = "Declarative 4K AI Video Production Studio & Core Engine (AGVS v3)"
 readme = "README.md"
 requires-python = ">=3.11"

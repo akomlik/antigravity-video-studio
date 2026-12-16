@@ -51,7 +51,7 @@ def load_config() -> dict:
 
     defaults = {
         "studio_name": "Antigravity Video Studio",
-        "version": "3.1.0",
+        "version": "3.2.0",
         "storage": {
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
