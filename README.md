@@ -1,6 +1,6 @@
-# AGVS — Antigravity Video Studio v3.2 (`@akomlik`)
+# AGVS — Antigravity Video Studio v3.3 (`@akomlik`)
 
-Welcome to **AGVS v3.2 (Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine, an **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic`)**, and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS live-Polaroid bookends, YouTube Publishing & Composite Thumbnail specs), rendering shaded GPX route maps & telemetry HUDs, synthesizing Studio-Dry voice-over (`EN` / `UA` / `RU`), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), self-healing every timeline via `ffprobe` + a fresh-context **Gemini 4 Carbon** multimodal video critic until `P0 == 0` and `P1 == 0` (`qa_audit_report.md`), and publishing localized 4K editions to YouTube and Flickr via their native APIs.
+Welcome to **AGVS v3.3 (Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine, an **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic`)**, **Zero-Bloat Storage Hygiene & Event-Grouped Lightroom Import (`agvs_core.storage_hygiene` / `agvs-hygiene`)**, and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS live-Polaroid bookends, mid-video slanted Polaroid snapshot pop-ins, climb/descent pure-music swells, and YouTube Publishing & Composite Thumbnail specs), rendering shaded GPX route maps & telemetry HUDs, synthesizing Studio-Dry voice-over (`EN` / `UA` / `RU`) into local build scratch (`~/Movies/Cache_And_Previews/build/`—keeping Google Drive `< 2 MB` per project), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), self-healing every timeline via `ffprobe` + a fresh-context **Gemini 4 Carbon** multimodal video critic until `P0 == 0` and `P1 == 0` (`qa_audit_report.md`), publishing localized 4K editions to YouTube and Flickr, importing keeper `.HEIC` stills into **Lightroom Classic** (`AGVS / Last Import — To Review`), archiving 4K masters to `/Volumes/Crucial-4T/Masters/`, and automatically reclaiming raw camera footage after release.
 
 > **Environment Setup (Bring Your Own Env Manager):**
 > Set `GEMINI_API_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `FLICKR_*` credentials using whichever method you prefer (see [Section 9](#9-optional-zero-plaintext-secret-management-with-1password--direnv-alexanders-protocol) for Alexander's 1Password `envvar:*` protocol, or use `.zshrc` / local `.env`), then launch **Gemini** or **Antigravity** from that shell session so all skills and scripts inherit your environment variables automatically with zero wrapper dependencies:
@@ -54,7 +54,7 @@ Then run the streamlined workflow:
 
 ---
 
-## 2. End-to-End AGVS v3.2 Architecture Diagram (`agvs_core/`)
+## 2. End-to-End AGVS v3.3 Architecture Diagram (`agvs_core/`)
 
 > Architectural reference & v3 modular blueprint: [`docs/ARCHITECTURE_AUDIT_v3.md`](./docs/ARCHITECTURE_AUDIT_v3.md)
 
@@ -97,6 +97,16 @@ Then run the streamlined workflow:
 │   - option_a (Default): 1 English 4K video (Unlisted) + EN/UA/RU titles, descs & .srts        │
 │   - option_b (Milestones): 3 4K editions (EN + UA/RU Unlisted) + pinned switcher comment      │
 │ • Cross-links Flickr _RU.mp4 release & prints copy-ready Facebook + Strava + WhatsApp boxes   │
+└───────────────────────────────────────────────┬───────────────────────────────────────────────┘
+                                                ▼
+┌───────────────────────────────────────────────────────────────────────────────────────────────┐
+│ STAGE 3: Zero-Bloat Storage Hygiene & Lightroom Review (agvs-hygiene -> storage_hygiene)      │
+│ • Recipe-Only GDrive (<2 MB/project): build scratch routed to ~/Movies/Cache_And_Previews/    │
+│ • Event/Trip Lightroom Import: copies keeper .HEIC/RAW camera masters (banning Rover stills!)  │
+│   into ~/Pictures/YEAR/ (e.g. 2026-09-Mallorca, 2026-12-Palm_Springs), 0 presets, Pick-flagged │
+│   in 'AGVS / Last Import — To Review' with GPX geotags & hierarchical keywords                 │
+│ • Post-Publish Lifecycle: archives ~1.5 GB 4K masters to /Volumes/Crucial-4T/Masters/YEAR/,   │
+│   cleans Exports/ & build scratch, and purges raw .MP4/.MOV rolls past --grace-days           │
 └───────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 

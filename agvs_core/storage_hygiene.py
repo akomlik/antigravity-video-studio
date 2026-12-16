@@ -796,17 +796,51 @@ def _interpolate_gpx_for_utc(
     return round(lat0 + alpha * (lat1 - lat0), 6), round(lon0 + alpha * (lon1 - lon0), 6)
 
 
+def is_bleequp_rover_still(entry: Path, manifest_item: Optional[dict[str, Any]] = None) -> bool:
+    """Return True iff `entry` is a BleeqUP Rover helmet snapshot (NEVER import into Lightroom Classic!)."""
+    low = entry.name.lower()
+    if re.match(r"^(?:img_\d{10,16}|bleequp_.*|img_rover_.*)\.(?:jpe?g|png|heic|heif)$", low):
+        return True
+    if manifest_item:
+        cam_blob = " ".join(
+            str(manifest_item.get(k) or "")
+            for k in ("camera_source", "camera_make", "camera_model", "make", "model")
+        ).lower()
+        if "bleequp" in cam_blob or "rover" in cam_blob:
+            return True
+    if entry.suffix.lower() in {".jpg", ".jpeg"} and entry.exists():
+        try:
+            from PIL import Image
+
+            with Image.open(entry) as im:
+                ex = im.getexif()
+                ex_blob = f"{ex.get(271, '')} {ex.get(272, '')}".lower()
+                if "bleequp" in ex_blob or "rover" in ex_blob:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def discover_keeper_stills(
     raw_dir: Path | str,
     cat_dir: Optional[Path | str] = None,
     *,
     burst_window_s: float = 2.5,
+    include_standalone_jpegs: bool = False,
 ) -> dict[str, Any]:
-    """Identify original keeper stills in `raw_dir`, filtering calibration shots, `.HEIC`-derived `.jpg`s, and bursts."""
+    """Identify original `.HEIC`/RAW camera master stills in `raw_dir`, strictly excluding BleeqUP Rover snapshots, calibration shots, `.HEIC`-derived/flashback `.jpg`s, and bursts."""
     raw_p = Path(raw_dir).expanduser().resolve()
     cat_p = Path(cat_dir).expanduser().resolve() if cat_dir else None
     if not raw_p.exists():
-        return {"keepers": [], "skipped_calibration": [], "skipped_heic_dup_jpg": [], "skipped_bursts": []}
+        return {
+            "keepers": [],
+            "skipped_rover": [],
+            "skipped_calibration": [],
+            "skipped_heic_dup_jpg": [],
+            "skipped_non_master_jpg": [],
+            "skipped_bursts": [],
+        }
 
     featured_stems = _collect_referenced_still_stems(cat_p)
     manifest_by_name: dict[str, dict[str, Any]] = {}
@@ -832,6 +866,8 @@ def discover_keeper_stills(
 
     dup_jpegs = {p.name.lower() for p in find_heic_or_raw_duplicate_jpegs(raw_p)}
     skipped_heic_dup_jpg = sorted(dup_jpegs)
+    skipped_rover: list[str] = []
+    skipped_non_master_jpg: list[str] = []
     skipped_calibration: list[str] = []
     raw_candidates: list[dict[str, Any]] = []
 
@@ -845,6 +881,13 @@ def discover_keeper_stills(
             continue
 
         m_item = manifest_by_name.get(entry.name.lower()) or manifest_by_stem.get(entry.stem.lower()) or {}
+        if is_bleequp_rover_still(entry, m_item):
+            skipped_rover.append(entry.name)
+            continue
+        if ext in STANDALONE_JPEG_EXTS:
+            if not include_standalone_jpegs or entry.name.lower().startswith("thumbnail"):
+                skipped_non_master_jpg.append(entry.name)
+                continue
         ed = m_item.get("editorial") or {}
         is_cal = bool(ed.get("calibration_clock_only")) or "bigclock" in str(ed.get("notes") or "").lower()
         if is_cal and entry.stem.lower() not in featured_stems:
@@ -909,14 +952,16 @@ def discover_keeper_stills(
 
     return {
         "keepers": keepers,
+        "skipped_rover": skipped_rover,
         "skipped_calibration": skipped_calibration,
         "skipped_heic_dup_jpg": skipped_heic_dup_jpg,
+        "skipped_non_master_jpg": skipped_non_master_jpg,
         "skipped_bursts": skipped_bursts,
     }
 
 
 def _query_lrcat_existing_filenames(lrcat_path: Optional[Path]) -> set[str]:
-    """Read-only SQLite lookup of lowercased `(baseName + '.' + extension)` already cataloged in `.lrcat`."""
+    """Read-only SQLite lookup of lowercased `(baseName + '.' + extension)` and `baseName` stems already cataloged in `.lrcat`."""
     existing: set[str] = set()
     if not lrcat_path or not lrcat_path.exists():
         return existing
@@ -926,8 +971,11 @@ def _query_lrcat_existing_filenames(lrcat_path: Optional[Path]) -> set[str]:
         try:
             rows = conn.execute("SELECT baseName, extension FROM AgLibraryFile").fetchall()
             for base, ext in rows:
-                if base and ext:
-                    existing.add(f"{str(base).lower()}.{str(ext).lower().lstrip('.')}")
+                if base:
+                    b_low = str(base).lower()
+                    existing.add(b_low)
+                    if ext:
+                        existing.add(f"{b_low}.{str(ext).lower().lstrip('.')}")
         finally:
             conn.close()
     except Exception:
@@ -1071,6 +1119,105 @@ def _infer_project_lightroom_keywords(
     return kws
 
 
+class _LightroomMCPBatchSession:
+    """Persistent stdio JSON-RPC 2.0 session to `@mskalski/lightroom-mcp` with per-folder `import_photos` dedup."""
+
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._req_id = 1
+        self._imported_sources: set[tuple[str, str]] = set()
+        self._collection_ensured: set[str] = set()
+
+    def __enter__(self) -> "_LightroomMCPBatchSession":
+        from agvs_core.config import find_binary
+
+        npx_bin = find_binary("npx", required=True)
+        env = dict(os.environ, LIGHTROOM_MCP_TOOLSETS="all")
+        self._proc = subprocess.Popen(
+            [npx_bin, "-y", "@mskalski/lightroom-mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert self._proc.stdin is not None and self._proc.stdout is not None
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": self._req_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agvs-hygiene-batch", "version": "3.3.0"},
+            },
+        }
+        self._proc.stdin.write(json.dumps(init_req) + "\n")
+        self._proc.stdin.flush()
+        init_line = self._proc.stdout.readline()
+        if not init_line:
+            stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
+            raise RuntimeError(f"lightroom-mcp exited before initialize: {stderr_out.strip()}")
+        self._proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        self._proc.stdin.flush()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+            self._proc = None
+
+    def call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool_name == "import_photos":
+            key = (str(arguments.get("source_path") or ""), str(arguments.get("collection_name") or ""))
+            if key in self._imported_sources:
+                return {"success": True, "deduped_batch_folder": True}
+            self._imported_sources.add(key)
+        elif tool_name == "create_collection":
+            ckey = f"{arguments.get('parent') or ''}/{arguments.get('name') or ''}"
+            if ckey in self._collection_ensured:
+                return {"success": True, "deduped_collection": True}
+            self._collection_ensured.add(ckey)
+
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        self._req_id += 1
+        req_id = self._req_id
+        call_req = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": arguments},
+        }
+        self._proc.stdin.write(json.dumps(call_req) + "\n")
+        self._proc.stdin.flush()
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(f"lightroom-mcp closed stdout waiting for {tool_name}: {stderr_out.strip()}")
+            msg = json.loads(line)
+            if msg.get("id") != req_id:
+                continue
+            if "error" in msg:
+                raise RuntimeError(f"MCP error calling {tool_name}: {msg['error']}")
+            result = msg.get("result", {})
+            if result.get("isError"):
+                err_txt = " ".join(c.get("text", "") for c in result.get("content", []) if isinstance(c, dict))
+                raise RuntimeError(f"Lightroom tool {tool_name} failed: {err_txt}")
+            for item in result.get("content", []):
+                if isinstance(item, dict) and item.get("type") == "text":
+                    txt = item.get("text", "").strip()
+                    try:
+                        return json.loads(txt)
+                    except json.JSONDecodeError:
+                        return {"raw_text": txt}
+            return result
+
+
 def import_project_keeper_stills_to_lightroom(
     cat_dir: Path | str,
     *,
@@ -1079,6 +1226,7 @@ def import_project_keeper_stills_to_lightroom(
     event_folder: Optional[str] = None,
     trip_rules: Optional[list[dict[str, Any]]] = None,
     lrcat_path: Optional[Path] = None,
+    existing_catalog_names: Optional[set[str]] = None,
     collection_name: Optional[str] = None,
     stage_review_collection: bool = True,
     reset_review_collection: bool = True,
@@ -1123,8 +1271,10 @@ def import_project_keeper_stills_to_lightroom(
             "keeper_count": 0,
             "imported_files": [],
             "already_in_catalog": [],
+            "skipped_rover": disc["skipped_rover"],
             "skipped_calibration": disc["skipped_calibration"],
             "skipped_heic_dup_jpg": disc["skipped_heic_dup_jpg"],
+            "skipped_non_master_jpg": disc["skipped_non_master_jpg"],
             "skipped_bursts": disc["skipped_bursts"],
         }
         if not dry_run and cat_p.exists():
@@ -1149,19 +1299,26 @@ def import_project_keeper_stills_to_lightroom(
     )
 
     eff_lrcat = Path(lrcat_path).expanduser().resolve() if lrcat_path else None
-    if eff_lrcat is None:
+    if eff_lrcat is None and existing_catalog_names is None:
         active_lr = find_active_lightroom_catalog()
         if active_lr:
             eff_lrcat = active_lr[0]
-    existing_in_lr = _query_lrcat_existing_filenames(eff_lrcat)
+    existing_in_lr = (
+        existing_catalog_names
+        if existing_catalog_names is not None
+        else _query_lrcat_existing_filenames(eff_lrcat)
+    )
 
     to_import: list[dict[str, Any]] = []
     already_cataloged: list[str] = []
     for k in keepers:
-        if k["filename"].lower() in existing_in_lr:
+        if k["filename"].lower() in existing_in_lr or k["stem"] in existing_in_lr:
             already_cataloged.append(k["filename"])
         else:
             to_import.append(k)
+            if existing_catalog_names is not None and not dry_run:
+                existing_catalog_names.add(k["filename"].lower())
+                existing_catalog_names.add(k["stem"])
 
     has_gpx = any(eff_raw.glob("*.gpx"))
     eff_keywords = (
@@ -1272,8 +1429,10 @@ def import_project_keeper_stills_to_lightroom(
         "already_in_catalog": already_cataloged,
         "geotagged_files": geotagged_files if not dry_run else [k["filename"] for k in to_import if k["lat"] is not None],
         "keywords_applied": eff_keywords,
+        "skipped_rover": disc["skipped_rover"],
         "skipped_calibration": disc["skipped_calibration"],
         "skipped_heic_dup_jpg": disc["skipped_heic_dup_jpg"],
+        "skipped_non_master_jpg": disc["skipped_non_master_jpg"],
         "skipped_bursts": disc["skipped_bursts"],
         "review_prompt": (
             f"Ready for review in Lightroom Classic -> '{review_collection_used or 'Previous Import'}' "
@@ -1714,18 +1873,69 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
             )
     elif args.command == "import-stills":
-        for idx, cat_p in enumerate(projects):
-            results.append(
-                import_project_keeper_stills_to_lightroom(
-                    cat_p,
-                    event_folder=args.event_folder,
-                    collection_name=args.collection,
-                    reset_review_collection=(idx == 0),
-                    open_lightroom_for_review=(args.open_lr and idx == len(projects) - 1),
-                    burst_window_s=args.burst_window_s,
-                    dry_run=args.dry_run,
+        active_lr = find_active_lightroom_catalog()
+        eff_lrcat = active_lr[0] if active_lr else None
+        shared_existing = _query_lrcat_existing_filenames(eff_lrcat)
+        if not args.dry_run and projects:
+            # Pre-stage copies into target event/trip folders so each folder-level `import_photos` sees the complete batch
+            pre_existing = set(shared_existing)
+            for cat_p in projects:
+                eff_raw = _resolve_raw_media_dir_for_catalog(cat_p)
+                if not eff_raw or not eff_raw.exists():
+                    continue
+                disc = discover_keeper_stills(eff_raw, cat_p, burst_window_s=args.burst_window_s)
+                keepers = disc["keepers"]
+                if not keepers:
+                    continue
+                p_date = parse_project_date(cat_p) or keepers[0]["creation_utc"].date()
+                dest_dir, _ = resolve_lightroom_event_folder(cat_p, p_date, event_folder=args.event_folder)
+                new_k = [
+                    k
+                    for k in keepers
+                    if k["filename"].lower() not in pre_existing and k["stem"] not in pre_existing
+                ]
+                if new_k:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    for k in new_k:
+                        dst_p = dest_dir / k["path"].name
+                        if not dst_p.exists():
+                            shutil.copy2(k["path"], dst_p)
+                        pre_existing.add(k["filename"].lower())
+                        pre_existing.add(k["stem"])
+
+            reset_done = False
+            with _LightroomMCPBatchSession() as lr_sess:
+                for idx, cat_p in enumerate(projects):
+                    res_item = import_project_keeper_stills_to_lightroom(
+                        cat_p,
+                        event_folder=args.event_folder,
+                        existing_catalog_names=shared_existing,
+                        collection_name=args.collection,
+                        reset_review_collection=(not reset_done),
+                        open_lightroom_for_review=False,
+                        burst_window_s=args.burst_window_s,
+                        mcp_caller=lr_sess.call,
+                        dry_run=False,
+                    )
+                    if res_item.get("imported_files"):
+                        reset_done = True
+                    results.append(res_item)
+            if args.open_lr and any(r.get("imported_files") for r in results):
+                subprocess.run(["open", "-a", "Adobe Lightroom Classic"], check=False)
+        else:
+            for idx, cat_p in enumerate(projects):
+                results.append(
+                    import_project_keeper_stills_to_lightroom(
+                        cat_p,
+                        event_folder=args.event_folder,
+                        existing_catalog_names=shared_existing,
+                        collection_name=args.collection,
+                        reset_review_collection=(idx == 0),
+                        open_lightroom_for_review=(args.open_lr and idx == len(projects) - 1),
+                        burst_window_s=args.burst_window_s,
+                        dry_run=args.dry_run,
+                    )
                 )
-            )
     elif args.command == "lifecycle":
         stages = ("a", "b", "c") if args.stage == "all" else (args.stage,)
         for cat_p in projects:

@@ -315,7 +315,9 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     (mx_raw / "IMG_9801.HEIC").write_bytes(b"BURST_BIGGER" * 500)
     (mx_raw / "IMG_9801.jpg").write_bytes(b"DUP_JPG" * 100)
     (mx_raw / "IMG_9802.HEIC").write_bytes(b"FEATURED_BURST" * 300)
+    (mx_raw / "IMG_9803.HEIC").write_bytes(b"GPX_INTERP_HEIC" * 300)
     (mx_raw / "IMG_9805.HEIC").write_bytes(b"ALREADY_LR" * 300)
+    (mx_raw / "IMG_1797283668831.JPG").write_bytes(b"ROVER_EPOCH_GARBAGE" * 400)
     (mx_raw / "IMG_ROVER_01.JPG").write_bytes(b"ROVER_ORIG" * 400)
 
     (mx_cat / "project_manifest.json").write_text(
@@ -335,6 +337,11 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
                     "filename": "IMG_9802.HEIC",
                     "creation_time_utc": "2026-12-15T18:01:01Z",
                     "editorial": {"lat": 32.7151, "lon": -114.7302, "ele_m": 43.2},
+                },
+                {
+                    "filename": "IMG_9803.HEIC",
+                    "creation_time_utc": "2026-12-15T18:05:00Z",
+                    "editorial": {},
                 },
                 {
                     "filename": "IMG_9805.HEIC",
@@ -375,17 +382,20 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     )
     assert imp_res["status"] == "imported"
     assert imp_res["dest_dir"] == str(env["pictures_root"] / "2026" / "2026-12-Palm_Springs")
-    assert sorted(imp_res["imported_files"]) == ["IMG_9802.HEIC", "IMG_ROVER_01.JPG"]
+    assert sorted(imp_res["imported_files"]) == ["IMG_9802.HEIC", "IMG_9803.HEIC"]
     assert imp_res["already_in_catalog"] == ["IMG_9805.HEIC"]
+    assert sorted(imp_res["skipped_rover"]) == ["IMG_1797283668831.JPG", "IMG_ROVER_01.JPG"]
     assert imp_res["skipped_calibration"] == ["IMG_9800.HEIC"]
     assert imp_res["skipped_heic_dup_jpg"] == ["img_9801.jpg"]
     assert imp_res["skipped_bursts"] == ["IMG_9801.HEIC"]
     assert "California|Palm Springs" in imp_res["keywords_applied"]
     assert "Mexico" in imp_res["keywords_applied"]
 
-    # Both keeper files copied into `~/Pictures/2026/2026-12-Palm_Springs/`
+    # Both `.HEIC` keeper files copied into `~/Pictures/2026/2026-12-Palm_Springs/`, while Rover snapshots are banned!
     assert (mx_dest / "IMG_9802.HEIC").exists()
-    assert (mx_dest / "IMG_ROVER_01.JPG").exists()
+    assert (mx_dest / "IMG_9803.HEIC").exists()
+    assert not (mx_dest / "IMG_ROVER_01.JPG").exists()
+    assert not (mx_dest / "IMG_1797283668831.JPG").exists()
 
     # Single folder-level `import_photos` call (so LR `Previous Import` holds full batch), zero Develop presets applied
     import_calls = [args for name, args in mcp_calls if name == "import_photos"]
@@ -402,12 +412,12 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     flag_calls = [args for name, args in mcp_calls if name == "set_rating_and_flag"]
     assert flag_calls == [{"photo_ids": [str(mx_dest / "IMG_9802.HEIC")], "flag": "pick"}]
 
-    # Verify GPX interpolation stamped onto `IMG_ROVER_01.JPG` via `set_gps`
+    # Verify GPX interpolation stamped onto un-geotagged `IMG_9803.HEIC` via `set_gps`
     gps_calls = [args for name, args in mcp_calls if name == "set_gps"]
     assert len(gps_calls) == 2
-    rover_gps = next(c for c in gps_calls if c["photo_ids"][0].endswith("IMG_ROVER_01.JPG"))
-    assert rover_gps["latitude"] == pytest.approx(32.7155, abs=1e-3)
-    assert rover_gps["longitude"] == pytest.approx(-114.7310, abs=1e-3)
+    interp_gps = next(c for c in gps_calls if c["photo_ids"][0].endswith("IMG_9803.HEIC"))
+    assert interp_gps["latitude"] == pytest.approx(32.7155, abs=1e-3)
+    assert interp_gps["longitude"] == pytest.approx(-114.7310, abs=1e-3)
 
 
 def test_stage_b_hot_to_cold_tiering_and_stage_c_sunset_safety_gates(tmp_path: Path):
