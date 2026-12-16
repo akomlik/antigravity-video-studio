@@ -103,10 +103,11 @@ Then run the streamlined workflow:
 │ STAGE 3: Zero-Bloat Storage Hygiene & Lightroom Review (agvs-hygiene -> storage_hygiene)      │
 │ • Recipe-Only GDrive (<2 MB/project): build scratch routed to ~/Movies/Cache_And_Previews/    │
 │ • Event/Trip Lightroom Import: copies keeper .HEIC/RAW camera masters (banning Rover stills!)  │
-│   into ~/Pictures/YEAR/ (e.g. 2026-09-Mallorca, 2026-12-Palm_Springs), 0 presets, Pick-flagged │
-│   in 'AGVS / Last Import — To Review' with GPX geotags & hierarchical keywords                 │
+│   into ~/Pictures/YEAR/ (e.g. 2026-09-Mallorca, 2026-12-Palm_Springs), 0 presets, unflagged   │
+│   in 'AGVS / Last Import — To Review' (Green label + AGVS|Movies|<movie-name> + tombstones)   │
+│ • Direct Delete Inside Collection: Cmd+Opt+Shift+Delete deletes junk straight from LR & disk  │
 │ • Post-Publish Lifecycle: archives ~1.5 GB 4K masters to /Volumes/Crucial-4T/Masters/YEAR/,   │
-│   cleans Exports/ & build scratch, and purges raw .MP4/.MOV rolls past --grace-days           │
+│   keeps active event local for Best-Of re-mining, and symlinks whole folders on cold SSD      │
 └───────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -268,6 +269,29 @@ Full architecture & Lightroom Classic guide: [**`docs/ARCHIVAL_RESTORE_AND_LIGHT
 4. **Declarative AGVS v3.0 Timeline Integration (`timeline_spec.json`):**
    - `"archival_treatment"`: `"none"` | `"memory_dissolve"` (zero-API reuse of Lightroom `<Stem>-NN` siblings, holding B&W for `~30%` then `1.0s` cross-dissolving into color under unified Ken Burns motion) | `"restored_color"` | `"restored_bw"` | `"living_parallax"` (`4K 30fps` `<= 3%` depth drift).
    - `"outpaint_16x9": true` and `"conceptual_illustration"` (Warm Vintage editorial cutaway cards stamped `AGVS ILLUSTRATED RECONSTRUCTION` with zero English-only paragraph text, preserving `0.2s` lossless `universal_4k_remux`).
+
+---
+
+## 6a-2. Automated Lightroom Classic Still Import, Review & Direct-From-Collection Delete Guide (`agvs-hygiene import-stills`)
+
+Whenever AGVS imports original `.HEIC` / RAW camera masters from `~/Movies/YEAR/<project>/` into `~/Pictures/YEAR/<Trip_or_Event>/` (`./.venv/bin/agvs-hygiene import-stills --year 2026 --open-lr`), it replicates your exact manual **Previous Import** culling experience—without polluting flags or resurrecting deleted rejects:
+
+1. **Where to Review Fresh Imports (`Collections ▸ AGVS ▸ Last Import — To Review`):**
+   - Because Adobe's Lightroom Lua Plugin SDK (`LrCatalog:addPhoto`) bypasses Lightroom's interactive Import dialog, Lightroom's built-in `Catalog ▸ Previous Import` row never updates on automated imports.
+   - Instead, open the left **Library** sidebar, scroll below **Folders** to **Collections**, and click **`AGVS ▸ Last Import — To Review`**.
+   - Every new `import-stills` run **auto-clears the prior batch** before staging the newly imported photos, so `AGVS ▸ Last Import — To Review` holds *only* the latest unreviewed batch (1:1 parity with `Previous Import`).
+2. **Color Labels, Movie Attribution & Zero Flag Pollution:**
+   - **BleeqUP Rover Snapshots Strictly Banned:** Low-res Rover glasses stills (`IMG_<epoch>.JPG`, `BleeqUp_*`), BigClock calibration shots, and movie-folder `.jpg` conversions never enter Lightroom.
+   - **Event/Multi-Day Trip Folder Grouping:** Multi-week trips (including side excursions like the Mexico Dental leg during the Dec 2026 Palm Springs trip) group into unified folders (`~/Pictures/2026/2026-12-Palm_Springs`, `~/Pictures/2026/2026-09-Mallorca`), while standalone 1-day outings use named `<YYYY-MM-DD_Event>` folders (never bare `YYYY-MM-DD` date folders).
+   - **Unflagged (`U`) + `Green` Color Label for Movie Stills:** Zero Develop presets are applied and all imported photos arrive **unflagged (`U`)**, keeping `P` (`Pick`) and `X` (`Reject`) 100% free for your review. Stills actually used in a movie carry a **`Green` Color Label** and are attributed in the right-hand **Keyword List** under **`AGVS ▸ Movies ▸ <movie-name>`** (covering both current-trip `.HEIC`s and historical flashbacks, so you can click any movie keyword to see every still used in that film).
+3. **Deleting Junk Directly From the Collection (Without Navigating to the Folder!):**
+   - Inside any Lightroom Classic **Collection**, pressing plain **`Delete` (`⌫`)** only removes the photo from the collection (leaving it in the catalog and on disk).
+   - To **permanently delete selected junk photo(s) from BOTH the Lightroom Catalog AND disk (macOS Trash)** directly inside `AGVS ▸ Last Import — To Review` without navigating to the folder, press:
+     - **`Cmd + Opt + Shift + Delete` (`⌘⌥⇧⌫`)** *(Lightroom's "Splat-Delete" override — Note: this executes immediately with no confirmation dialog, sending the file straight to macOS Trash and stripping it from the catalog in one keystroke!)*
+4. **Permanent Never-Reimport Tombstone Ledger (`00_Archive_Indexes/lightroom_imported_stills_ledger.json`):**
+   - When you delete a photo from Lightroom Classic, Lightroom also deletes its internal `AgParsedImportHash` row—so `.lrcat` alone forgets you ever imported it.
+   - To prevent deleted junk (including movie-only stills you don't want to keep in your photo library) from ever coming back, AGVS permanently records every offered still in [`00_Archive_Indexes/lightroom_imported_stills_ledger.json`](./00_Archive_Indexes/lightroom_imported_stills_ledger.json) (keyed by project + event folder + filename + byte size, so future-year iPhone `IMG_0001` counter wraparounds still import normally).
+   - Once you delete a still with `⌘⌥⇧⌫`, future `agvs-hygiene import-stills` runs automatically skip it (`previously_reviewed_or_culled`), and lifecycle cleanup treats it as already reviewed. *(Pass `--force-reimport` only if you ever intentionally want to re-import a deleted `.HEIC` from a raw movie folder.)*
 
 ---
 

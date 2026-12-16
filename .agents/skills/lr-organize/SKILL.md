@@ -69,3 +69,16 @@ Once the user approves a batch of mappings:
    - Use `rename_keyword` (`{"keyword": "OldPathOrName", "new_name": "NewName"}`) for in-place spelling/case fixes where no target collision exists.
 5. **Immediate Rollback Support:**
    - If any batch operation needs immediate reversal, call `undo_last_step` with `{"confirm": true}` and re-run Stage 1 (`audit_lr_keywords.py`) to confirm catalog state.
+
+---
+
+## Companion Workflow: Automated Keeper Still Import, Review & Direct-From-Collection Delete (`agvs-hygiene import-stills`)
+
+1. **Staging Collection (`Collections ▸ AGVS ▸ Last Import — To Review`):**
+   - Because Adobe's Lua Plugin SDK (`LrCatalog:addPhoto`) bypasses Lightroom's interactive Import dialog, automated `agvs-hygiene import-stills --open-lr` runs never touch `Catalog ▸ Previous Import`.
+   - Instead, each new import batch auto-clears and populates **`Collections ▸ AGVS ▸ Last Import — To Review`** (`1:1` parity with `Previous Import`), leaving all imported photos **unflagged (`U`)** with `0` Develop presets applied, stamping interpolated GPX coordinates, marking movie-used stills with a **`Green` Color Label (`label: "green"`)**, and attributing every movie-used still (both current-trip `.HEIC`s and historical flashbacks) under **`AGVS ▸ Movies ▸ <movie-name>`**.
+2. **Deleting Junk Directly From the Collection (`Cmd + Opt + Shift + Delete` / `⌘⌥⇧⌫`):**
+   - Inside any Lightroom Classic Collection, plain `Delete` only removes the photo from the collection.
+   - Pressing **`Cmd + Opt + Shift + Delete` (`⌘⌥⇧⌫`)** ("Splat-Delete") immediately deletes the selected photo(s) from **both the Lightroom Catalog and disk (macOS Trash)** right inside `AGVS ▸ Last Import — To Review` without navigating to the folder (executes silently with no confirmation dialog).
+3. **Never-Reimport Tombstone Ledger (`00_Archive_Indexes/lightroom_imported_stills_ledger.json`):**
+   - Deleting a photo in Lightroom also removes its `AgParsedImportHash` row from `.lrcat`. AGVS prevents resurrecting culled stills (even movie-used ones deleted from Lightroom) by permanently recording every offered still in `00_Archive_Indexes/lightroom_imported_stills_ledger.json` (override only via `--force-reimport`).
