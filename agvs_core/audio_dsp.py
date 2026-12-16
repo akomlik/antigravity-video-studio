@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import find_binary, get_studio_root
+from agvs_core.config import find_binary, get_studio_root, resolve_project_scratch_file
 
 DEFAULT_BGM_RIDING_DB = -17.2
 MAX_BGM_RIDING_LUFS = -15.5
@@ -32,6 +32,7 @@ OUTDOOR_WIND_PRE_WORD_ATTACK_S = 0.25
 OUTDOOR_WIND_POST_WORD_DECAY_S = 0.45
 WHISPER_STEM_WORDS_CACHE_FILENAME = ".whisper_stem_words_v2_cache.json"
 ROCK_VO_MID_DIP_EQ = "equalizer=f=2200:t=q:w=1.2:g=-2.0"
+VOCAL_VO_PRESENCE_CARVE_EQ = "equalizer=f=1450:t=q:w=1.1:g=-3.5,equalizer=f=2650:t=q:w=1.2:g=-3.5"
 TTS_VOCAL_FRY_MIN_F0_HZ = 68.0
 _DEFAULT_WHISPER_MODEL = Path.home() / ".cache" / "whisper" / "ggml-large-v3-turbo.bin"
 
@@ -267,6 +268,101 @@ def is_rock_or_punchy_bgm_track(bgm_path: Path | str) -> bool:
         "matched_ride_music/",
     )
     return any(kw in s for kw in rock_keywords)
+
+
+def is_vocal_bgm_track(bgm_path: Path | str, meta: dict[str, Any] | None = None) -> bool:
+    """Return True when a BGM track likely contains sung lead vocals in the 1.0–3.2 kHz speech band."""
+    if isinstance(meta, dict) and "has_vocals" in meta and meta["has_vocals"] is not None:
+        return bool(meta["has_vocals"])
+    s = str(bgm_path).lower().replace("\\", "/")
+    fname = Path(s).stem
+    if any(tok in fname for tok in ("instrument", "_instruments", "backing_no_vocals", "no_vocal", "novocal", "karaoke")):
+        return False
+    if any(tok in s for tok in ("personal_music/", "matched_ride_music/", "itunes media/music/")):
+        return True
+    if any(tok in fname for tok in ("vocal", "lyric", "_feat_", "duet", "choir", "singer")):
+        return True
+    return False
+
+
+def resolve_epidemic_instrumental_stem(
+    bgm_path: Path | str,
+    studio_root: Path | None = None,
+) -> Path | None:
+    """Locate an Epidemic Sound vocal-free backing stem (`stems/<stem>/instruments.*` or `*_INSTRUMENTS.*`) if available.
+
+    If a 4-stem folder (`drums`, `bass`, `instruments`) was downloaded via `agvs_core.epidemic_sound --stems`,
+    combines `drums + bass + instruments` (excluding `melody`/lead vocals) into a cached `backing_no_vocals.wav`
+    so rhythm & bass punch stay intact while sung lead vocals drop out completely under speech.
+    """
+    p = Path(str(bgm_path))
+    if not p.is_absolute() and not p.exists():
+        root = studio_root or get_studio_root()
+        cand_rel = root / p
+        if cand_rel.exists():
+            p = cand_rel
+    if not p.exists():
+        return None
+    if not is_vocal_bgm_track(p):
+        return None
+
+    parent = p.parent
+    stem_name = p.stem
+
+    for ext in (p.suffix, ".mp3", ".wav", ".m4a"):
+        cand = parent / f"{stem_name}_INSTRUMENTS{ext}"
+        if cand.exists():
+            return cand
+
+    stems_dir = parent / "stems" / stem_name
+    if stems_dir.exists() and stems_dir.is_dir():
+        cached_backing = stems_dir / "backing_no_vocals.wav"
+        if cached_backing.exists() and cached_backing.stat().st_size > 4096:
+            return cached_backing
+        part_files: list[Path] = []
+        for part in ("drums", "bass", "instruments"):
+            found = next(
+                (stems_dir / f"{part}{ext}" for ext in (".wav", ".mp3", ".m4a") if (stems_dir / f"{part}{ext}").exists()),
+                None,
+            )
+            if found is not None:
+                part_files.append(found)
+        if len(part_files) >= 2:
+            ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+            in_args: list[str] = []
+            for pf in part_files:
+                in_args.extend(["-i", str(pf)])
+            mix_lbls = "".join(f"[{i}:a]" for i in range(len(part_files)))
+            res = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", *in_args,
+                    "-filter_complex", f"{mix_lbls}amix=inputs={len(part_files)}:duration=longest:dropout_transition=0:normalize=0[out]",
+                    "-map", "[out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(cached_backing),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode == 0 and cached_backing.exists():
+                return cached_backing
+        if len(part_files) == 1:
+            return part_files[0]
+
+    return None
+
+
+def build_vocal_stem_duck_blend_weights(
+    speech_windows: list[tuple[float, float]],
+    ramp_s: float = BGM_DUCK_RAMP_S,
+    merge_gap_s: float = BGM_SPEECH_MERGE_GAP_S,
+) -> tuple[str, str]:
+    """Return `(full_vocal_weight_expr, inst_stem_weight_expr)` crossfading `1->0` / `0->1` across merged speech windows."""
+    merged = merge_speech_windows(speech_windows, min_gap_s=merge_gap_s)
+    if not merged:
+        return "1.0", "0.0"
+    full_expr = build_bgm_ducking_volume_expr(merged, duck_db=80.0, ramp_s=ramp_s, merge_gap_s=merge_gap_s)
+    inst_expr = f"max(0.0,min(1.0,1.0-({full_expr})))"
+    return full_expr, inst_expr
 
 
 def calculate_bgm_gains(
@@ -636,49 +732,70 @@ def build_bgm_vo_midrange_duck_filter(
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
     total_dur_s: float | None = None,
     ramp_s: float = BGM_DUCK_RAMP_S,
+    studio_root: Path | None = None,
 ) -> str:
     """
-    Build an active-during-VO `-2.0 dB` @ `2.2 kHz` midrange dip (`equalizer=f=2200:t=q:w=1.2:g=-2.0`)
-    whenever `A4` narration plays over high-energy rock / aggressive / punchy guitar BGM, preventing
-    distorted guitar presence from masking voice-over intelligibility while leaving VO-free swells untouched.
+    Build active-during-speech spectral anti-masking filters on `A2` BGM while leaving VO-free swells untouched:
+      - Vocal tracks without a separate Epidemic Sound instrumental stem (`is_vocal_bgm_track == True`):
+        carves `-3.5 dB` across the `1.0–3.2 kHz` sung-vocal formant band (`1450 Hz` & `2650 Hz`, `VOCAL_VO_PRESENCE_CARVE_EQ`)
+        so sung lyrics never clash with spoken narration/dialogue.
+      - High-energy rock / punchy guitar tracks (`is_rock_or_punchy_bgm_track == True`):
+        applies `-2.0 dB` @ `2.2 kHz` (`ROCK_VO_MID_DIP_EQ`).
     """
     merged_vo = merge_speech_windows(vo_windows, min_gap_s=BGM_SPEECH_MERGE_GAP_S)
     if not merged_vo:
         return ""
 
+    vocal_spans: list[tuple[float, float]] = []
     rock_spans: list[tuple[float, float]] = []
     max_t = float(total_dur_s) if total_dur_s is not None and total_dur_s > 0 else max(ed for _, ed in merged_vo) + 10.0
     if bgm_tracks_spec and len(bgm_tracks_spec) > 0:
         for b_item in bgm_tracks_spec:
             if not isinstance(b_item, dict) or not b_item.get("file"):
                 continue
-            if is_rock_or_punchy_bgm_track(b_item["file"]):
-                bst = max(0.0, float(b_item.get("start_s", 0.0)))
-                bend = min(max_t, float(b_item.get("end_s", max_t)))
-                if bend > bst:
-                    rock_spans.append((bst, bend))
-    elif is_rock_or_punchy_bgm_track(bgm_track):
-        rock_spans.append((0.0, max_t))
-
-    if not rock_spans:
-        return ""
+            bst = max(0.0, float(b_item.get("start_s", 0.0)))
+            bend = min(max_t, float(b_item.get("end_s", max_t)))
+            if bend <= bst:
+                continue
+            b_file = b_item["file"]
+            has_inst_stem = resolve_epidemic_instrumental_stem(b_file, studio_root=studio_root) is not None
+            if not has_inst_stem and is_vocal_bgm_track(b_file, meta=b_item):
+                vocal_spans.append((bst, bend))
+            if is_rock_or_punchy_bgm_track(b_file):
+                rock_spans.append((bst, bend))
+    else:
+        has_inst_stem = resolve_epidemic_instrumental_stem(bgm_track, studio_root=studio_root) is not None
+        if not has_inst_stem and is_vocal_bgm_track(bgm_track):
+            vocal_spans.append((0.0, max_t))
+        if is_rock_or_punchy_bgm_track(bgm_track):
+            rock_spans.append((0.0, max_t))
 
     pad = max(0.05, float(ramp_s) * 0.5)
-    active_vo_over_rock: list[tuple[float, float]] = []
-    for vst, ved in merged_vo:
-        for rst, red in rock_spans:
-            ov_st = max(vst, rst)
-            ov_ed = min(ved, red)
-            if ov_ed > ov_st + 0.05:
-                active_vo_over_rock.append((max(0.0, ov_st - pad), min(max_t, ov_ed + pad)))
 
-    merged_active = merge_speech_windows(active_vo_over_rock, min_gap_s=BGM_SPEECH_MERGE_GAP_S)
-    if not merged_active:
-        return ""
+    def _intersect_enable(target_spans: list[tuple[float, float]]) -> str:
+        overlaps: list[tuple[float, float]] = []
+        for vst, ved in merged_vo:
+            for tst, ted in target_spans:
+                ov_st = max(vst, tst)
+                ov_ed = min(ved, ted)
+                if ov_ed > ov_st + 0.05:
+                    overlaps.append((max(0.0, ov_st - pad), min(max_t, ov_ed + pad)))
+        merged_ov = merge_speech_windows(overlaps, min_gap_s=BGM_SPEECH_MERGE_GAP_S)
+        if not merged_ov:
+            return ""
+        return "+".join(f"between(t,{st:.2f},{ed:.2f})" for st, ed in merged_ov)
 
-    enable_terms = [f"between(t,{st:.2f},{ed:.2f})" for st, ed in merged_active]
-    enable_expr = "+".join(enable_terms)
-    return f"{ROCK_VO_MID_DIP_EQ}:enable='{enable_expr}'"
+    chain_parts: list[str] = []
+    vocal_enable = _intersect_enable(vocal_spans)
+    if vocal_enable:
+        for eq_stage in VOCAL_VO_PRESENCE_CARVE_EQ.split(","):
+            chain_parts.append(f"{eq_stage}:enable='{vocal_enable}'")
+
+    rock_enable = _intersect_enable(rock_spans)
+    if rock_enable:
+        chain_parts.append(f"{ROCK_VO_MID_DIP_EQ}:enable='{rock_enable}'")
+
+    return ",".join(chain_parts)
 
 
 def verify_no_same_language_vo_dialog_overlap(
@@ -778,8 +895,10 @@ def prepare_paced_voiceovers(
             cue_key = cue["id"]
             start_s = float(cue["start_s"])
             max_dur = float(cue.get("max_dur_s", 25.0))
-            raw_wav = proj_dir / f"voiceover_{lang}_{cue_key}.wav"
-            paced_wav = proj_dir / f"voiceover_{lang}_{cue_key}_paced.wav"
+            raw_wav = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{cue_key}.wav")
+            paced_wav = resolve_project_scratch_file(
+                proj_dir, f"voiceover_{lang}_{cue_key}_paced.wav", for_write=raw_wav.exists()
+            )
             if raw_wav.exists():
                 pace_and_normalize_vo_cue(raw_wav, paced_wav, max_dur_s=max_dur)
             if paced_wav.exists():
@@ -1756,7 +1875,7 @@ def prepare_boosted_dialog_stems(
         if bd.get("stem_only", False) or not bd.get("source"):
             continue
         src = raw_dir / bd["source"]
-        dst = proj_dir / bd["stem_file"]
+        dst = resolve_project_scratch_file(proj_dir, bd["stem_file"], for_write=True)
         dst.parent.mkdir(parents=True, exist_ok=True)
         src_in = float(bd.get("src_in", 0.0))
         requested_dur = float(bd.get("stem_dur", bd["dur"]))
@@ -1906,7 +2025,7 @@ def build_broadcast_audio_mixes(
         if cut_num in bd_by_cut:
             prev_ambient_post_gain_db = None
             bd = bd_by_cut[cut_num]
-            stem_p = proj_dir / bd["stem_file"]
+            stem_p = resolve_project_scratch_file(proj_dir, bd["stem_file"])
             gain_db = float(bd.get("mix_gain_db", 0.0))
             stem_in = float(bd.get("stem_in", 0.0))
             stem_avail = (
@@ -2012,7 +2131,7 @@ def build_broadcast_audio_mixes(
         curr_t += dur
 
     dur_arg = f"{eff_total_dur:.6f}"
-    cam_stem = proj_dir / "camera_audio_master.wav"
+    cam_stem = resolve_project_scratch_file(proj_dir, "camera_audio_master.wav", for_write=True)
     if input_idx > 0:
         cam_mix_inputs = "".join(cam_labels)
         cam_fc = (
@@ -2037,7 +2156,7 @@ def build_broadcast_audio_mixes(
             capture_output=True,
         )
 
-    sfx_stem = proj_dir / "sfx_master.wav"
+    sfx_stem = resolve_project_scratch_file(proj_dir, "sfx_master.wav", for_write=True)
     valid_sfx = [
         sc
         for sc in sfx_cues
@@ -2099,7 +2218,8 @@ def build_broadcast_audio_mixes(
     eq_prefix = f"{eq_filter}," if eq_filter else ""
 
     # Pre-render continuous (or multi-phase crossfaded) un-ducked BGM bed at riding_gain_db, strictly clamped to eff_total_dur
-    bgm_bed_stem = proj_dir / "bgm_bed_master.wav"
+    bgm_bed_stem = resolve_project_scratch_file(proj_dir, "bgm_bed_master.wav", for_write=True)
+    bgm_inst_bed_stem: Path | None = None
     clamped_bgm_specs: list[dict[str, Any]] = []
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
         for b_item in bgm_tracks_spec:
@@ -2184,11 +2304,27 @@ def build_broadcast_audio_mixes(
             check=True,
             capture_output=True,
         )
+        inst_stem_src = resolve_epidemic_instrumental_stem(single_track_p, studio_root=studio_root)
+        if inst_stem_src is not None and inst_stem_src.exists():
+            bgm_inst_bed_stem = resolve_project_scratch_file(proj_dir, "bgm_inst_bed_master.wav", for_write=True)
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-stream_loop", "-1", "-i", str(inst_stem_src),
+                    "-af", (
+                        f"{trim_prefix}atrim=0:{dur_arg},asetpts=PTS-STARTPTS,{eq_prefix}volume={riding_gain_db:.1f}dB,"
+                        f"{lift_filter}afade=t=in:st=0.0:d={intro_d:.2f}:curve=hsin,"
+                        f"afade=t=out:st={outro_st:.2f}:d={outro_d:.2f}:curve=hsin"
+                    ),
+                    "-t", dur_arg, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bgm_inst_bed_stem),
+                ],
+                check=True,
+                capture_output=True,
+            )
 
     for lang in languages:
         avail_vo: list[tuple[float, float, Path]] = []
         for cue in vo_cues:
-            p = proj_dir / f"voiceover_{lang}_{cue['id']}_paced.wav"
+            p = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{cue['id']}_paced.wav")
             st_vo = float(cue["start_s"])
             if p.exists() and st_vo < eff_total_dur - 0.02:
                 vo_dur = min(get_audio_duration(p), max(0.02, eff_total_dur - st_vo))
@@ -2216,24 +2352,38 @@ def build_broadcast_audio_mixes(
             merge_gap_s=BGM_SPEECH_MERGE_GAP_S,
         )
         rock_vo_eq = build_bgm_vo_midrange_duck_filter(
-            vo_wins,
+            speech_wins,
             bgm_track,
             bgm_tracks_spec=clamped_bgm_specs if clamped_bgm_specs else bgm_tracks_spec,
             total_dur_s=eff_total_dur,
             ramp_s=BGM_DUCK_RAMP_S,
+            studio_root=studio_root,
         )
         rock_vo_eq_suffix = f",{rock_vo_eq}" if rock_vo_eq else ""
 
+        has_inst_bed = bool(bgm_inst_bed_stem is not None and bgm_inst_bed_stem.exists() and speech_wins)
+        vo_base_idx = 4 if has_inst_bed else 3
         vo_inputs: list[str] = []
         vo_parts: list[str] = []
         for vidx, (st_s, vo_dur, p) in enumerate(avail_vo):
             vo_inputs.extend(["-i", str(p)])
             vo_parts.append(
-                f"[{3 + vidx}:a]atrim=0:{vo_dur:.6f},volume=0.0dB,asetpts=PTS-STARTPTS,"
+                f"[{vo_base_idx + vidx}:a]atrim=0:{vo_dur:.6f},volume=0.0dB,asetpts=PTS-STARTPTS,"
                 f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},apad=whole_dur={dur_arg}s[vo{vidx}]"
             )
 
-        bgm_duck_chain = f"[0:a]volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
+        if has_inst_bed:
+            full_w, inst_w = build_vocal_stem_duck_blend_weights(
+                speech_wins, ramp_s=BGM_DUCK_RAMP_S, merge_gap_s=BGM_SPEECH_MERGE_GAP_S
+            )
+            bgm_duck_chain = (
+                f"[0:a]volume='{full_w}':eval=frame[bgm_full_w];"
+                f"[3:a]volume='{inst_w}':eval=frame[bgm_inst_w];"
+                f"[bgm_full_w][bgm_inst_w]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
+            )
+        else:
+            bgm_duck_chain = f"[0:a]volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
         if avail_vo:
             vo_mix = "".join(f"[vo{i}]" for i in range(len(avail_vo)))
             vo_fc = ";".join(vo_parts) + f";{vo_mix}amix=inputs={len(avail_vo)}:duration=first:dropout_transition=0:normalize=0[vo_master]"
@@ -2249,14 +2399,16 @@ def build_broadcast_audio_mixes(
                 f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
 
-        out_wav = proj_dir / f"full_audio_{lang}.wav"
-        out_m4a = proj_dir / f"full_audio_{lang}.m4a"
+        out_wav = resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.wav", for_write=True)
+        out_m4a = resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.m4a", for_write=True)
+        inst_input_args = ["-i", str(bgm_inst_bed_stem)] if has_inst_bed else []
         subprocess.run(
             [
                 ffmpeg_bin, "-y",
                 "-i", str(bgm_bed_stem),
                 "-i", str(cam_stem),
                 "-i", str(sfx_stem),
+                *inst_input_args,
                 *vo_inputs,
                 "-filter_complex", mix_fc,
                 "-map", "[norm_master]",
