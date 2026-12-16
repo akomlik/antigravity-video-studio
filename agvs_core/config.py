@@ -56,6 +56,7 @@ def load_config() -> dict:
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
             "cold_media_dir": "/Volumes/Crucial-4T/Movies",
+            "cold_masters_dir": "/Volumes/Crucial-4T/Masters",
             "archival_pulls_dir": "~/Movies/Archival_Pulls",
             "lightroom_catalog_dir": "~/Pictures/Lightroom",
             "pictures_import_dir": "~/Pictures",
@@ -135,6 +136,13 @@ def get_hot_media_dir() -> Path:
 def get_cold_media_dir() -> Path:
     override = os.environ.get("COLD_MEDIA_DIR") or os.environ.get("EXTERNAL_MOVIES_ROOT")
     val = override or _STORAGE.get("cold_media_dir", "/Volumes/Crucial-4T/Movies")
+    return Path(val).expanduser().resolve()
+
+
+def get_cold_masters_dir() -> Path:
+    """External SSD vault (`/Volumes/Crucial-4T/Masters`) for finished ~1.5 GB 4K master `.mp4` films."""
+    override = os.environ.get("AGVS_COLD_MASTERS_DIR", "").strip()
+    val = override or _STORAGE.get("cold_masters_dir", "/Volumes/Crucial-4T/Masters")
     return Path(val).expanduser().resolve()
 
 

@@ -44,6 +44,7 @@ from typing import Any, Callable, Optional
 from agvs_core.config import (
     get_build_scratch_root,
     get_cache_dir,
+    get_cold_masters_dir,
     get_cold_media_dir,
     get_exports_dir,
     get_hot_media_dir,
@@ -54,6 +55,7 @@ from agvs_core.config import (
 )
 from agvs_core.export_cleanup import (
     cleanup_verified_project_exports,
+    match_project_export_files,
     verify_project_publish_completion,
 )
 from agvs_core.flashback_lrcat import (
@@ -90,6 +92,7 @@ RECIPE_EXACT_FILENAMES = {
     "facebook_promo.md",
     "qa_audit_report.md",
     "lightroom_stills_imported.json",
+    "master_archive_receipt.json",
 }
 RECIPE_SUFFIXES = {".fcproj", ".srt"}
 TRANSIENT_CATALOG_DIRS = {"overlays", ".proxies", ".flashback_candidates", "generated"}
@@ -372,11 +375,251 @@ def _resolve_raw_media_dir_for_catalog(
 # ---------------------------------------------------------------------------
 
 
+def archive_published_4k_masters(
+    cat_dir: Path | str,
+    *,
+    exports_dir: Optional[Path] = None,
+    cold_masters_root: Optional[Path] = None,
+    studio_root: Optional[Path] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Copy finished 4K master `.mp4` exports (`~1.5 GB`) to `/Volumes/Crucial-4T/Masters/<YEAR>/` when mounted.
+
+    Skips transient `_1080p` Flickr downscales and `.srt` sidecars (which already live in `cat_dir`).
+    When `Crucial-4T` is unmounted (e.g., while traveling), returns `status='deferred_cold_drive_unmounted'`
+    so the caller can either keep the `~1.5 GB` 4K master staged in `~/Movies/Exports/` until home or skip.
+    """
+    cat_p = Path(cat_dir).expanduser().resolve()
+    root = (studio_root or get_studio_root()).resolve()
+    pub = verify_project_publish_completion(cat_p, studio_root=root)
+    if not pub["ready_to_clean"]:
+        return {
+            "project_name": cat_p.name,
+            "status": "protected_unpublished",
+            "archived_files": [],
+            "archived_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    year_str = cat_p.parent.name
+    eff_exports = (exports_dir or (get_exports_dir() / year_str)).expanduser().resolve()
+    eff_masters_root = (cold_masters_root or get_cold_masters_dir()).expanduser().resolve()
+    matched = match_project_export_files(eff_exports, cat_p.name)
+    master_mp4s = [
+        f
+        for f in matched
+        if f.suffix.lower() in {".mp4", ".mov"}
+        and "_1080p" not in f.stem.lower()
+        and "_voice_audition" not in f.stem.lower()
+    ]
+    if not master_mp4s:
+        receipt_p = cat_p / "master_archive_receipt.json"
+        return {
+            "project_name": cat_p.name,
+            "status": "already_archived" if receipt_p.exists() else "no_export_masters_found",
+            "archived_files": [],
+            "archived_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    if not _is_cold_destination_mounted(eff_masters_root):
+        return {
+            "project_name": cat_p.name,
+            "status": "deferred_cold_drive_unmounted",
+            "cold_masters_root": str(eff_masters_root),
+            "staged_files": [f.name for f in master_mp4s],
+            "archived_files": [],
+            "archived_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    dest_year_dir = eff_masters_root / year_str
+    total_bytes = sum(f.stat().st_size for f in master_mp4s)
+    cand_mb = round(total_bytes / (1024 * 1024), 2)
+    archived_names = [f.name for f in master_mp4s]
+
+    if not dry_run:
+        dest_year_dir.mkdir(parents=True, exist_ok=True)
+        for src_f in master_mp4s:
+            dst_f = dest_year_dir / src_f.name
+            if not dst_f.exists() or dst_f.stat().st_size != src_f.stat().st_size:
+                shutil.copy2(src_f, dst_f)
+            if not dst_f.exists() or dst_f.stat().st_size != src_f.stat().st_size:
+                raise RuntimeError(f"4K Master archive byte-parity check failed on {dst_f}")
+
+        receipt = {
+            "project_name": cat_p.name,
+            "archived_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "masters_dir": str(dest_year_dir),
+            "archived_files": archived_names,
+            "archived_mb": cand_mb,
+            "youtube_url": pub["youtube_url"],
+            "flickr_url": pub["flickr_url"],
+        }
+        (cat_p / "master_archive_receipt.json").write_text(
+            json.dumps(receipt, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    return {
+        "project_name": cat_p.name,
+        "status": "archived" if not dry_run else "dry_run_ready",
+        "masters_dir": str(dest_year_dir),
+        "archived_files": archived_names,
+        "archived_mb": cand_mb if not dry_run else 0.0,
+        "candidate_mb": cand_mb,
+        "dry_run": dry_run,
+    }
+
+
+def _is_special_milestone_raw_preserved(cat_dir: Path) -> bool:
+    """Return True if `Storyboard.md` sets `preserve_raw_archive: true` (e.g. 40y reunion / milestone films)."""
+    sb_p = cat_dir / "Storyboard.md"
+    if not sb_p.exists():
+        return False
+    txt = sb_p.read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"^\s*preserve_raw_archive\s*:\s*true\b", txt, re.IGNORECASE | re.MULTILINE))
+
+
+def purge_published_raw_video(
+    cat_dir: Path | str,
+    *,
+    grace_days: int = 14,
+    today: Optional[dt.date] = None,
+    raw_media_dir: Optional[Path] = None,
+    lrcat_path: Optional[Path] = None,
+    studio_root: Optional[Path] = None,
+    confirm_purge: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Magic-Movie-style post-publish raw footage cleanup directly from `~/Movies/<YEAR>/<project>/`.
+
+    Once a routine film is verified live on YouTube + Flickr (or `flickr_publishing: skip`), all keeper
+    `.HEIC`/still originals are verified imported into Lightroom Classic, and `age_days >= grace_days`
+    (default 14 days; `0` for immediate road-trip cleanup), deletes raw `.MP4`/`.MOV`/`DJI_*_D.WAV` rolls
+    without requiring external SSD tiering—unless `Storyboard.md` marks `preserve_raw_archive: true`
+    (special milestone events like reunions/anniversaries).
+    """
+    cat_p = Path(cat_dir).expanduser().resolve()
+    root = (studio_root or get_studio_root()).resolve()
+    pub = verify_project_publish_completion(cat_p, studio_root=root)
+    if not pub["ready_to_clean"]:
+        return {
+            "project_name": cat_p.name,
+            "status": "protected_unpublished",
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    if _is_special_milestone_raw_preserved(cat_p):
+        return {
+            "project_name": cat_p.name,
+            "status": "protected_special_milestone",
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    eff_today = today or dt.date.today()
+    proj_date = parse_project_date(cat_p)
+    if proj_date is None:
+        return {
+            "project_name": cat_p.name,
+            "status": "skipped_unknown_project_date",
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    age_days = (eff_today - proj_date).days
+    if age_days < grace_days:
+        return {
+            "project_name": cat_p.name,
+            "status": "retained_within_grace_window",
+            "age_days": age_days,
+            "grace_days": grace_days,
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    eff_raw = (
+        Path(raw_media_dir).expanduser().resolve()
+        if raw_media_dir is not None
+        else _resolve_raw_media_dir_for_catalog(cat_p)
+    )
+    if not eff_raw or not eff_raw.exists():
+        return {
+            "project_name": cat_p.name,
+            "status": "no_raw_media_dir",
+            "age_days": age_days,
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    stills_ok, missing_stills = _verify_keeper_stills_archived_in_lr(cat_p, eff_raw, lrcat_path=lrcat_path)
+    if not stills_ok:
+        return {
+            "project_name": cat_p.name,
+            "status": "blocked_unimported_keeper_stills",
+            "age_days": age_days,
+            "missing_keeper_stills": missing_stills,
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    raw_video_files: list[Path] = []
+    for entry in sorted(eff_raw.rglob("*")):
+        if not entry.is_file():
+            continue
+        ext = entry.suffix.lower()
+        low_name = entry.name.lower()
+        if ext in SUNSET_RAW_VIDEO_EXTS or (low_name.startswith("dji_") and low_name.endswith("_d.wav")):
+            raw_video_files.append(entry)
+
+    if not raw_video_files:
+        return {
+            "project_name": cat_p.name,
+            "status": "already_purged",
+            "age_days": age_days,
+            "freed_mb": 0.0,
+            "dry_run": dry_run,
+        }
+
+    cand_mb = round(sum(p.stat().st_size for p in raw_video_files) / (1024 * 1024), 2)
+    if not dry_run and not confirm_purge:
+        return {
+            "project_name": cat_p.name,
+            "status": "requires_confirm_purge",
+            "age_days": age_days,
+            "candidate_mb": cand_mb,
+            "freed_mb": 0.0,
+            "video_files": [p.name for p in raw_video_files],
+            "dry_run": dry_run,
+        }
+
+    if not dry_run and confirm_purge:
+        for vf in raw_video_files:
+            vf.unlink(missing_ok=True)
+        # Also clean up `.proxies/`, `.flashback_candidates/`, and `.HEIC`-duplicate `.jpg`s
+        stage_a_purge_published_transients(cat_p, raw_media_dir=eff_raw, studio_root=root, dry_run=False)
+
+    return {
+        "project_name": cat_p.name,
+        "status": "raw_video_purged" if not dry_run else "dry_run_ready",
+        "age_days": age_days,
+        "youtube_url": pub["youtube_url"],
+        "candidate_mb": cand_mb,
+        "freed_mb": cand_mb if not dry_run else 0.0,
+        "video_files": [p.name for p in raw_video_files],
+        "dry_run": dry_run,
+    }
+
+
 def stage_a_purge_published_transients(
     cat_dir: Path | str,
     *,
     raw_media_dir: Optional[Path] = None,
     exports_dir: Optional[Path] = None,
+    cold_masters_root: Optional[Path] = None,
+    archive_masters_if_mounted: bool = True,
     cache_dir: Optional[Path] = None,
     scratch_root: Optional[Path] = None,
     studio_root: Optional[Path] = None,
@@ -409,6 +652,17 @@ def stage_a_purge_published_transients(
 
     purged_targets: list[str] = []
     candidate_bytes = 0
+    master_archive_res: Optional[dict[str, Any]] = None
+
+    # 0. Opportunistically copy finished ~1.5 GB 4K master `.mp4` to `/Volumes/Crucial-4T/Masters/<YEAR>/` if mounted
+    if archive_masters_if_mounted:
+        master_archive_res = archive_published_4k_masters(
+            cat_p,
+            exports_dir=eff_exports,
+            cold_masters_root=cold_masters_root,
+            studio_root=root,
+            dry_run=dry_run,
+        )
 
     # 1. Exports (`~/Movies/Exports/<YEAR>/<project>*`)
     exp_res = cleanup_verified_project_exports(
@@ -471,6 +725,7 @@ def stage_a_purge_published_transients(
         "candidate_mb": cand_mb,
         "freed_mb": cand_mb if not dry_run else 0.0,
         "purged_targets": purged_targets,
+        "master_archive": master_archive_res,
         "dry_run": dry_run,
     }
 
@@ -1420,7 +1675,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_imp.add_argument("--burst-window-s", type=float, default=2.5, help="Burst deduplication window in seconds (default: 2.5)")
     p_imp.add_argument("--dry-run", action="store_true", help="Preview keeper selection & GPX geotags without importing")
 
-    p_life = sub.add_parser("lifecycle", help="Run Stage A (immediate purge), Stage B (>45d cold SSD tier), and/or Stage C (>365d sunset)")
+    p_life = sub.add_parser("lifecycle", help="Run Stage A (immediate purge + optional 4K master archive), Stage B (>45d cold SSD tier), and/or Stage C (>365d sunset)")
     p_life.add_argument("--stage", choices=["a", "b", "c", "all"], default="a", help="Lifecycle stage(s) to execute (default: a)")
     p_life.add_argument("--year", help="Filter by 4-digit year")
     p_life.add_argument("--project", help="Filter by exact project folder name")
@@ -1428,6 +1683,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_life.add_argument("--sunset-after-days", type=int, default=365, help="Stage C cold video sunset threshold in days (default: 365)")
     p_life.add_argument("--confirm-sunset", action="store_true", help="Explicit confirmation required for Stage C raw video deletion")
     p_life.add_argument("--dry-run", action="store_true", help="Preview freed space without deleting or moving files")
+
+    p_praw = sub.add_parser("purge-raw", help="Magic-Movie-style raw camera footage purge once YT+Flickr+Lightroom stills are verified")
+    p_praw.add_argument("--year", help="Filter by 4-digit year")
+    p_praw.add_argument("--project", help="Filter by exact project folder name")
+    p_praw.add_argument("--grace-days", type=int, default=14, help="Post-ride grace window in days (default: 14; pass 0 for immediate)")
+    p_praw.add_argument("--confirm", action="store_true", help="Confirm deletion of raw .MP4/.MOV camera rolls")
+    p_praw.add_argument("--dry-run", action="store_true", help="Preview reclaimable GB without deleting files")
 
     args = parser.parse_args(argv)
     root = get_studio_root()
@@ -1488,6 +1750,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                         dry_run=args.dry_run,
                     )
                 )
+    elif args.command == "purge-raw":
+        for cat_p in projects:
+            results.append(
+                purge_published_raw_video(
+                    cat_p,
+                    grace_days=args.grace_days,
+                    studio_root=root,
+                    confirm_purge=args.confirm,
+                    dry_run=args.dry_run,
+                )
+            )
 
     print(json.dumps({"count": len(results), "results": results}, indent=2, ensure_ascii=False))
     return 0

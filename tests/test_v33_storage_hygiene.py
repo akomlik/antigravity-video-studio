@@ -19,10 +19,12 @@ from agvs_core.config import (
     resolve_project_scratch_file,
 )
 from agvs_core.storage_hygiene import (
+    archive_published_4k_masters,
     audit_studio_storage_hygiene,
     evacuate_catalog_transient_files,
     find_heic_or_raw_duplicate_jpegs,
     import_project_keeper_stills_to_lightroom,
+    purge_published_raw_video,
     resolve_lightroom_event_folder,
     stage_a_purge_published_transients,
     stage_b_tier_hot_to_cold_ssd,
@@ -522,3 +524,103 @@ def test_stage_b_hot_to_cold_tiering_and_stage_c_sunset_safety_gates(tmp_path: P
     audit = audit_studio_storage_hygiene(env["studio_root"], year="2025")
     assert audit["project_count"] == 1
     assert audit["total_gdrive_transient_mb"] == 0.0
+
+
+def test_archive_4k_masters_and_magic_movie_purge_raw_with_milestone_protection(tmp_path: Path):
+    env = _create_mock_studio(tmp_path)
+    masters_root = tmp_path / "cold_crucial" / "Masters"
+    masters_root.mkdir(parents=True)
+
+    proj_name = "2026-11-10_Routine_Ride"
+    cat_dir = env["studio_root"] / "04_Project_Catalog" / "2026" / proj_name
+    raw_dir = env["hot_root"] / "2026" / proj_name
+    exp_dir = env["exports_root"] / "2026"
+    for d in (cat_dir, raw_dir, exp_dir):
+        d.mkdir(parents=True)
+
+    # Exports: 4K EN master, 4K RU master, plus transient 1080p Flickr transcode (1080p must NOT be archived!)
+    (exp_dir / f"{proj_name}.mp4").write_bytes(b"4K_EN_MASTER" * 500)
+    (exp_dir / f"{proj_name}_RU.mp4").write_bytes(b"4K_RU_MASTER" * 500)
+    (exp_dir / f"{proj_name}_RU_1080p.mp4").write_bytes(b"1080P_FLICKR" * 200)
+    (raw_dir / "DJI_RAW.MP4").write_bytes(b"RAW_ROLL" * 2000)
+    (raw_dir / "IMG_KEEP.HEIC").write_bytes(b"KEEPER_HEIC" * 300)
+
+    (cat_dir / "Storyboard.md").write_text("# Ride\n", encoding="utf-8")
+    (cat_dir / "youtube_metadata.json").write_text(
+        json.dumps({
+            "published_youtube_url": "https://www.youtube.com/watch?v=r111",
+            "published_flickr_url": "https://www.flickr.com/photos/apkom/111",
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Stage A copies 4K masters (excluding `_1080p`) to `Crucial-4T/Masters/2026/` before deleting `Exports/`
+    res_a = stage_a_purge_published_transients(
+        cat_dir,
+        raw_media_dir=raw_dir,
+        exports_dir=exp_dir,
+        cold_masters_root=masters_root,
+        cache_dir=env["cache_dir"],
+        scratch_root=env["scratch_root"],
+        studio_root=env["studio_root"],
+    )
+    assert res_a["status"] == "purged"
+    assert res_a["master_archive"]["status"] == "archived"
+    assert sorted(res_a["master_archive"]["archived_files"]) == [f"{proj_name}.mp4", f"{proj_name}_RU.mp4"]
+    assert (masters_root / "2026" / f"{proj_name}.mp4").exists()
+    assert (masters_root / "2026" / f"{proj_name}_RU.mp4").exists()
+    assert not (masters_root / "2026" / f"{proj_name}_RU_1080p.mp4").exists()
+    assert not (exp_dir / f"{proj_name}.mp4").exists()
+
+    # 2. Magic-Movie raw purge blocks if keeper `.HEIC` is not yet in Lightroom!
+    lrcat_empty = tmp_path / "Empty2.lrcat"
+    conn = sqlite3.connect(lrcat_empty)
+    conn.execute("CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, baseName TEXT, extension TEXT)")
+    conn.commit()
+    conn.close()
+
+    res_blocked = purge_published_raw_video(
+        cat_dir,
+        grace_days=14,
+        today=dt.date(2026, 12, 15),
+        raw_media_dir=raw_dir,
+        lrcat_path=lrcat_empty,
+        studio_root=env["studio_root"],
+        confirm_purge=True,
+    )
+    assert res_blocked["status"] == "blocked_unimported_keeper_stills"
+    assert (raw_dir / "DJI_RAW.MP4").exists()
+
+    # 3. Special milestone flag (`preserve_raw_archive: true`, e.g. 40y graduation reunion) protects raw footage!
+    (cat_dir / "lightroom_stills_imported.json").write_text(
+        json.dumps({"imported_files": ["IMG_KEEP.HEIC"]}),
+        encoding="utf-8",
+    )
+    (cat_dir / "Storyboard.md").write_text("# Reunion\npreserve_raw_archive: true\n", encoding="utf-8")
+    res_milestone = purge_published_raw_video(
+        cat_dir,
+        grace_days=14,
+        today=dt.date(2026, 12, 15),
+        raw_media_dir=raw_dir,
+        lrcat_path=lrcat_empty,
+        studio_root=env["studio_root"],
+        confirm_purge=True,
+    )
+    assert res_milestone["status"] == "protected_special_milestone"
+    assert (raw_dir / "DJI_RAW.MP4").exists()
+
+    # 4. Routine ride (`preserve_raw_archive` absent) purges raw `.MP4` cleanly after 14d grace + `--confirm`!
+    (cat_dir / "Storyboard.md").write_text("# Routine Ride\n", encoding="utf-8")
+    res_purged = purge_published_raw_video(
+        cat_dir,
+        grace_days=14,
+        today=dt.date(2026, 12, 15),
+        raw_media_dir=raw_dir,
+        lrcat_path=lrcat_empty,
+        studio_root=env["studio_root"],
+        confirm_purge=True,
+    )
+    assert res_purged["status"] == "raw_video_purged"
+    assert not (raw_dir / "DJI_RAW.MP4").exists()
+    assert (masters_root / "2026" / f"{proj_name}.mp4").exists()
+
