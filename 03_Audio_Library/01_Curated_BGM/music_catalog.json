@@ -1666,6 +1666,59 @@
       "saved_at": "2026-12-11T20:38:05.381468+00:00",
       "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/090bpm_Angry_UpAndAtThem_ES_WillHarrison.mp3",
       "relpath": "03_Punchy_Climbs/090bpm_Angry_UpAndAtThem_ES_WillHarrison.mp3"
+    },
+    {
+      "filename": "117bpm_Dynamic_GoneTomorrow_ES_JimmyWahlsteen.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 117,
+      "beat_interval_s": 0.513,
+      "mood": "Dynamic",
+      "title": "Gone Tomorrow",
+      "artist": "Jimmy Wahlsteen",
+      "epidemic_id": "abc71530-6a57-3a36-83b2-c20cc8cd0c69",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 188.7,
+      "notes": "Epidemic Sound (188.7s)",
+      "saved_at": "2026-12-16T06:47:53.405482+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/117bpm_Dynamic_GoneTomorrow_ES_JimmyWahlsteen.mp3",
+      "relpath": "02_Scenic_Wonder/117bpm_Dynamic_GoneTomorrow_ES_JimmyWahlsteen.mp3"
+    },
+    {
+      "filename": "141bpm_Dynamic_LongLongStride_ES_PeterCrosby.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 141,
+      "beat_interval_s": 0.426,
+      "mood": "Dynamic",
+      "title": "Long Long Stride",
+      "artist": "Peter Crosby",
+      "epidemic_id": "fb0158e0-e864-4eaa-bb11-fb9176af8108",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 183.8,
+      "notes": "Epidemic Sound (183.8s)",
+      "saved_at": "2026-12-16T06:48:23.558299+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/141bpm_Dynamic_LongLongStride_ES_PeterCrosby.mp3",
+      "relpath": "03_Punchy_Climbs/141bpm_Dynamic_LongLongStride_ES_PeterCrosby.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/141bpm_Dynamic_LongLongStride_ES_PeterCrosby/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/141bpm_Dynamic_LongLongStride_ES_PeterCrosby/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/141bpm_Dynamic_LongLongStride_ES_PeterCrosby/instruments.mp3"
+      }
+    },
+    {
+      "filename": "108bpm_Dynamic_HowToGoOnInstrumentalVersi_ES_MikeParr.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 108,
+      "beat_interval_s": 0.556,
+      "mood": "Dynamic",
+      "title": "How to Go On (Instrumental Version)",
+      "artist": "Mike Parr",
+      "epidemic_id": "28aa47f2-2b39-3605-a0df-7238cdf9a596",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 184.7,
+      "notes": "Epidemic Sound (184.7s)",
+      "saved_at": "2026-12-16T06:48:34.673693+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/108bpm_Dynamic_HowToGoOnInstrumentalVersi_ES_MikeParr.mp3",
+      "relpath": "01_Rolling_Cadence/108bpm_Dynamic_HowToGoOnInstrumentalVersi_ES_MikeParr.mp3"
     }
   ]
 }
