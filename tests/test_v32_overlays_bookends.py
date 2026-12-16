@@ -675,3 +675,70 @@ def test_split_screen_per_panel_corner_labels_4k_rgba_and_multicam_lab(tmp_path:
         assert lim.size == (3840, 2160)
         assert lim.getpixel((180, 380))[3] >= 210
         assert lim.getpixel((2100, 380))[3] >= 210
+
+
+def test_v33_whisper_prompt_hallucination_purge_and_gpx_grade_clamp() -> None:
+    from agvs_core.motion_graphics import _extract_climb_series
+    from agvs_core.vintage_cards import _is_whisper_hallucination
+
+    assert _is_whisper_hallucination("Взрыв.")
+    assert _is_whisper_hallucination("Аплодисменты.")
+    assert _is_whisper_hallucination("Майорка-болталка, гулялка-болта, гулялка-болта.")
+    assert _is_whisper_hallucination("45 миль, 1,700 кольории.")
+    assert not _is_whisper_hallucination("Новое место, как на Майорке!")
+
+    cleaned = ensure_foreign_speech_v3_cards(
+        [
+            {
+                "kind": "translation_subtitle",
+                "file": "sub_cut12_same_spot.png",
+                "start_s": 100.4,
+                "dur_s": 8.0,
+                "spoken_lang": "en",
+                "spoken": "And I am here, same spot, Indian Canyons!",
+                "russian": "Ну вот я и здесь — то самое место, Индиан-Каньонс!",
+            },
+            {
+                "kind": "translation_subtitle",
+                "file": "sub_auto_cut12_1215_ru.png",
+                "start_s": 108.5,
+                "dur_s": 3.1,
+                "spoken_lang": "ru",
+                "spoken": "Взрыв.",
+                "english": "Взрыв.",
+            },
+            {
+                "kind": "translation_subtitle",
+                "file": "sub_auto_cut36_4087_ru.png",
+                "start_s": 389.9,
+                "dur_s": 8.5,
+                "spoken_lang": "ru",
+                "spoken": "Майорка-болталка, гулялка-болта, гулялка-болта.",
+                "english": "Mallorca chat, party chat, party chat.",
+            },
+            {
+                "kind": "translation_subtitle",
+                "file": "sub_auto_cut44_4679_ru.png",
+                "start_s": 449.1,
+                "dur_s": 8.5,
+                "spoken_lang": "ru",
+                "spoken": "45 миль, 1,700 кольории.",
+                "english": "45 miles, 1,700 calories.",
+            },
+        ],
+        [{"cut_num": 12, "source": "DJI_0007.MP4", "src_in": 44.6, "dur": 9.4, "a1_gain": -60.0}],
+        edition="en",
+        run_whisper=False,
+    )
+    assert [o["file"] for o in cleaned] == ["sub_cut12_same_spot.png"]
+
+    # Clamp 1-second -141% GPS derivative spikes in animated_climb_profile
+    gpx_pts = [
+        {"ele_m": 200.0, "grad_pct": 5.2, "dist_km": 10.0},
+        {"ele_m": 202.0, "grad_pct": -141.0, "dist_km": 10.02},
+        {"ele_m": 215.0, "grad_pct": 48.5, "dist_km": 10.25},
+        {"ele_m": 240.0, "grad_pct": 7.4, "dist_km": 10.60},
+    ]
+    series = _extract_climb_series({"start_idx": 0, "end_idx": 3}, gpx_pts, n_samples=16)
+    assert min(series["grad"]) >= -25.0
+    assert max(series["grad"]) <= 30.0

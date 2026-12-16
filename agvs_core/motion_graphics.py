@@ -153,7 +153,8 @@ def _extract_climb_series(
         e_idx = max(s_idx + 2, min(len(pts) - 1, e_idx))
         sub = pts[s_idx : e_idx + 1]
         eles_m = [float(p.get("ele_m", float(p.get("ele_ft", 0.0)) * 0.3048)) for p in sub]
-        grads = [float(p.get("grad_pct", 0.0)) for p in sub]
+        # Clamp raw 1Hz GPX derivative spikes (e.g. -141% on stopped/turnaround ticks) to physical road-cycling bounds
+        grads = [max(-25.0, min(30.0, float(p.get("grad_pct", 0.0)))) for p in sub]
         d0_km = float(sub[0].get("dist_km", float(sub[0].get("dist_mi", 0.0)) * 1.60934))
         d1_km = float(sub[-1].get("dist_km", float(sub[-1].get("dist_mi", 0.0)) * 1.60934))
         dist_km = max(0.1, d1_km - d0_km)

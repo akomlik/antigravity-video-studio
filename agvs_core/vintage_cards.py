@@ -152,7 +152,7 @@ def _load_font(size: int, bold: bool = False, text: str = "") -> ImageFont.FreeT
 # ---------------------------------------------------------------------------
 # Continuous-Take Multi-Sentence Speech Pagination
 # ---------------------------------------------------------------------------
-FOREIGN_SPEECH_SCAN_CACHE_VERSION = "v3.2.2_clean_homoglyphs"
+FOREIGN_SPEECH_SCAN_CACHE_VERSION = "v3.3.1_unbiased_lang_detect"
 
 _MIXED_CYR_DIGRAPHS: tuple[tuple[str, str], ...] = (
     ("shch", "щ"),
@@ -3791,6 +3791,14 @@ _WHISPER_HALLUCINATION_SUBSTRINGS = (
     "(wind",
     "а.семкин",
     "а.егорова",
+    "майорка-болталка",
+    "гулялка-болта",
+    "гулалка-болта",
+    "кольории",
+    "кольори",
+    "[аплодисменты]",
+    "[взрыв]",
+    "[смех]",
 )
 
 _OFFLINE_PHRASE_TRANSLATIONS: list[tuple[str, str, str]] = [
@@ -3837,7 +3845,22 @@ def _is_whisper_hallucination(text: str) -> bool:
     if not t:
         return True
     low = t.lower()
-    if low in {"thank you.", "thank you", "спасибо.", "спасибо", "хорошо.", "ладно."}:
+    if low in {
+        "thank you.",
+        "thank you",
+        "спасибо.",
+        "спасибо",
+        "хорошо.",
+        "ладно.",
+        "взрыв.",
+        "взрыв",
+        "аплодисменты.",
+        "аплодисменты",
+        "смех.",
+        "смех",
+        "музыка.",
+        "музыка",
+    }:
         return True
     if any(sub in low for sub in _WHISPER_HALLUCINATION_SUBSTRINGS):
         return True
@@ -3987,7 +4010,9 @@ def _scan_subwindow_whisper_auto(
     """Run local `whisper-cli -l auto` on a `[ss_s, ss_s + dur_s]` sub-window to detect mixed-language code-switches."""
     if dur_s < 0.8 or not video_path.exists():
         return []
-    cache_key = f"wh2:{video_path.name}:{ss_s:.2f}:{dur_s:.2f}"
+    clean_hint = strip_unicode_emojis(prompt_hint or "").strip()
+    use_cyr_prompt = bool(re.search(r"[\u0400-\u04FF]", clean_hint))
+    cache_key = f"wh3:{video_path.name}:{ss_s:.2f}:{dur_s:.2f}:{int(use_cyr_prompt)}"
     if isinstance(cache_dict, dict) and cache_key in cache_dict:
         cached = cache_dict[cache_key]
         if isinstance(cached, list):
@@ -3998,7 +4023,7 @@ def _scan_subwindow_whisper_auto(
                     e_copy["text"] = sanitize_whisper_spoken_text(
                         str(e_copy.get("text") or ""), str(e_copy.get("language") or "")
                     )
-                    if e_copy["text"]:
+                    if e_copy["text"] and not _is_whisper_hallucination(e_copy["text"]):
                         out_cached.append(e_copy)
             return out_cached
 
@@ -4044,10 +4069,9 @@ def _scan_subwindow_whisper_auto(
                 cache_dict[cache_key] = []
             return []
 
-        ctx_prompt = (
-            "Майорка, как на Майорке, Палм-Спрингс, проездка-болталка, гулялка-болталка, Нина, Гармин. "
-            + strip_unicode_emojis(prompt_hint)
-        ).strip()[:220]
+        # Never inject a hardcoded Cyrillic vocabulary prompt into `-l auto`: priming Whisper's decoder
+        # with Cyrillic tokens causes false Russian prompt-echo hallucinations on wind/breath and phonetic
+        # Cyrillic transliteration of English numbers (e.g. "45 miles, 1,700 calories" -> "45 миль, 1,700 кольории").
         cmd = [
             whisper_bin,
             "-m",
@@ -4056,13 +4080,13 @@ def _scan_subwindow_whisper_auto(
             str(wav_p),
             "-l",
             "auto",
-            "--prompt",
-            ctx_prompt,
             "-oj",
             "-of",
             str(out_prefix),
             "-np",
         ]
+        if use_cyr_prompt:
+            cmd.extend(["--prompt", clean_hint[:220]])
         subprocess.run(cmd, capture_output=True, text=True)
         json_p = Path(f"{out_prefix}.json")
         if json_p.exists():
@@ -4492,10 +4516,14 @@ def ensure_foreign_speech_v3_cards(
         ov_copy = dict(ov)
         if ov_copy.get("kind") == "translation_subtitle" and ov_copy.get("spoken"):
             sp_raw = str(ov_copy.get("spoken") or "")
+            if str(ov_copy.get("file") or "").startswith("sub_auto_") and _is_whisper_hallucination(sp_raw):
+                continue
             sp_lang_hint = str(
                 ov_copy.get("spoken_lang") or ("ru" if re.search(r"[\u0400-\u04FF]", sp_raw) else "en")
             )
             ov_copy["spoken"] = sanitize_whisper_spoken_text(sp_raw, spoken_lang=sp_lang_hint)
+            if str(ov_copy.get("file") or "").startswith("sub_auto_") and _is_whisper_hallucination(ov_copy["spoken"]):
+                continue
         updated_overlays.append(ov_copy)
 
     foreign_segs = detect_foreign_a1_speech_segments(
