@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from agvs_core.config import get_cache_dir
 
@@ -132,6 +134,320 @@ def is_static_chart_or_card(name: str, src_w: int, src_h: int, seq_w: int = 3840
     if src_w == seq_w and src_h == seq_h and "strava" in low:
         return True
     return False
+
+
+def is_still_already_user_edited(
+    img_path: Path,
+    *,
+    raw_dir: Path | None = None,
+    w: int | None = None,
+    h: int | None = None,
+) -> bool:
+    """
+    Detect whether Alexander already pre-edited/cropped a still on iPhone Photos or Lightroom Classic
+    so AGVS preserves manual horizon/16:9/tone edits untouched instead of double-adjusting them.
+    """
+    name = img_path.name
+    low = name.lower()
+    stem = img_path.stem
+    if low.startswith(("polished_", "pillarbox_")):
+        return True
+    parts_low = {p.lower() for p in img_path.parts}
+    if "lr_published_4k" in parts_low or "archival_pulls" in parts_low:
+        return True
+    # iOS Photos edited export naming (`IMG_E1234.JPG`) or explicit `-Edit` suffix
+    if low.startswith("img_e") and len(stem) >= 6 and stem[5:].isdigit():
+        return True
+    if stem.lower().endswith("-edit"):
+        return True
+
+    # Companion Apple Photos non-destructive edit sidecar (`<stem>.AAE`) in same folder or `raw_dir`
+    search_dirs = [img_path.parent]
+    if raw_dir is not None and raw_dir not in search_dirs:
+        search_dirs.append(raw_dir)
+    for d in search_dirs:
+        if (d / f"{stem}.AAE").exists() or (d / f"{stem}.aae").exists():
+            return True
+
+    try:
+        with Image.open(img_path) as im:
+            exif = im.getexif()
+            software = str(exif.get(305) or "").lower()
+            if "lightroom" in software or "photoshop" in software:
+                return True
+            if w is None or h is None:
+                im_t = ImageOps.exif_transpose(im)
+                w, h = im_t.size
+    except Exception:
+        pass
+
+    if w and h:
+        if is_static_chart_or_card(name, w, h):
+            return True
+        # Raw iPhone (.HEIC), BleeqUP Rover, and Lumix/DSLR sensors shoot 4:3 or 3:2;
+        # arriving at landscape 16:9 proves manual 16:9 crop was already performed!
+        if w > h and abs((float(w) / float(h)) - (16.0 / 9.0)) <= 0.025:
+            return True
+    return False
+
+
+def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 14.0) -> float:
+    """
+    Estimate clockwise head-tilt / horizon-roll angle in degrees (`[-max_abs_deg, +max_abs_deg]`).
+    Positive return `+theta` means the horizon drops downward to the right (`dy/dx > 0`), so calling
+    `img.rotate(+theta)` (Pillow counter-clockwise) levels the horizon to `0.0°`.
+    Returns `0.0` when no clear dominant near-horizontal structural horizon exists.
+    """
+    w0, h0 = img_rgb.size
+    if w0 < 48 or h0 < 48:
+        return 0.0
+
+    target_w = 320
+    target_h = max(48, int(round(target_w * (float(h0) / float(w0)))))
+    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.BILINEAR)
+    gray = gray.filter(ImageFilter.GaussianBlur(radius=1.0))
+    px = gray.load()
+
+    step_deg = 0.20
+    n_bins = int(round((2.0 * max_abs_deg) / step_deg)) + 1
+    hist = [0.0] * n_bins
+    total_near_horiz_energy = 0.0
+
+    y_lo = max(2, int(round(target_h * 0.08)))
+    y_hi = min(target_h - 2, int(round(target_h * 0.85)))
+    x_lo = max(2, int(round(target_w * 0.05)))
+    x_hi = min(target_w - 2, int(round(target_w * 0.95)))
+
+    for y in range(y_lo, y_hi):
+        for x in range(x_lo, x_hi):
+            gx = (
+                (px[x + 1, y - 1] + 2 * px[x + 1, y] + px[x + 1, y + 1])
+                - (px[x - 1, y - 1] + 2 * px[x - 1, y] + px[x - 1, y + 1])
+            )
+            gy = (
+                (px[x - 1, y + 1] + 2 * px[x, y + 1] + px[x + 1, y + 1])
+                - (px[x - 1, y - 1] + 2 * px[x, y - 1] + px[x + 1, y - 1])
+            )
+            mag = math.hypot(gx, gy)
+            if mag < 42.0:
+                continue
+            # Edge tangent vector `(tx, ty)` pointing right (`tx >= 0`)
+            tx, ty = -float(gy), float(gx)
+            if tx < 0.0:
+                tx, ty = -tx, -ty
+            ang_deg = math.degrees(math.atan2(ty, tx))
+            if abs(ang_deg) <= max_abs_deg:
+                b = int(round((ang_deg + max_abs_deg) / step_deg))
+                if 0 <= b < n_bins:
+                    w_val = mag * mag
+                    hist[b] += w_val
+                    total_near_horiz_energy += w_val
+
+    if total_near_horiz_energy <= 1e-3:
+        return 0.0
+
+    # Smooth histogram with 5-tap triangular kernel (`±0.4°`)
+    smoothed = [0.0] * n_bins
+    for i in range(n_bins):
+        acc = 0.0
+        wsum = 0.0
+        for d, kw in ((-2, 1.0), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)):
+            j = i + d
+            if 0 <= j < n_bins:
+                acc += hist[j] * kw
+                wsum += kw
+        smoothed[i] = acc / max(1.0, wsum)
+
+    best_idx = max(range(n_bins), key=lambda i: smoothed[i])
+    peak_val = smoothed[best_idx]
+    mean_val = sum(smoothed) / float(n_bins)
+    if mean_val <= 1e-6 or (peak_val / mean_val) < 2.15:
+        return 0.0
+
+    # Parabolic sub-bin interpolation around `best_idx`
+    fine_idx = float(best_idx)
+    if 0 < best_idx < n_bins - 1:
+        y_l, y_c, y_r = smoothed[best_idx - 1], smoothed[best_idx], smoothed[best_idx + 1]
+        denom = (y_l - 2.0 * y_c + y_r)
+        if abs(denom) > 1e-6:
+            fine_idx += 0.5 * (y_l - y_r) / denom
+
+    est_deg = -max_abs_deg + fine_idx * step_deg
+    return round(est_deg, 2) if abs(est_deg) >= 0.55 else 0.0
+
+
+def _rotate_and_crop_inscribed(img_rgb: Image.Image, angle_ccw_deg: float) -> Image.Image:
+    """Rotate `img_rgb` counter-clockwise by `angle_ccw_deg` and crop to the exact maximum inscribed clean rectangle."""
+    if abs(angle_ccw_deg) < 0.05:
+        return img_rgb
+    w, h = img_rgb.size
+    a = math.radians(abs(angle_ccw_deg))
+    sin_a, cos_a = math.sin(a), math.cos(a)
+
+    rotated = img_rgb.rotate(angle_ccw_deg, resample=Image.Resampling.BICUBIC, expand=True)
+    rw, rh = rotated.size
+
+    if w <= 0 or h <= 0:
+        return img_rgb
+    width_is_longer = w >= h
+    side_long, side_short = (float(w), float(h)) if width_is_longer else (float(h), float(w))
+
+    if side_short <= 2.0 * sin_a * cos_a * side_long or abs(sin_a - cos_a) < 1e-4:
+        x = 0.5 * side_short
+        if width_is_longer:
+            wr, hr = x / sin_a, x / cos_a
+        else:
+            wr, hr = x / cos_a, x / sin_a
+    else:
+        cos_2a = cos_a * cos_a - sin_a * sin_a
+        wr = (w * cos_a - h * sin_a) / cos_2a
+        hr = (h * cos_a - w * sin_a) / cos_2a
+
+    cw = max(16, min(rw, int(math.floor(wr)) - 4))
+    ch = max(16, min(rh, int(math.floor(hr)) - 4))
+    cx0 = max(0, (rw - cw) // 2)
+    cy0 = max(0, (rh - ch) // 2)
+    return rotated.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+
+
+def _apply_gentle_broadcast_tone_polish(img_rgb: Image.Image) -> Image.Image:
+    """Apply subtle non-destructive auto-levels, midtone contrast, natural vibrance, and crispness to unedited dumps."""
+    gray = img_rgb.convert("L")
+    hist = gray.histogram()
+    total_px = max(1, sum(hist))
+    lo_cut = total_px * 0.004
+    hi_cut = total_px * 0.996
+
+    acc = 0
+    p_lo = 0
+    for idx, cnt in enumerate(hist):
+        acc += cnt
+        if acc >= lo_cut:
+            p_lo = idx
+            break
+
+    acc = 0
+    p_hi = 255
+    for idx, cnt in enumerate(hist):
+        acc += cnt
+        if acc >= hi_cut:
+            p_hi = idx
+            break
+
+    out = img_rgb
+    span = max(1, p_hi - p_lo)
+    if span < 236 and p_hi > p_lo + 40:
+        # Cap stretch gain at <= 1.16x so shadows/highlights never clip harshly
+        raw_gain = 250.0 / float(span)
+        gain = min(1.16, max(1.0, raw_gain))
+        eff_lo = max(0.0, min(22.0, float(p_lo) * 0.75))
+        lut_single = [int(max(0, min(255, round((i - eff_lo) * gain)))) for i in range(256)]
+        out = out.point(lut_single * 3)
+
+    out = ImageEnhance.Contrast(out).enhance(1.04)
+    out = ImageEnhance.Color(out).enhance(1.05)
+    out = out.filter(ImageFilter.UnsharpMask(radius=1.0, percent=36, threshold=3))
+    return out
+
+
+def ensure_polished_movie_still(
+    src_path: Path,
+    overlays_dir: Path,
+    *,
+    raw_dir: Path | None = None,
+    crop_to_16x9: bool = True,
+    enable_vision: bool = True,
+) -> Path:
+    """
+    Auto-level crooked horizons (especially BleeqUP Rover head-tilt snapshots & unedited iPhone dumps),
+    subject-crop landscape frames to `16:9`, and apply gentle broadcast tone polish — ONLY when the still
+    was not already pre-edited/cropped to 16:9 by Alexander on iPhone or Lightroom Classic!
+    Writes non-destructively to `<overlays_dir>/polished_<stem>.jpg`.
+    """
+    src_p = Path(src_path).expanduser().resolve()
+    if not src_p.exists():
+        return src_p
+    if is_still_already_user_edited(src_p, raw_dir=raw_dir):
+        return src_p
+
+    overlays_dir = Path(overlays_dir).expanduser().resolve()
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    st = src_p.stat()
+    sig_payload = f"v3.3_polish:{src_p.name}:{st.st_size}:{int(st.st_mtime)}:16x9={int(crop_to_16x9)}"
+    sig_hash = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
+    out_p = overlays_dir / f"polished_{src_p.stem}.jpg"
+    meta_p = overlays_dir / f".polished_{src_p.stem}.json"
+
+    if out_p.exists() and out_p.stat().st_size > 4096 and meta_p.exists():
+        try:
+            m = json.loads(meta_p.read_text(encoding="utf-8"))
+            if m.get("sig") == sig_hash:
+                return out_p
+        except Exception:
+            pass
+
+    with Image.open(src_p) as raw_im:
+        im = ImageOps.exif_transpose(raw_im).convert("RGB")
+
+    w0, h0 = im.size
+    if is_still_already_user_edited(src_p, raw_dir=raw_dir, w=w0, h=h0):
+        return src_p
+
+    tilt_deg = detect_still_horizon_tilt_deg(im)
+    if abs(tilt_deg) >= 0.55:
+        im = _rotate_and_crop_inscribed(im, tilt_deg)
+
+    # Subject-aware 16:9 framing on landscape stills (protecting faces/humans/trail signs from head-chops)
+    wc, hc = im.size
+    cropped_16x9 = False
+    if crop_to_16x9 and wc >= hc and abs((float(wc) / float(hc)) - (16.0 / 9.0)) > 0.025:
+        focus_u, focus_v = 0.50, 0.47
+        face_top_guard: float | None = None
+        if enable_vision:
+            try:
+                det_map = detect_still_subjects_batch([src_p], enable_vision=True)
+                det = det_map.get(str(src_p)) or {}
+                if any(det.get(k) for k in ("faces", "humans", "objects", "attention", "signs")):
+                    anc = extract_story_anchors(det, wc, hc)
+                    focus_u, focus_v = anc["primary"]
+                    if anc.get("face_top_v") is not None:
+                        face_top_guard = float(anc["face_top_v"])
+            except Exception:
+                pass
+
+        target_ratio = 16.0 / 9.0
+        if (float(wc) / float(hc)) < target_ratio:
+            new_h = max(16, min(hc, int(round(wc / target_ratio))))
+            cy = int(round(focus_v * hc))
+            y0 = max(0, min(hc - new_h, cy - new_h // 2))
+            if face_top_guard is not None:
+                min_top_px = max(0, int(round(face_top_guard * hc)) - int(round(0.04 * new_h)))
+                if y0 > min_top_px:
+                    y0 = max(0, min(hc - new_h, min_top_px))
+            im = im.crop((0, y0, wc, y0 + new_h))
+        else:
+            new_w = max(16, min(wc, int(round(hc * target_ratio))))
+            cx = int(round(focus_u * wc))
+            x0 = max(0, min(wc - new_w, cx - new_w // 2))
+            im = im.crop((x0, 0, x0 + new_w, hc))
+        cropped_16x9 = True
+
+    im = _apply_gentle_broadcast_tone_polish(im)
+    im.save(out_p, "JPEG", quality=95, subsampling=0)
+    meta_p.write_text(
+        json.dumps(
+            {
+                "sig": sig_hash,
+                "source": src_p.name,
+                "horizon_level_deg": tilt_deg,
+                "cropped_16x9": cropped_16x9,
+                "output_size": list(im.size),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return out_p
 
 
 def _ensure_vision_binary() -> Path | None:

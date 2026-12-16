@@ -137,3 +137,60 @@ def test_varied_v1_transitions_and_handle_safe_alignment(tmp_path: Path):
     # Cut 6 (Still) -> Cut 7 (Movie at src_in=0.0) must use EndAtCut so Movie B doesn't read negative pre-roll
     tr_6_to_7 = next(t for t in trs if t["to"] == v1["items"][6]["id"])
     assert tr_6_to_7["align"] == "EndAtCut"
+
+
+def test_unedited_movie_still_horizon_leveling_16x9_crop_and_pre_edited_bypass(tmp_path: Path) -> None:
+    import math
+    from PIL import Image, ImageDraw
+    from agvs_core.still_choreography import (
+        detect_still_horizon_tilt_deg,
+        ensure_polished_movie_still,
+        is_still_already_user_edited,
+    )
+
+    ov_dir = tmp_path / "overlays"
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True)
+
+    # 1. Build a crooked 4:3 BleeqUP Rover / unedited snapshot with a +6.0 deg clockwise horizon tilt
+    w, h = 1600, 1200
+    im_tilted = Image.new("RGB", (w, h), (196, 218, 242))  # sky
+    draw = ImageDraw.Draw(im_tilted)
+    slope = math.tan(math.radians(6.0))
+    cy = h * 0.50
+    y_left = cy - (w * 0.5) * slope
+    y_right = cy + (w * 0.5) * slope
+    draw.polygon([(0, y_left), (w, y_right), (w, h), (0, h)], fill=(78, 66, 54))  # desert mountain ridge
+
+    crooked_path = raw_dir / "IMG_1796928500000.JPG"
+    im_tilted.save(crooked_path, "JPEG", quality=95)
+
+    measured_tilt = detect_still_horizon_tilt_deg(im_tilted)
+    assert 5.3 <= measured_tilt <= 6.7
+
+    polished_p = ensure_polished_movie_still(crooked_path, ov_dir, raw_dir=raw_dir, crop_to_16x9=True, enable_vision=False)
+    assert polished_p != crooked_path
+    assert polished_p.name == "polished_IMG_1796928500000.jpg"
+
+    with Image.open(polished_p) as out_im:
+        ow, oh = out_im.size
+        # Framed to 16:9 with zero black corner triangles and level horizon (< 0.6 deg residual)
+        assert abs((ow / float(oh)) - (16.0 / 9.0)) <= 0.02
+        residual_tilt = detect_still_horizon_tilt_deg(out_im)
+        assert abs(residual_tilt) <= 0.6
+        for cx, cy_pt in ((2, 2), (ow - 3, 2), (2, oh - 3), (ow - 3, oh - 3)):
+            r, g, b = out_im.getpixel((cx, cy_pt))
+            assert (r + g + b) > 40, f"Unexpected black rotation corner at {(cx, cy_pt)}"
+
+    # 2. Pre-edited 16:9 iPhone crop OR `.AAE` Apple Photos sidecar is bypassed untouched!
+    pre_16x9 = raw_dir / "IMG_9816.JPG"
+    Image.new("RGB", (1920, 1080), (120, 140, 160)).save(pre_16x9, "JPEG")
+    assert is_still_already_user_edited(pre_16x9, raw_dir=raw_dir) is True
+    assert ensure_polished_movie_still(pre_16x9, ov_dir, raw_dir=raw_dir) == pre_16x9
+
+    iphone_4x3_with_aae = raw_dir / "IMG_9846.JPG"
+    Image.new("RGB", (1600, 1200), (120, 140, 160)).save(iphone_4x3_with_aae, "JPEG")
+    (raw_dir / "IMG_9846.AAE").write_text("<plist/>", encoding="utf-8")
+    assert is_still_already_user_edited(iphone_4x3_with_aae, raw_dir=raw_dir) is True
+    assert ensure_polished_movie_still(iphone_4x3_with_aae, ov_dir, raw_dir=raw_dir) == iphone_4x3_with_aae
+

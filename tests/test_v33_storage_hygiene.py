@@ -402,15 +402,21 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     assert import_calls == [{"source_path": str(mx_dest)}]
     assert imp_res["presets_applied"] is None
 
-    # Staged into `AGVS / Last Import — To Review` & Storyboard hero `IMG_9802.HEIC` pre-flagged as Pick (`P`)
+    # Staged into `AGVS / Last Import — To Review` & Storyboard hero `IMG_9802.HEIC` marked via Green Color Label + keyword (NOT Pick flag!)
     assert imp_res["review_collection"] == "AGVS / Last Import — To Review"
-    assert imp_res["flagged_pick_files"] == ["IMG_9802.HEIC"]
+    assert imp_res["flagged_pick_files"] == []
+    assert imp_res["movie_color_label"] == "green"
+    assert imp_res["color_labeled_movie_files"] == ["IMG_9802.HEIC"]
     add_coll_calls = [args for name, args in mcp_calls if name == "add_to_collection"]
     assert len(add_coll_calls) == 1
     assert add_coll_calls[0]["collection_name"] == "AGVS / Last Import — To Review"
     assert len(add_coll_calls[0]["photo_ids"]) == 2
     flag_calls = [args for name, args in mcp_calls if name == "set_rating_and_flag"]
-    assert flag_calls == [{"photo_ids": [str(mx_dest / "IMG_9802.HEIC")], "flag": "pick"}]
+    assert flag_calls == []
+    color_calls = [args for name, args in mcp_calls if name == "set_color_label"]
+    assert color_calls == [{"photo_ids": [str(mx_dest / "IMG_9802.HEIC")], "label": "green"}]
+    kw_calls = [args for name, args in mcp_calls if name == "set_keywords"]
+    assert any(c.get("add_keywords") == ["AGVS|Used in Movie"] and c["photo_ids"] == [str(mx_dest / "IMG_9802.HEIC")] for c in kw_calls)
 
     # Verify GPX interpolation stamped onto un-geotagged `IMG_9803.HEIC` via `set_gps`
     gps_calls = [args for name, args in mcp_calls if name == "set_gps"]
@@ -459,7 +465,8 @@ def test_stage_b_hot_to_cold_tiering_and_stage_c_sunset_safety_gates(tmp_path: P
     assert res_unmounted["status"] == "deferred_cold_drive_unmounted"
     assert (hot_proj / "DJI_CLIMB.MP4").exists()
 
-    # 2. Mounted cold root -> purges Stage A proxies/dup-JPG, tiers raw media, relinks `.fcproj` + manifest, deletes hot dir
+    # 2. Mounted cold root -> purges Stage A proxies/dup-JPG, tiers raw media, and creates ONE whole-folder symlink
+    #    (`~/Movies/2025/<proj> -> /Volumes/Crucial-4T/Movies/2025/<proj>`) requiring ZERO `.fcproj` file-path rewrites!
     env["cold_root"].mkdir(parents=True, exist_ok=True)
     res_b = stage_b_tier_hot_to_cold_ssd(
         cat_dir,
@@ -470,14 +477,19 @@ def test_stage_b_hot_to_cold_tiering_and_stage_c_sunset_safety_gates(tmp_path: P
         studio_root=env["studio_root"],
     )
     assert res_b["status"] == "tiered_to_cold_ssd"
+    assert res_b["folder_symlink_created"] is True
     cold_proj = env["cold_root"] / "2025" / proj_name
-    assert not hot_proj.exists()
+    assert hot_proj.is_symlink()
+    assert hot_proj.resolve() == cold_proj.resolve()
+    assert (hot_proj / "DJI_CLIMB.MP4").exists()
     assert (cold_proj / "DJI_CLIMB.MP4").exists()
     assert (cold_proj / "IMG_SUMMIT.HEIC").exists()
     # Stage A prevented `.proxies/` and `.HEIC`-duplicate `.jpg` from bloating cold SSD!
     assert not (cold_proj / ".proxies").exists()
     assert not (cold_proj / "IMG_SUMMIT.jpg").exists()
-    assert str(cold_proj) in (cat_dir / f"{proj_name}.fcproj").read_text(encoding="utf-8")
+    # `.fcproj` original `hot_proj` path resolves directly through the single folder symlink!
+    fc_clip_path = Path(json.loads((cat_dir / f"{proj_name}.fcproj").read_text(encoding="utf-8"))["clip"])
+    assert fc_clip_path.exists() and fc_clip_path.resolve() == (cold_proj / "DJI_CLIMB.MP4").resolve()
 
     # 3. Stage C (> 365 days): BLOCKED because `IMG_SUMMIT.HEIC` has not been imported into Lightroom yet!
     lrcat_empty = tmp_path / "Empty.lrcat"

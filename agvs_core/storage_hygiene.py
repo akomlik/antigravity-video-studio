@@ -776,15 +776,23 @@ def stage_a_purge_published_transients(
 
 
 def _collect_referenced_still_stems(cat_dir: Optional[Path]) -> set[str]:
-    """Collect photo filename stems explicitly featured in `Storyboard.md` or `timeline_spec.json`."""
+    """Collect photo filename stems explicitly featured in `Storyboard.md`, `timeline_spec.json` (`cuts` + `overlays`), or `youtube_metadata.json`."""
     stems: set[str] = set()
     if not cat_dir or not cat_dir.exists():
         return stems
+
+    def _norm_stem(raw_name: str) -> str:
+        s = Path(raw_name).stem.lower()
+        for pref in ("polished_", "pillarbox_"):
+            if s.startswith(pref) and len(s) > len(pref):
+                s = s[len(pref) :]
+        return s
+
     sb_p = cat_dir / "Storyboard.md"
     if sb_p.exists():
         txt = sb_p.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r"\b([A-Za-z0-9_-]+)\.(?:heic|heif|jpg|jpeg|rw2|dng|pef|cr3|nef|arw)\b", txt, re.IGNORECASE):
-            stems.add(m.group(1).lower())
+            stems.add(_norm_stem(m.group(1)))
     spec_p = cat_dir / "timeline_spec.json"
     if spec_p.exists():
         try:
@@ -792,7 +800,21 @@ def _collect_referenced_still_stems(cat_dir: Optional[Path]) -> set[str]:
             for c in spec.get("cuts") or []:
                 src = str((c or {}).get("source") or "")
                 if src:
-                    stems.add(Path(src).stem.lower())
+                    stems.add(_norm_stem(src))
+            for ov in spec.get("overlays") or []:
+                s_img = str((ov or {}).get("source_image") or "")
+                if s_img:
+                    stems.add(_norm_stem(s_img))
+        except Exception:
+            pass
+    yt_p = cat_dir / "youtube_metadata.json"
+    if yt_p.exists():
+        try:
+            ym = json.loads(yt_p.read_text(encoding="utf-8"))
+            for k_th in ("hero_image", "prop_cutout"):
+                th_v = str(ym.get(k_th) or "")
+                if th_v:
+                    stems.add(_norm_stem(th_v))
         except Exception:
             pass
     return stems
@@ -1379,7 +1401,8 @@ def import_project_keeper_stills_to_lightroom(
     collection_name: Optional[str] = None,
     stage_review_collection: bool = True,
     reset_review_collection: bool = True,
-    flag_featured_picks: bool = True,
+    movie_used_color_label: Optional[str] = "green",
+    flag_featured_picks: bool = False,
     open_lightroom_for_review: bool = False,
     burst_window_s: float = 2.5,
     keywords: Optional[list[str]] = None,
@@ -1485,93 +1508,117 @@ def import_project_keeper_stills_to_lightroom(
     imported_files: list[str] = []
     geotagged_files: list[str] = []
     flagged_pick_files: list[str] = []
+    color_labeled_movie_files: list[str] = [k["filename"] for k in keepers if k.get("is_featured")]
+    all_featured_dest_paths: list[str] = [str(dest_dir / k["path"].name) for k in keepers if k.get("is_featured")]
     review_collection_used: Optional[str] = DEFAULT_LR_REVIEW_COLLECTION_PATH if stage_review_collection else None
 
-    if not dry_run and to_import:
+    need_lr_session = (not dry_run) and bool(to_import or (movie_used_color_label and all_featured_dest_paths))
+    if need_lr_session:
         from agvs_core.concurrency import acquire_resource
         ctx_lr = acquire_resource("lightroom_catalog", project=cat_p.name, operation="import-keeper-stills")
     else:
         ctx_lr = contextlib.nullcontext()
 
     with ctx_lr:
-      if not dry_run and to_import:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_paths_imported: list[str] = []
-        featured_dest_paths: list[str] = []
-        for k in to_import:
-            src_p: Path = k["path"]
-            dst_p = dest_dir / src_p.name
-            if not dst_p.exists():
-                shutil.copy2(src_p, dst_p)
-            imported_files.append(src_p.name)
-            dest_paths_imported.append(str(dst_p))
-            if k.get("is_featured"):
-                featured_dest_paths.append(str(dst_p))
-                flagged_pick_files.append(src_p.name)
+        if not dry_run and to_import:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_paths_imported: list[str] = []
+            featured_dest_paths: list[str] = []
+            for k in to_import:
+                src_p: Path = k["path"]
+                dst_p = dest_dir / src_p.name
+                if not dst_p.exists():
+                    shutil.copy2(src_p, dst_p)
+                imported_files.append(src_p.name)
+                dest_paths_imported.append(str(dst_p))
+                if k.get("is_featured"):
+                    featured_dest_paths.append(str(dst_p))
+                    if flag_featured_picks:
+                        flagged_pick_files.append(src_p.name)
 
-        # Single folder-level `import_photos` call so Lightroom's built-in `Previous Import` holds the whole batch!
-        imp_args: dict[str, Any] = {"source_path": str(dest_dir)}
-        if collection_name:
-            imp_args["collection_name"] = collection_name
-        caller("import_photos", imp_args)
+            # Single folder-level `import_photos` call so Lightroom's built-in `Previous Import` holds the whole batch!
+            imp_args: dict[str, Any] = {"source_path": str(dest_dir)}
+            if collection_name:
+                imp_args["collection_name"] = collection_name
+            caller("import_photos", imp_args)
 
-        # Stage into `AGVS / Last Import — To Review` for manual reject cull (`X`), 16:9 crop (`R`), and Develop tweaks
-        if stage_review_collection and dest_paths_imported:
-            if reset_review_collection:
-                try:
-                    caller("delete_collection", {"collection_name": DEFAULT_LR_REVIEW_COLLECTION_PATH})
-                except Exception:
-                    pass
-            caller(
-                "create_collection",
-                {
-                    "name": DEFAULT_LR_REVIEW_COLLECTION_LEAF,
-                    "parent": DEFAULT_LR_REVIEW_COLLECTION_PARENT,
-                },
-            )
-            caller(
-                "add_to_collection",
-                {
-                    "collection_name": DEFAULT_LR_REVIEW_COLLECTION_PATH,
-                    "photo_ids": dest_paths_imported,
-                },
-            )
+            # Stage into `AGVS / Last Import — To Review` for manual Pick/Unflag/Reject (`P`/`U`/`X`), 16:9 crop (`R`), and Develop tweaks
+            if stage_review_collection and dest_paths_imported:
+                if reset_review_collection:
+                    try:
+                        caller("delete_collection", {"collection_name": DEFAULT_LR_REVIEW_COLLECTION_PATH})
+                    except Exception:
+                        pass
+                caller(
+                    "create_collection",
+                    {
+                        "name": DEFAULT_LR_REVIEW_COLLECTION_LEAF,
+                        "parent": DEFAULT_LR_REVIEW_COLLECTION_PARENT,
+                    },
+                )
+                caller(
+                    "add_to_collection",
+                    {
+                        "collection_name": DEFAULT_LR_REVIEW_COLLECTION_PATH,
+                        "photo_ids": dest_paths_imported,
+                    },
+                )
 
-        # Pre-flag Storyboard/timeline-featured stills as `Pick` (`P`), leaving other stills unflagged for manual review
-        if flag_featured_picks and featured_dest_paths:
-            caller(
-                "set_rating_and_flag",
-                {
-                    "photo_ids": featured_dest_paths,
-                    "flag": "pick",
-                },
-            )
+            if flag_featured_picks and featured_dest_paths:
+                caller(
+                    "set_rating_and_flag",
+                    {
+                        "photo_ids": featured_dest_paths,
+                        "flag": "pick",
+                    },
+                )
 
-        for k in to_import:
-            if k["lat"] is not None and k["lon"] is not None:
-                dst_p = dest_dir / k["path"].name
-                gps_args: dict[str, Any] = {
-                    "photo_ids": [str(dst_p)],
-                    "latitude": round(float(k["lat"]), 6),
-                    "longitude": round(float(k["lon"]), 6),
-                }
-                if k["ele_m"] is not None:
-                    gps_args["altitude"] = round(float(k["ele_m"]), 1)
-                caller("set_gps", gps_args)
-                geotagged_files.append(k["path"].name)
+            for k in to_import:
+                if k["lat"] is not None and k["lon"] is not None:
+                    dst_p = dest_dir / k["path"].name
+                    gps_args: dict[str, Any] = {
+                        "photo_ids": [str(dst_p)],
+                        "latitude": round(float(k["lat"]), 6),
+                        "longitude": round(float(k["lon"]), 6),
+                    }
+                    if k["ele_m"] is not None:
+                        gps_args["altitude"] = round(float(k["ele_m"]), 1)
+                    caller("set_gps", gps_args)
+                    geotagged_files.append(k["path"].name)
 
-        if dest_paths_imported and eff_keywords:
+            if dest_paths_imported and eff_keywords:
+                caller(
+                    "set_keywords",
+                    {
+                        "photo_ids": dest_paths_imported,
+                        "add_keywords": eff_keywords,
+                        "create_missing": True,
+                    },
+                )
+
+            if open_lightroom_for_review and dest_paths_imported:
+                subprocess.run(["open", "-a", "Adobe Lightroom Classic"], check=False)
+
+        # Mark all Storyboard/timeline-used stills (both newly imported & already cataloged in `dest_dir`)
+        # with Color Label (`"green"`) + `"AGVS|Used in Movie"` keyword — leaving `Pick`/`Reject` flags untouched!
+        existing_featured_on_disk = [p for p in all_featured_dest_paths if Path(p).exists()]
+        if not dry_run and existing_featured_on_disk:
+            if movie_used_color_label and movie_used_color_label.lower() != "none":
+                caller(
+                    "set_color_label",
+                    {
+                        "photo_ids": existing_featured_on_disk,
+                        "label": movie_used_color_label.lower(),
+                    },
+                )
             caller(
                 "set_keywords",
                 {
-                    "photo_ids": dest_paths_imported,
-                    "add_keywords": eff_keywords,
+                    "photo_ids": existing_featured_on_disk,
+                    "add_keywords": ["AGVS|Used in Movie"],
                     "create_missing": True,
                 },
             )
-
-        if open_lightroom_for_review and dest_paths_imported:
-            subprocess.run(["open", "-a", "Adobe Lightroom Classic"], check=False)
 
     receipt = {
         "project_name": cat_p.name,
@@ -1581,7 +1628,9 @@ def import_project_keeper_stills_to_lightroom(
         "presets_applied": None,
         "keeper_count": len(keepers),
         "imported_files": imported_files if not dry_run else [k["filename"] for k in to_import],
-        "flagged_pick_files": flagged_pick_files if not dry_run else [k["filename"] for k in to_import if k.get("is_featured")],
+        "movie_color_label": movie_used_color_label,
+        "color_labeled_movie_files": color_labeled_movie_files,
+        "flagged_pick_files": flagged_pick_files,
         "already_in_catalog": already_cataloged,
         "geotagged_files": geotagged_files if not dry_run else [k["filename"] for k in to_import if k["lat"] is not None],
         "keywords_applied": eff_keywords,
@@ -1631,10 +1680,11 @@ def stage_b_tier_hot_to_cold_ssd(
     studio_root: Optional[Path] = None,
     protect_latest_event: bool = True,
     allow_latest_event: bool = False,
+    create_folder_symlink: bool = True,
     trip_rules: Optional[list[dict[str, Any]]] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Migrate published `~/Movies/<YEAR>/<project>/` to `/Volumes/Crucial-4T/Movies/<YEAR>/` (preserving latest event locally by default)."""
+    """Migrate published `~/Movies/<YEAR>/<project>/` to `/Volumes/Crucial-4T/Movies/<YEAR>/` and leave a single folder symlink."""
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
     pub = verify_project_publish_completion(cat_p, studio_root=root)
@@ -1689,12 +1739,16 @@ def stage_b_tier_hot_to_cold_ssd(
     hot_proj = h_root / year_str / cat_p.name
     cold_proj = c_root / year_str / cat_p.name
 
-    if not hot_proj.exists():
+    if hot_proj.is_symlink() or not hot_proj.exists():
+        if not hot_proj.is_symlink() and not hot_proj.exists() and cold_proj.exists() and create_folder_symlink and not dry_run:
+            hot_proj.parent.mkdir(parents=True, exist_ok=True)
+            hot_proj.symlink_to(cold_proj, target_is_directory=True)
         return {
             "project_name": cat_p.name,
             "stage": "B",
             "status": "already_tiered_to_cold" if cold_proj.exists() else "no_hot_media_dir",
             "age_days": age_days,
+            "folder_symlink": str(hot_proj) if hot_proj.is_symlink() else None,
             "moved_mb": 0.0,
             "dry_run": dry_run,
         }
@@ -1739,14 +1793,18 @@ def stage_b_tier_hot_to_cold_ssd(
             if not dst_f.exists() or dst_f.stat().st_size != src_f.stat().st_size:
                 raise RuntimeError(f"Cold SSD tiering byte-parity check failed on {dst_f}")
 
-        for fcproj in sorted(cat_p.glob("*.fcproj")):
-            if relink_json_file(fcproj, str(h_root), str(c_root)):
-                relinked_files.append(fcproj.name)
-        manifest_p = cat_p / "project_manifest.json"
-        if manifest_p.exists() and relink_json_file(manifest_p, str(h_root), str(c_root)):
-            relinked_files.append(manifest_p.name)
+        if not create_folder_symlink:
+            for fcproj in sorted(cat_p.glob("*.fcproj")):
+                if relink_json_file(fcproj, str(h_root), str(c_root)):
+                    relinked_files.append(fcproj.name)
+            manifest_p = cat_p / "project_manifest.json"
+            if manifest_p.exists() and relink_json_file(manifest_p, str(h_root), str(c_root)):
+                relinked_files.append(manifest_p.name)
 
         shutil.rmtree(hot_proj)
+        if create_folder_symlink:
+            hot_proj.parent.mkdir(parents=True, exist_ok=True)
+            hot_proj.symlink_to(cold_proj, target_is_directory=True)
 
     return {
         "project_name": cat_p.name,
@@ -1755,11 +1813,89 @@ def stage_b_tier_hot_to_cold_ssd(
         "age_days": age_days,
         "hot_dir": str(hot_proj),
         "cold_dir": str(cold_proj),
+        "folder_symlink_created": bool(create_folder_symlink and not dry_run),
         "candidate_mb": cand_mb,
         "moved_mb": cand_mb if not dry_run else 0.0,
         "relinked_files": relinked_files,
         "dry_run": dry_run,
     }
+
+
+def link_cold_folders_to_hot(
+    *,
+    year: Optional[str] = None,
+    hot_root: Optional[Path] = None,
+    cold_root: Optional[Path] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Create a single folder-level symlink `~/Movies/<YEAR>/<project> -> /Volumes/Crucial-4T/Movies/<YEAR>/<project>`
+    for every project folder on the external SSD (e.g. after restoring deleted folders from CrashPlan onto Crucial-4T).
+    Merges any leftover local non-transient files into `cold_proj` before replacing stub dirs with the folder symlink,
+    avoiding hundreds of per-file symlinks or `.fcproj` JSON path rewrites!
+    """
+    h_root = (hot_root or get_hot_media_dir()).expanduser().resolve()
+    c_root = (cold_root or get_cold_media_dir()).expanduser().resolve()
+    if not _is_cold_destination_mounted(c_root) or not c_root.exists():
+        return {"status": "cold_drive_unmounted", "cold_root": str(c_root), "linked": []}
+
+    year_dirs = (
+        [c_root / year]
+        if year
+        else sorted(p for p in c_root.iterdir() if p.is_dir() and re.match(r"^\d{4}$", p.name))
+    )
+    actions: list[dict[str, Any]] = []
+    for yd in year_dirs:
+        if not yd.exists():
+            continue
+        for cold_proj in sorted(yd.iterdir()):
+            if not cold_proj.is_dir() or cold_proj.name.startswith("."):
+                continue
+            hot_proj = h_root / yd.name / cold_proj.name
+            if hot_proj.is_symlink():
+                actions.append({"project_name": cold_proj.name, "status": "already_symlinked", "symlink": str(hot_proj)})
+                continue
+            if hot_proj.exists() and hot_proj.is_dir():
+                # Merge any remaining local files (e.g. .gpx / .HEIC left behind after earlier raw purge) into cold_proj
+                local_files = [
+                    f
+                    for f in sorted(hot_proj.rglob("*"))
+                    if f.is_file()
+                    and f.name != ".DS_Store"
+                    and ".proxies" not in f.parts
+                    and ".flashback_candidates" not in f.parts
+                ]
+                if not dry_run:
+                    for lf in local_files:
+                        rel_f = lf.relative_to(hot_proj)
+                        dst_f = cold_proj / rel_f
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        if not dst_f.exists():
+                            shutil.copy2(lf, dst_f)
+                    shutil.rmtree(hot_proj)
+                    hot_proj.symlink_to(cold_proj, target_is_directory=True)
+                actions.append(
+                    {
+                        "project_name": cold_proj.name,
+                        "status": "merged_stub_and_symlinked" if not dry_run else "dry_run_merge_and_symlink",
+                        "merged_local_files": len(local_files),
+                        "symlink": str(hot_proj),
+                        "target": str(cold_proj),
+                    }
+                )
+            else:
+                if not dry_run:
+                    hot_proj.parent.mkdir(parents=True, exist_ok=True)
+                    hot_proj.symlink_to(cold_proj, target_is_directory=True)
+                actions.append(
+                    {
+                        "project_name": cold_proj.name,
+                        "status": "symlinked" if not dry_run else "dry_run_symlink",
+                        "symlink": str(hot_proj),
+                        "target": str(cold_proj),
+                    }
+                )
+    return {"status": "ok", "count": len(actions), "linked": actions, "dry_run": dry_run}
 
 
 # ---------------------------------------------------------------------------
@@ -2192,7 +2328,8 @@ def analyze_event_youtube_performance(
 
         hot_p = h_root / cat_dir.parent.name / cat_dir.name
         cold_p = c_root / cat_dir.parent.name / cat_dir.name
-        has_hot_raw = hot_p.exists() and any(f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS for f in hot_p.glob("*"))
+        is_hot_real = hot_p.exists() and not hot_p.is_symlink()
+        has_hot_raw = is_hot_real and any(f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS for f in hot_p.glob("*"))
         has_cold_raw = cold_p.exists() and any(f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS for f in cold_p.glob("*"))
         raw_loc = "local_hot" if has_hot_raw else ("crucial_cold_ssd" if has_cold_raw else "purged")
 
@@ -2575,10 +2712,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_life.add_argument("--confirm-sunset", action="store_true", help="Explicit confirmation required for Stage C raw video deletion")
     p_life.add_argument("--dry-run", action="store_true", help="Preview freed space without deleting or moving files")
 
-    p_off = sub.add_parser("offload-event", help="Offload completed prior events/seasons intact to /Volumes/Crucial-4T/Movies/ with automatic .fcproj relinking")
+    p_off = sub.add_parser("offload-event", help="Offload completed prior events/seasons intact to /Volumes/Crucial-4T/Movies/ with whole-folder symlinks")
     p_off.add_argument("--event", help="Specific event ID to offload (e.g. '2026/2026-09-Mallorca'); omit to offload all completed prior events")
     p_off.add_argument("--include-latest-event", action="store_true", help="Also allow offloading the latest major event to external SSD")
     p_off.add_argument("--dry-run", action="store_true", help="Preview MB to offload without moving files")
+
+    p_ln = sub.add_parser("link-cold", help="Create 1 whole-folder symlink in ~/Movies/<YEAR>/ for each project on /Volumes/Crucial-4T/Movies/<YEAR>/")
+    p_ln.add_argument("--year", help="Filter by 4-digit year (e.g. 2026)")
+    p_ln.add_argument("--dry-run", action="store_true", help="Preview folder symlinks without modifying ~/Movies/")
 
     p_bo = sub.add_parser("best-of", help="Rank an event/season's videos via YouTube stats + re-mine full raw corpus for Best-Of compilations")
     p_bo.add_argument("--event", help="Event/season ID (e.g. '2026/2026-12-Palm_Springs' or '2026/2026-09-Mallorca')")
@@ -2602,6 +2743,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "status":
         res = audit_studio_storage_hygiene(root, year=args.year, project=args.project)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.command == "link-cold":
+        res = link_cold_folders_to_hot(year=args.year, dry_run=args.dry_run)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if args.command == "best-of":

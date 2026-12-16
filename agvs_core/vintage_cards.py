@@ -2757,15 +2757,22 @@ def render_polaroid_popin_card(
     angle_deg: float | None = None,
     width_ratio: float = 0.30,
     canvas_size: tuple[int, int] = (3840, 2160),
+    auto_polish: bool = True,
 ) -> Path:
     """Render a slanted white-bordered Polaroid snapshot pop-in on a full-frame RGBA canvas (`V2`).
 
     Keeps `V1` 4K road video moving underneath while displaying a tilted (`±3.2°`) snapshot
     with drop shadow, subtle inner neatline, and optional 1-line Warm Espresso caption.
+    Automatically levels crooked horizons, crops unedited landscape dumps to `16:9`, and applies
+    gentle tone polish unless already edited on iPhone/Lightroom.
     """
     src_p = Path(source_image).expanduser().resolve()
     out_p = Path(out_png).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    if auto_polish and src_p.exists():
+        from agvs_core.still_choreography import ensure_polished_movie_still
+
+        src_p = ensure_polished_movie_still(src_p, out_p.parent, crop_to_16x9=True)
 
     cw, ch = int(canvas_size[0]), int(canvas_size[1])
     scale_k = cw / 3840.0

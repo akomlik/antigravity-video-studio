@@ -74,6 +74,7 @@ from agvs_core.still_choreography import (
     build_ken_burns_keyframes,
     choose_ken_burns_style,
     detect_still_subjects_batch,
+    ensure_polished_movie_still,
     extract_story_anchors,
     is_static_chart_or_card,
     plan_v1_transitions,
@@ -2664,6 +2665,9 @@ def build_fcproj_document(
                 cuts_is_pillarboxed_still[cnum] = True
             elif cut.get("framing") == "x3_left_viewport":
                 p = ensure_x3_left_viewport_still(p, overlays_dir)
+                src = p.name
+            elif duration_lookup is None and cut.get("auto_polish") is not False:
+                p = ensure_polished_movie_still(p, overlays_dir, raw_dir=raw_dir, crop_to_16x9=True)
                 src = p.name
         elif not is_still and cut.get("framing") == "blur_pillarbox" and p.exists():
             raw_w, raw_h = dim_fn(p, False)
