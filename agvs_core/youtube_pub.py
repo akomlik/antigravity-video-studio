@@ -249,7 +249,10 @@ def generate_composite_thumbnail(
     prop_img_path: Path | None = None,
     backdrop_img_path: Path | None = None,
     is_cycling: bool = True,
+    extra_critic_feedback: str | None = None,
 ) -> bool:
+    from agvs_core.qa_critic import open_rgb_image_any_format
+
     load_dotenv_if_needed()
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -257,35 +260,84 @@ def generate_composite_thumbnail(
     try:
         from google import genai
         from google.genai import types
-        from PIL import Image
 
         client = genai.Client(api_key=api_key)
         contents: list[Any] = []
-        if hero_img_path and hero_img_path.exists():
-            contents.append(Image.open(hero_img_path))
-        if prop_img_path and prop_img_path.exists():
-            contents.append(Image.open(prop_img_path))
-        has_backdrop = bool(backdrop_img_path and backdrop_img_path.exists())
-        if has_backdrop:
-            contents.append(Image.open(backdrop_img_path))
+        has_hero = bool(hero_img_path and Path(hero_img_path).exists())
+        has_prop = bool(prop_img_path and Path(prop_img_path).exists())
+        has_backdrop = bool(backdrop_img_path and Path(backdrop_img_path).exists())
+
+        if has_hero and hero_img_path is not None:
+            contents.append(
+                "REFERENCE IMAGE A (PRESENT-DAY HERO SUBJECT & EXACT KIT/BIKE — PRESERVE THIS EXACT PERSON, "
+                "HELMET, SUNGLASSES, JERSEY/SKINSUIT COLORS & CLUB LOGOS, AND EXACT BICYCLE FRAME COLOR/BRAND):"
+            )
+            contents.append(open_rgb_image_any_format(Path(hero_img_path), max_dim=1920))
+        if has_prop and prop_img_path is not None:
+            contents.append(
+                "REFERENCE IMAGE B (SECONDARY MEMORY / PROP INSET PHOTO — PLACE INSIDE AN ANGLED WHITE-BORDERED "
+                "PHOTO CARD IN THE LOWER-RIGHT SHOWING COMPLETE FACES/SUBJECTS, NEVER A HEADLESS TORSO CROP):"
+            )
+            contents.append(open_rgb_image_any_format(Path(prop_img_path), max_dim=1440))
+        if has_backdrop and backdrop_img_path is not None:
+            contents.append(
+                "REFERENCE IMAGE C (SCENIC LANDMARK / ROAD BACKDROP — KEEP CENTERPIECE LANDMARKS, ROCK ARCHES, "
+                "PALM OASES, AND MOUNTAINS CRISP AND RECOGNIZABLE):"
+            )
+            contents.append(open_rgb_image_any_format(Path(backdrop_img_path), max_dim=1920))
 
         bg_clause = (
-            "over the crisp, sharp, well-lit landmark/scenic backdrop from the third image (keep any centerpiece landmark, stage, sculpture, or mountain sharp and clearly recognizable—never blur out a hero landmark!)"
+            "over the crisp, sharp, well-lit landmark/scenic backdrop from REFERENCE IMAGE C (keep any centerpiece landmark, rock arch, palm gorge, stage, or mountain sharp and clearly recognizable—never blur out a hero landmark!)"
             if has_backdrop
             else ("over a clean scenic cycling road background" if is_cycling else "over a warm festive evening background")
         )
-        subject_clause = (
-            "Place the smiling cyclist (including his road bicycle when visible in the first image) on the left"
-            if is_cycling
-            else "Place the smiling couple together holding hands from the first image (preserving both the woman and the man with their exact faces, glasses, and outfits—strictly NO bicycles!) on the left"
+        if has_hero:
+            if is_cycling:
+                subject_clause = (
+                    "Place the EXACT real cyclist from REFERENCE IMAGE A on the left (CRITICAL IDENTITY, KIT & BIKE LOCK: "
+                    "preserve 100% of his real face, age, helmet color & decals, sunglasses, exact jersey/skinsuit colors "
+                    "& club lettering/logos, gloves, shorts, and his EXACT road bicycle frame color gradient, brand lettering, "
+                    "wheels, and bottles visible in REFERENCE IMAGE A—NEVER invent a different cyclist, NEVER add a black vest/gilet "
+                    "or change kit colors, and NEVER substitute a black or generic bicycle!)"
+                )
+            else:
+                subject_clause = (
+                    "Place the EXACT real person/couple from REFERENCE IMAGE A on the left (preserving their exact real faces, "
+                    "glasses, and outfits with 100% fidelity—strictly NO bicycles and NO invented strangers!)"
+                )
+            avoid_face_lbl = "the cyclist's face or helmet" if is_cycling else "either person's face"
+        else:
+            # STRICT BAN ON SYNTHETIC HUMANS WHEN NO SAME-RIDE HERO PORTRAIT EXISTS
+            subject_clause = (
+                "CRITICAL AUTHENTICITY RULE — NO HERO PORTRAIT WAS PROVIDED: STRICTLY DO NOT generate, draw, or add "
+                "any human cyclist, rider, face, or person anywhere in the foreground! Let the dramatic real scenery/landmark"
+            )
+            bg_clause = (
+                "from REFERENCE IMAGE C fill the 16:9 frame cleanly with high-impact contrast"
+                if has_backdrop
+                else "fill the 16:9 frame cleanly"
+            )
+            avoid_face_lbl = "any centerpiece landmark"
+
+        inset_clause = (
+            ", and place a clean white-bordered angled Polaroid photo card of REFERENCE IMAGE B in the lower-right "
+            "(leaving margin for YouTube's bottom-right duration badge, and showing the complete recognizable people/faces "
+            "or landmark from REFERENCE IMAGE B—NEVER crop off anyone's head or show a headless handlebar/torso crop!). "
+            if has_prop
+            else " (do NOT add any Polaroid inset card or secondary cutout since no REFERENCE IMAGE B was provided). "
         )
-        avoid_face_lbl = "the cyclist's face" if is_cycling else "either person's face"
+        retry_clause = (
+            f" MANDATORY CORRECTION FROM PREVIOUS QA REJECTION: {extra_critic_feedback}"
+            if extra_critic_feedback
+            else ""
+        )
         prompt = (
             f"Create a high-impact 16:9 YouTube thumbnail in the style of YouTube Studio's thumbnail designer. "
-            f"{subject_clause} {bg_clause}, "
-            f"and place a clean white-bordered angled photo card or sticker of the key prop/memory from the second image in the lower-right (leaving margin for YouTube's bottom-right duration badge). "
+            f"{subject_clause} {bg_clause}"
+            f"{inset_clause}"
             f"Across the top, render the bold ALL-CAPS headline '{headline_text}' in high-contrast yellow and white "
-            f"condensed sans-serif typography with a clean black outline and drop shadow—strictly avoiding covering {avoid_face_lbl} or any centerpiece landmark."
+            f"condensed sans-serif typography with a clean black outline and drop shadow—strictly avoiding covering {avoid_face_lbl} "
+            f"or any centerpiece landmark.{retry_clause}"
         )
         contents.append(prompt)
         resp = client.models.generate_content(
@@ -300,8 +352,8 @@ def generate_composite_thumbnail(
             if part.inline_data:
                 out_jpg.write_bytes(part.inline_data.data)
                 return out_jpg.exists()
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[warn] generate_composite_thumbnail failed: {exc}", file=sys.stderr)
     return False
 
 
@@ -710,6 +762,76 @@ def parse_storyboard_thumbnail_cfg(storyboard_text: str) -> dict[str, str]:
     return cfg
 
 
+def _extract_backdrop_fallback(
+    proj_dir: Path,
+    mp4_path: Path,
+    sb_thumb_cfg: dict[str, str],
+    thumb_sec: float,
+    out_backdrop_jpg: Path,
+    cli_backdrop: Path | None = None,
+) -> Path | None:
+    """Resolve or extract a real 16:9 scenic backdrop frame from CLI, Storyboard (`backdrop_image` / `backdrop_clip`), export MP4, QA proxy, or raw cuts."""
+    from agvs_core.qa_critic import _resolve_project_paths, open_rgb_image_any_format, resolve_project_thumbnail_asset
+
+    if cli_backdrop is not None:
+        resolved_cli = resolve_project_thumbnail_asset(proj_dir, cli_backdrop, allow_archival=False)
+        if resolved_cli is not None:
+            im = open_rgb_image_any_format(resolved_cli, max_dim=1920)
+            im.save(out_backdrop_jpg, format="JPEG", quality=94)
+            return out_backdrop_jpg
+
+    sb_bg_img = sb_thumb_cfg.get("backdrop_image")
+    if sb_bg_img:
+        if "@" in sb_bg_img and not Path(sb_bg_img).exists():
+            clip_part, sec_part = sb_bg_img.rsplit("@", 1)
+            try:
+                sb_thumb_cfg = {**sb_thumb_cfg, "backdrop_clip": clip_part.strip(), "backdrop_sec": sec_part.rstrip("sS ").strip()}
+            except Exception:
+                pass
+        else:
+            resolved_bg = resolve_project_thumbnail_asset(proj_dir, sb_bg_img, allow_archival=False)
+            if resolved_bg is not None:
+                im = open_rgb_image_any_format(resolved_bg, max_dim=1920)
+                im.save(out_backdrop_jpg, format="JPEG", quality=94)
+                return out_backdrop_jpg
+
+    _, raw_dir, _, _ = _resolve_project_paths(proj_dir)
+    bg_clip_name = sb_thumb_cfg.get("backdrop_clip")
+    if bg_clip_name:
+        bg_sec = float(sb_thumb_cfg.get("backdrop_sec") or 0.0)
+        cand_clip = raw_dir / bg_clip_name
+        if cand_clip.exists() and extract_thumbnail(cand_clip, out_backdrop_jpg, bg_sec):
+            return out_backdrop_jpg
+
+    if mp4_path.exists() and extract_thumbnail(mp4_path, out_backdrop_jpg, thumb_sec):
+        return out_backdrop_jpg
+
+    qa_proxy = get_cache_dir() / f"{proj_dir.name}_qa_proxy.mp4"
+    if qa_proxy.exists() and extract_thumbnail(qa_proxy, out_backdrop_jpg, thumb_sec):
+        return out_backdrop_jpg
+
+    spec_p = proj_dir / "timeline_spec.json"
+    if spec_p.exists():
+        try:
+            spec = json.loads(spec_p.read_text(encoding="utf-8"))
+            cur_t = 0.0
+            for cut in (spec.get("cuts") or []):
+                if not isinstance(cut, dict):
+                    continue
+                dur = float(cut.get("dur", 0.0) or 0.0)
+                src = str(cut.get("source") or "")
+                if cur_t + dur >= thumb_sec and src and not cut.get("is_still") and not src.lower().startswith(("bookend_", "dualcam_")):
+                    raw_clip = raw_dir / src
+                    if raw_clip.exists():
+                        rel_s = float(cut.get("src_in", 0.0) or 0.0) + max(0.0, min(dur - 0.1, thumb_sec - cur_t))
+                        if extract_thumbnail(raw_clip, out_backdrop_jpg, rel_s):
+                            return out_backdrop_jpg
+                cur_t += dur
+        except Exception:
+            pass
+    return None
+
+
 def generate_project_youtube_metadata(
     proj_dir: Path,
     mp4_path: Path,
@@ -721,7 +843,9 @@ def generate_project_youtube_metadata(
     thumb_text_es: str | None = None,
     thumb_hero: Path | None = None,
     thumb_prop: Path | None = None,
+    thumb_backdrop: Path | None = None,
     allow_long_title: bool = False,
+    skip_thumbnail_qa: bool = False,
 ) -> dict[str, Any]:
     proj_dir = Path(proj_dir).expanduser().resolve()
     mp4_path = Path(mp4_path).expanduser().resolve()
@@ -972,6 +1096,7 @@ def generate_project_youtube_metadata(
 
     json_out = proj_dir / "youtube_metadata.json"
     existing_url, existing_vid, existing_editions, existing_hashes, existing_flickr_url, existing_yt_editions = None, None, {}, {}, None, None
+    existing_thumb_qa_hashes: dict[str, str] = {}
     existing_release_tier: str | None = None
     if json_out.exists():
         try:
@@ -980,6 +1105,7 @@ def generate_project_youtube_metadata(
             existing_vid = old.get("published_video_id")
             existing_editions = old.get("edition_urls") or {}
             existing_hashes = old.get("caption_hashes") or {}
+            existing_thumb_qa_hashes = dict(old.get("thumbnail_qa_hashes") or {})
             existing_flickr_url = old.get("published_flickr_url")
             existing_yt_editions = old.get("youtube_editions")
             existing_release_tier = old.get("release_tier")
@@ -1082,6 +1208,13 @@ def generate_project_youtube_metadata(
     if any(narration_scripts.values()) and not (proj_dir / "narration_scripts.json").exists():
         (proj_dir / "narration_scripts.json").write_text(json.dumps(narration_scripts, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    from agvs_core.qa_critic import (
+        ThumbnailQAViolationError,
+        assert_thumbnail_passes_qa,
+        audit_thumbnail_authenticity,
+        resolve_project_thumbnail_asset,
+    )
+
     sb_thumb_cfg = parse_storyboard_thumbnail_cfg(storyboard_text)
     thumb_headline = resolve_thumbnail_headline(thumb_text, sb_thumb_cfg, key="headline_text", fallback="MALLORCA CYCLING")
     thumb_headline_ua = resolve_thumbnail_headline(thumb_text_ua, sb_thumb_cfg, key="headline_text_ua", fallback="")
@@ -1090,40 +1223,117 @@ def generate_project_youtube_metadata(
 
     thumb_path = proj_dir / "thumbnail.jpg"
     thumb_ok = False
+    regenerated_primary_thumb = False
+    resolved_hero_p: Path | None = None
+    resolved_prop_p: Path | None = None
+
     if thumb_mode == "preserve" and thumb_path.exists():
         thumb_ok = True
     elif thumb_mode in ("composite_ai", "preserve"):
-        hero_p = thumb_hero
-        if not hero_p and (proj_dir / "thumb_candidates" / "alexander_selfie.jpg").exists():
-            hero_p = proj_dir / "thumb_candidates" / "alexander_selfie.jpg"
+        regenerated_primary_thumb = True
+        if thumb_hero is not None:
+            resolved_hero_p = resolve_project_thumbnail_asset(proj_dir, thumb_hero, allow_archival=False)
+            if resolved_hero_p is None:
+                raise ThumbnailQAViolationError(
+                    f"CLI --thumb-hero '{thumb_hero}' was not found (or is an archival flashback) in {proj_dir.name}."
+                )
+        elif sb_thumb_cfg.get("hero_image"):
+            resolved_hero_p = resolve_project_thumbnail_asset(proj_dir, sb_thumb_cfg["hero_image"], allow_archival=False)
+            if resolved_hero_p is None:
+                raise ThumbnailQAViolationError(
+                    f"Storyboard.md specifies thumbnail.hero_image='{sb_thumb_cfg['hero_image']}', "
+                    f"but no matching present-day asset (.jpg/.HEIC) exists in {proj_dir.name} or its raw ride folder! "
+                    "Refusing to invoke composite_ai without real rider pixels."
+                )
+        elif (proj_dir / "thumb_candidates" / "alexander_selfie.jpg").exists():
+            resolved_hero_p = proj_dir / "thumb_candidates" / "alexander_selfie.jpg"
+
+        if thumb_prop is not None:
+            resolved_prop_p = resolve_project_thumbnail_asset(proj_dir, thumb_prop, allow_archival=True)
+        else:
+            sb_prop_ref = (
+                sb_thumb_cfg.get("prop_image")
+                or sb_thumb_cfg.get("secondary_flashback_inset")
+                or sb_thumb_cfg.get("inset_image")
+            )
+            if sb_prop_ref:
+                resolved_prop_p = resolve_project_thumbnail_asset(proj_dir, sb_prop_ref, allow_archival=True)
+
         backdrop_tmp = proj_dir / ".thumb_backdrop_tmp.jpg"
-        extract_thumbnail(mp4_path, backdrop_tmp, thumb_sec)
+        resolved_bg_p = _extract_backdrop_fallback(
+            proj_dir,
+            mp4_path,
+            sb_thumb_cfg,
+            thumb_sec,
+            backdrop_tmp,
+            cli_backdrop=thumb_backdrop,
+        )
         is_cycling_proj = not bool(
             re.search(r'genre:\s*["\']?(?:social|party|event|course|walk|family|anniversary)', storyboard_text, re.IGNORECASE)
         )
-        thumb_ok = generate_composite_thumbnail(
-            thumb_path,
-            thumb_headline,
-            hero_p,
-            thumb_prop,
-            backdrop_img_path=backdrop_tmp if backdrop_tmp.exists() else None,
-            is_cycling=is_cycling_proj,
-        )
-        backdrop_tmp.unlink(missing_ok=True)
+        critic_feedback: str | None = None
+        try:
+            for attempt in range(1, 3):
+                thumb_ok = generate_composite_thumbnail(
+                    thumb_path,
+                    thumb_headline,
+                    resolved_hero_p,
+                    resolved_prop_p,
+                    backdrop_img_path=resolved_bg_p,
+                    is_cycling=is_cycling_proj,
+                    extra_critic_feedback=critic_feedback,
+                )
+                if not thumb_ok or skip_thumbnail_qa:
+                    break
+                qa_defs = audit_thumbnail_authenticity(
+                    thumb_path,
+                    project_dir=proj_dir,
+                    hero_ref_path=resolved_hero_p,
+                    prop_ref_path=resolved_prop_p,
+                    expected_headline=thumb_headline,
+                )
+                p0_defs = [d for d in qa_defs if d.severity == "P0"]
+                if not p0_defs:
+                    existing_thumb_qa_hashes[thumb_path.name] = hashlib.sha256(thumb_path.read_bytes()).hexdigest()
+                    break
+                critic_feedback = " | ".join(d.description for d in p0_defs)
+                if attempt == 2:
+                    raise ThumbnailQAViolationError(
+                        f"Generated thumbnail.jpg failed P0 Authenticity & Exact-Kit QA Gate after 2 attempts: {critic_feedback}"
+                    )
+        finally:
+            backdrop_tmp.unlink(missing_ok=True)
         if not thumb_ok and not thumb_path.exists():
             thumb_ok = extract_thumbnail(mp4_path, thumb_path, thumb_sec)
     else:
+        regenerated_primary_thumb = True
         thumb_ok = extract_thumbnail(mp4_path, thumb_path, thumb_sec)
 
-    thumb_ua_path = proj_dir / "thumbnail_ua.jpg"
+    # Note: UA video/thumbnail production is retired across AGVS v3.3 (`EN` + `RU` only).
     thumb_ru_path = proj_dir / "thumbnail_ru.jpg"
     thumb_es_path = proj_dir / "thumbnail_es.jpg"
-    if thumb_ok and not thumb_ua_path.exists() and thumb_headline_ua:
-        localize_existing_thumbnail(thumb_path, thumb_ua_path, "Ukrainian", thumb_headline, thumb_headline_ua)
-    if thumb_ok and not thumb_ru_path.exists() and thumb_headline_ru:
-        localize_existing_thumbnail(thumb_path, thumb_ru_path, "Russian", thumb_headline, thumb_headline_ru)
-    if thumb_ok and not thumb_es_path.exists() and thumb_headline_es:
-        localize_existing_thumbnail(thumb_path, thumb_es_path, "Spanish", thumb_headline, thumb_headline_es)
+    if thumb_ok and thumb_headline_ru and (regenerated_primary_thumb or not thumb_ru_path.exists()):
+        if localize_existing_thumbnail(thumb_path, thumb_ru_path, "Russian", thumb_headline, thumb_headline_ru) and not skip_thumbnail_qa:
+            ru_sha = assert_thumbnail_passes_qa(
+                thumb_ru_path,
+                project_dir=proj_dir,
+                hero_ref_path=resolved_hero_p,
+                prop_ref_path=resolved_prop_p,
+                expected_headline=thumb_headline_ru,
+                force_recheck=True,
+            )
+            existing_thumb_qa_hashes[thumb_ru_path.name] = ru_sha
+    if thumb_ok and thumb_headline_es and (regenerated_primary_thumb or not thumb_es_path.exists()):
+        if localize_existing_thumbnail(thumb_path, thumb_es_path, "Spanish", thumb_headline, thumb_headline_es) and not skip_thumbnail_qa:
+            es_sha = assert_thumbnail_passes_qa(
+                thumb_es_path,
+                project_dir=proj_dir,
+                hero_ref_path=resolved_hero_p,
+                prop_ref_path=resolved_prop_p,
+                expected_headline=thumb_headline_es,
+                force_recheck=True,
+            )
+            existing_thumb_qa_hashes[thumb_es_path.name] = es_sha
 
     m_date = re.search(r"(\d{4}-\d{2}-\d{2})", project_name)
     recording_date_iso = f"{m_date.group(1)}T00:00:00.000Z" if m_date else None
@@ -1165,6 +1375,8 @@ def generate_project_youtube_metadata(
         metadata["edition_urls"] = existing_editions
     if existing_hashes:
         metadata["caption_hashes"] = existing_hashes
+    if existing_thumb_qa_hashes:
+        metadata["thumbnail_qa_hashes"] = existing_thumb_qa_hashes
     if existing_flickr_url:
         metadata["published_flickr_url"] = existing_flickr_url
     if release_tier == "lab_exercise":
@@ -1610,6 +1822,41 @@ def _compact_metadata_titles_in_place(meta: dict[str, Any]) -> None:
         meta["strava_synced_title"] = clean_strava_title_from_video_title(meta["strava_synced_title"])
 
 
+def set_live_youtube_thumbnail(
+    vid_id: str,
+    thumb_path: Path,
+    *,
+    meta_path: Path | None = None,
+    youtube: Any | None = None,
+    skip_thumbnail_qa: bool = False,
+) -> None:
+    """Run the P0 Thumbnail Authenticity & Exact-Kit QA Gate on `thumb_path`, upload via `thumbnails().set`, and warm YouTube's CDN."""
+    from agvs_core.qa_critic import assert_thumbnail_passes_qa
+    from googleapiclient.http import MediaFileUpload
+
+    clean_vid = vid_id.strip().removeprefix("ytid:")
+    tp = Path(thumb_path).expanduser().resolve()
+    if not skip_thumbnail_qa:
+        assert_thumbnail_passes_qa(tp, meta_path=meta_path)
+
+    yt = youtube or get_youtube_service()
+    yt.thumbnails().set(
+        videoId=clean_vid,
+        media_body=MediaFileUpload(str(tp), mimetype="image/jpeg"),
+    ).execute()
+
+    import urllib.request as _ureq
+
+    yt_url = f"https://www.youtube.com/watch?v={clean_vid}"
+    for _warm_url in (f"https://i.ytimg.com/vi/{clean_vid}/maxresdefault.jpg", yt_url):
+        try:
+            _r = _ureq.Request(_warm_url, headers={"User-Agent": "facebookexternalhit/1.1"})
+            with _ureq.urlopen(_r, timeout=4) as _resp:
+                _resp.read(4096)
+        except Exception:
+            pass
+
+
 def update_existing_video_via_api(
     meta_path: Path,
     vid_id: str,
@@ -1619,6 +1866,7 @@ def update_existing_video_via_api(
     allow_long_title: bool = False,
     compact_titles: bool = False,
     skip_thumbnail: bool = False,
+    skip_thumbnail_qa: bool = False,
 ) -> None:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if compact_titles:
@@ -1663,19 +1911,29 @@ def update_existing_video_via_api(
         body["recordingDetails"] = {"recordingDate": rec_date_iso}
         parts.append("recordingDetails")
 
-    youtube.videos().update(part=",".join(parts), body=body).execute()
     thumb_rel = None if skip_thumbnail else meta.get("thumbnail_file")
+    thumb_p: Path | None = None
     if thumb_rel:
-        thumb_p = Path(thumb_rel) if Path(thumb_rel).is_absolute() else (meta_path.parent / thumb_rel)
-        if thumb_p.exists():
-            try:
-                from googleapiclient.http import MediaFileUpload
-                youtube.thumbnails().set(
-                    videoId=vid_id,
-                    media_body=MediaFileUpload(str(thumb_p), mimetype="image/jpeg"),
-                ).execute()
-            except Exception:
-                pass
+        cand_tp = Path(thumb_rel) if Path(thumb_rel).is_absolute() else (meta_path.parent / thumb_rel)
+        if cand_tp.exists():
+            thumb_p = cand_tp
+            if not skip_thumbnail_qa:
+                from agvs_core.qa_critic import assert_thumbnail_passes_qa
+
+                assert_thumbnail_passes_qa(thumb_p, meta_path=meta_path)
+
+    youtube.videos().update(part=",".join(parts), body=body).execute()
+    if thumb_p is not None:
+        try:
+            set_live_youtube_thumbnail(
+                vid_id,
+                thumb_p,
+                meta_path=meta_path,
+                youtube=youtube,
+                skip_thumbnail_qa=True,
+            )
+        except Exception as th_exc:
+            print(f"[warn] thumbnails().set failed for {vid_id}: {th_exc}", file=sys.stderr)
     meta_for_sync = dict(meta)
     if skip_playlists:
         meta_for_sync["playlists"] = []
@@ -1700,6 +1958,7 @@ def upload_raw_video(
     localizations: dict[str, dict[str, str]] | None = None,
     recording_date_iso: str | None = None,
     meta_path: Path | None = None,
+    skip_thumbnail_qa: bool = False,
 ) -> tuple[str, str]:
     from googleapiclient.http import MediaFileUpload
 
@@ -1707,6 +1966,10 @@ def upload_raw_video(
         {"title": title, "description": description, "tags": tags, "localizations": localizations},
         context=f"upload_raw_video:{video_path.name}",
     )
+    if thumbnail_path and Path(thumbnail_path).exists() and not skip_thumbnail_qa:
+        from agvs_core.qa_critic import assert_thumbnail_passes_qa
+
+        assert_thumbnail_passes_qa(Path(thumbnail_path), meta_path=meta_path)
     wire_default_lang = to_youtube_bcp47_lang(default_lang)
     rec_iso = recording_date_iso or infer_recording_date_iso({"title": title}, video_path)
     body: dict[str, Any] = {
@@ -1768,21 +2031,15 @@ def upload_raw_video(
 
         if thumbnail_path and thumbnail_path.exists():
             try:
-                youtube.thumbnails().set(
-                    videoId=vid_id,
-                    media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
-                ).execute()
-                # Pre-warm YouTube maxresdefault CDN & OpenGraph page so social scrapers see the 16:9 card immediately
-                import urllib.request as _ureq
-                for _warm_url in (f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg", yt_url):
-                    try:
-                        _r = _ureq.Request(_warm_url, headers={"User-Agent": "facebookexternalhit/1.1"})
-                        with _ureq.urlopen(_r, timeout=4) as _resp:
-                            _resp.read(4096)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+                set_live_youtube_thumbnail(
+                    vid_id,
+                    thumbnail_path,
+                    meta_path=meta_path,
+                    youtube=youtube,
+                    skip_thumbnail_qa=True,
+                )
+            except Exception as th_exc:
+                print(f"[warn] thumbnails().set failed for {vid_id}: {th_exc}", file=sys.stderr)
 
         assign_playlists_and_captions(
             youtube,
@@ -1844,6 +2101,7 @@ def upload_option_b_multilingual(
     delete_old_editions: list[str] | None = None,
     force_reupload: bool = False,
     sync_strava: bool = False,
+    skip_thumbnail_qa: bool = False,
 ) -> str:
     youtube = get_youtube_service()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1948,6 +2206,7 @@ def upload_option_b_multilingual(
             localizations=locs,
             recording_date_iso=rec_date_iso,
             meta_path=meta_path,
+            skip_thumbnail_qa=skip_thumbnail_qa,
         )
         edition_urls["ru"] = ru_url
         meta["edition_urls"] = edition_urls
@@ -1993,7 +2252,13 @@ def upload_option_b_multilingual(
         en_id = effective_reuse_id
         en_url = f"https://www.youtube.com/watch?v={en_id}"
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        update_existing_video_via_api(meta_path, en_id, skip_playlists=True, youtube=youtube)
+        update_existing_video_via_api(
+            meta_path,
+            en_id,
+            skip_playlists=True,
+            youtube=youtube,
+            skip_thumbnail_qa=skip_thumbnail_qa,
+        )
     else:
         en_id, en_url = upload_raw_video(
             youtube,
@@ -2010,6 +2275,7 @@ def upload_option_b_multilingual(
             localizations=locs,
             recording_date_iso=rec_date_iso,
             meta_path=meta_path,
+            skip_thumbnail_qa=skip_thumbnail_qa,
         )
         register_in_archive_index(meta, en_url)
         if privacy_primary == "public":
@@ -2118,6 +2384,8 @@ def metadata_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--thumb-text-es", default=None)
     p.add_argument("--thumb-hero", default=None)
     p.add_argument("--thumb-prop", default=None)
+    p.add_argument("--thumb-backdrop", default=None, help="Optional real scenic backdrop image or raw frame path")
+    p.add_argument("--skip-thumbnail-qa", action="store_true", help="Emergency bypass of P0 Multimodal Thumbnail Authenticity QA Gate")
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     args = p.parse_args(argv)
 
@@ -2132,7 +2400,9 @@ def metadata_cli_main(argv: list[str] | None = None) -> int:
         thumb_text_es=args.thumb_text_es,
         thumb_hero=Path(args.thumb_hero).expanduser() if args.thumb_hero else None,
         thumb_prop=Path(args.thumb_prop).expanduser() if args.thumb_prop else None,
+        thumb_backdrop=Path(args.thumb_backdrop).expanduser() if args.thumb_backdrop else None,
         allow_long_title=args.allow_long_title,
+        skip_thumbnail_qa=args.skip_thumbnail_qa,
     )
     return 0
 
@@ -2286,6 +2556,8 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--privacy", choices=["unlisted", "private", "public"], help="Override privacy status (default: unlisted)")
     p.add_argument("--privacy-editions", choices=["unlisted", "private", "public"], help="Privacy status for Option B secondary editions (default: unlisted; flip RU to public 18-24h later)")
     p.add_argument("--set-privacy", nargs=2, metavar=("VIDEO_ID", "PRIVACY"), help="Flip an existing video ID's privacy (unlisted/public/private) without overwriting primary metadata")
+    p.add_argument("--set-thumbnail", nargs=2, metavar=("VIDEO_ID", "THUMB_PATH"), help="QA-verify and push a specific thumbnail JPG to an existing YouTube video ID without touching snippet/title")
+    p.add_argument("--skip-thumbnail-qa", action="store_true", help="Emergency bypass of P0 Multimodal Thumbnail Authenticity QA Gate")
     p.add_argument("--option-b", action="store_true")
     p.add_argument("--reuse-en-id")
     p.add_argument("--delete-old-editions")
@@ -2302,6 +2574,20 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--enqueue-fifo", action="store_true", help="Upload/keep as unlisted and atomically reserve the next conflict-free project-wide FIFO public slot")
     p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
     args = p.parse_args(normalize_cli_leading_hyphen_video_ids(argv))
+
+    if args.set_thumbnail:
+        vid_arg, th_arg = args.set_thumbnail[0].strip().removeprefix("ytid:"), Path(args.set_thumbnail[1]).expanduser()
+        meta_opt = Path(args.metadata).expanduser().resolve() if args.metadata else None
+        if not th_arg.is_absolute() and not th_arg.exists() and meta_opt is not None:
+            th_arg = meta_opt.parent / th_arg
+        set_live_youtube_thumbnail(
+            vid_arg,
+            th_arg,
+            meta_path=meta_opt,
+            skip_thumbnail_qa=args.skip_thumbnail_qa,
+        )
+        print(f"✅ QA-verified & updated live thumbnail on {vid_arg} -> {th_arg.name} (https://youtu.be/{vid_arg})")
+        return 0
 
     if args.update_video_id and args.scrub_live and not args.metadata:
         scrub_live_video_via_api(
@@ -2385,6 +2671,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             allow_long_title=args.allow_long_title,
             compact_titles=args.compact_titles,
             skip_thumbnail=args.skip_thumbnail,
+            skip_thumbnail_qa=args.skip_thumbnail_qa,
         )
         yt_url = f"https://www.youtube.com/watch?v={args.update_video_id}"
         meta["published_youtube_url"] = yt_url
@@ -2450,6 +2737,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             delete_old_editions=old_eds,
             force_reupload=args.force_reupload,
             sync_strava=args.sync_strava,
+            skip_thumbnail_qa=args.skip_thumbnail_qa,
         )
         if args.enqueue_fifo and release_tier != "lab_exercise":
             if eff_privacy == "public" and eff_privacy_editions != "public":
@@ -2499,6 +2787,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         localizations=meta.get("localizations", {}),
         recording_date_iso=meta.get("recording_date"),
         meta_path=meta_path,
+        skip_thumbnail_qa=args.skip_thumbnail_qa,
     )
     if meta_path.exists():
         try:

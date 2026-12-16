@@ -1801,6 +1801,157 @@ def test_visual_factual_contradiction_rewrites_vo_cue_and_invalidates_cached_tts
     assert not stale_mix_en.exists()
 
 
+def test_p0_thumbnail_authenticity_exact_kit_heic_resolution_and_preupload_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Regression test for Dec 10 Indian Canyons Director's Cut thumbnail bug:
+      1. `resolve_project_thumbnail_asset` resolves `IMG_9797.jpg` in Storyboard.md to `IMG_9797.HEIC`
+         in the linked `raw_media_folder` and blocks archival flashbacks (`P1140853.jpg`) from being used
+         as the present-day rider hero (`allow_archival=False`).
+      2. `generate_project_youtube_metadata(..., thumb_mode='composite_ai')` refuses to run with a missing
+         configured `hero_image` (`ThumbnailQAViolationError`) instead of passing `hero_img_path=None`
+         and letting Gemini Image hallucinate a fake cyclist.
+      3. `audit_thumbnail_authenticity` + `assert_thumbnail_passes_qa` block (`P0` `ThumbnailQAViolationError`)
+         synthetic/wrong-kit cyclists, headless Polaroid crops, and unreferenced foreground cyclists,
+         and block `upload_raw_video` / `set_live_youtube_thumbnail` before any bytes reach YouTube,
+         while caching verified SHA-256 hashes in `youtube_metadata.json['thumbnail_qa_hashes']`.
+    """
+    from unittest.mock import MagicMock
+    from PIL import Image
+    import agvs_core.config as cfg_mod
+    from agvs_core.qa_critic import (
+        ThumbnailQAVerdict,
+        ThumbnailQAViolationError,
+        assert_thumbnail_passes_qa,
+        audit_thumbnail_authenticity,
+        resolve_project_thumbnail_asset,
+    )
+    from agvs_core.youtube_pub import generate_project_youtube_metadata, set_live_youtube_thumbnail
+
+    hot_root = tmp_path / "Movies"
+    raw_dir = hot_root / "2026" / "2026-12-10_Indian_Canyon_CV_Link"
+    raw_dir.mkdir(parents=True)
+    monkeypatch.setattr(cfg_mod, "get_hot_media_dir", lambda: hot_root)
+    import agvs_core.qa_critic as qc_mod
+    monkeypatch.setattr(qc_mod, "get_hot_media_dir", lambda: hot_root)
+
+    proj_dir = tmp_path / "Catalog" / "2026" / "2026-12-10_Indian_Canyon_Directors_Cut"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "project_manifest.json").write_text(
+        json.dumps({"raw_media_folder": "2026/2026-12-10_Indian_Canyon_CV_Link"}),
+        encoding="utf-8",
+    )
+
+    # Create real 16:9 test images (including `.HEIC` extension fallback + `P1140856.jpg` archival inset)
+    hero_heic = raw_dir / "IMG_9797.HEIC"
+    Image.new("RGB", (1600, 1200), (30, 80, 190)).save(hero_heic, format="JPEG")
+    archival_inset = raw_dir / "P1140856.jpg"
+    Image.new("RGB", (1600, 1200), (140, 130, 110)).save(archival_inset, format="JPEG")
+
+    # 1. `IMG_9797.jpg` in Storyboard automatically resolves to `IMG_9797.HEIC`, while archival `P1140856.jpg`
+    # is rejected as a present-day hero (`allow_archival=False`) and accepted as an inset (`allow_archival=True`).
+    assert resolve_project_thumbnail_asset(proj_dir, "IMG_9797.jpg", allow_archival=False) == hero_heic
+    assert resolve_project_thumbnail_asset(proj_dir, "P1140856.jpg", allow_archival=False) is None
+    assert resolve_project_thumbnail_asset(proj_dir, "P1140856.jpg", allow_archival=True) == archival_inset
+
+    # 2. Missing configured `hero_image` in Storyboard.md hard-fails before calling Gemini Image
+    (proj_dir / "Storyboard.md").write_text(
+        "# Storyboard\n"
+        "* **Primary:** `Indian Canyons Director's Cut | Palm Springs`\n\n"
+        "## Section 5\n"
+        "```yaml\n"
+        "thumbnail:\n"
+        "  style: composite_ai\n"
+        "  hero_image: \"NONEXISTENT_SELFIE.jpg\"\n"
+        "  headline_text: \"INDIAN CANYONS\"\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    fake_mp4 = tmp_path / "export.mp4"
+    fake_mp4.write_bytes(b"\x00" * 256)
+    with pytest.raises(ThumbnailQAViolationError, match="Refusing to invoke composite_ai without real rider pixels"):
+        generate_project_youtube_metadata(proj_dir, fake_mp4, thumb_mode="composite_ai")
+
+    # Restore valid Storyboard hero_image and write a realistic non-uniform 1920x1080 candidate thumbnail
+    (proj_dir / "Storyboard.md").write_text(
+        "# Storyboard\n"
+        "* **Primary:** `Indian Canyons Director's Cut | Palm Springs`\n\n"
+        "## Section 5\n"
+        "```yaml\n"
+        "thumbnail:\n"
+        "  style: composite_ai\n"
+        "  hero_image: \"IMG_9797.jpg\"\n"
+        "  secondary_flashback_inset: \"P1140856.jpg\"\n"
+        "  headline_text: \"INDIAN CANYONS · DIRECTOR'S CUT\"\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    bad_thumb = proj_dir / "thumbnail.jpg"
+    im_var = Image.new("RGB", (1920, 1080), (40, 90, 160))
+    for x in range(0, 960):
+        for y in range(0, 540):
+            im_var.putpixel((x, y), (220, 180, 50))
+    im_var.save(bad_thumb, format="JPEG", quality=92)
+    meta_path = proj_dir / "youtube_metadata.json"
+    meta_path.write_text(json.dumps({"project_name": proj_dir.name}), encoding="utf-8")
+
+    # 3. Mock Gemini 4 Carbon Vision returning a wrong-kit + headless-crop verdict -> blocked at P0!
+    class _FakeResp:
+        def __init__(self, verdict: ThumbnailQAVerdict) -> None:
+            self.parsed = verdict
+            self.text = verdict.model_dump_json()
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = _FakeResp(
+        ThumbnailQAVerdict(
+            passed=False,
+            depicts_foreground_person=True,
+            person_identity_matches_reference=False,
+            kit_and_helmet_match_reference=False,
+            bike_matches_reference=False,
+            has_headless_or_severed_body_crop=True,
+            headline_legible_and_accurate=True,
+            defect_type="wrong_thumbnail_kit_or_bike",
+            summary="Synthetic rider in black vest on black bike instead of blue/red SJBC kit & orange Trek, plus headless Polaroid crop.",
+        )
+    )
+
+    defs_bad = audit_thumbnail_authenticity(bad_thumb, project_dir=proj_dir, client=mock_client)
+    assert len(defs_bad) == 1
+    assert defs_bad[0].severity == "P0"
+    assert "rider jersey/kit or helmet does not match" in defs_bad[0].description
+    assert "headless torso" in defs_bad[0].description
+
+    mock_yt = MagicMock()
+    monkeypatch.setattr(
+        qc_mod,
+        "audit_thumbnail_authenticity",
+        lambda tp, **kw: defs_bad,
+    )
+    with pytest.raises(ThumbnailQAViolationError, match="P0 Thumbnail QA Gate blocked"):
+        set_live_youtube_thumbnail("oQr4czJQjGs", bad_thumb, meta_path=meta_path, youtube=mock_yt)
+    mock_yt.thumbnails.return_value.set.assert_not_called()
+
+    # 4. Once an authentic thumbnail passes, SHA-256 is persisted in `thumbnail_qa_hashes` and `thumbnails().set` succeeds
+    call_counter = {"n": 0}
+
+    def _clean_audit(tp, **kw):
+        call_counter["n"] += 1
+        return []
+
+    monkeypatch.setattr(qc_mod, "audit_thumbnail_authenticity", _clean_audit)
+    sha1 = assert_thumbnail_passes_qa(bad_thumb, meta_path=meta_path)
+    assert call_counter["n"] == 1
+    stored_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert stored_meta["thumbnail_qa_hashes"]["thumbnail.jpg"] == sha1
+
+    # Second call with identical bytes hits SHA-256 cache (`call_counter['n']` stays 1)
+    set_live_youtube_thumbnail("oQr4czJQjGs", bad_thumb, meta_path=meta_path, youtube=mock_yt)
+    assert call_counter["n"] == 1
+    mock_yt.thumbnails.return_value.set.assert_called_once()
+
+
 
 
 

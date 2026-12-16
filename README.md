@@ -92,10 +92,11 @@ Then run the streamlined workflow:
 │ • MANDATORY APPROVAL GATE: HumanApprovalRequiredError blocks any unapproved automated upload  │
 │ • Generates Imperial titles, clean 00:00 chapters, .srt tracks (en, ua -> uk, ru)             │
 │ • SHA-256 caption hash caching: Skips captions.insert if unchanged (saves 1,200 quota units)  │
-│ • Generates localized 1920x1080 Composite Thumbnails (thumbnail.jpg, _ua.jpg, _ru.jpg)        │
+│ • Generates localized 1920x1080 Composite Thumbnails (thumbnail.jpg, _ru.jpg) gated at P0 by  │
+│   Gemini 4 Carbon Vision (real Alexander + exact ride kit/helmet/bike; 0 AI riders/bad crops) │
 │ • Uploads via YouTube Data API v3 (default privacy: "unlisted"):                              │
-│   - option_a (Default): 1 English 4K video (Unlisted) + EN/UA/RU titles, descs & .srts        │
-│   - option_b (Milestones): 3 4K editions (EN + UA/RU Unlisted) + pinned switcher comment      │
+│   - option_a (Default): 1 English 4K YouTube video + confirmed 1080p <980MB Flickr _RU.mp4    │
+│   - option_b (Special Movies): Dual 4K YouTube (EN + RU, >=18h FIFO stagger; Flickr skipped)  │
 │ • Cross-links Flickr _RU.mp4 release & prints copy-ready Facebook + Strava + WhatsApp boxes   │
 └───────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                 ▼
