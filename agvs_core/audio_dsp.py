@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import array as _array
+import datetime as _dt
 import json
 import math
 import re
+import shutil
 import subprocess
+import tempfile
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +21,19 @@ MAX_BGM_RIDING_LUFS = -15.5
 DEFAULT_BGM_DUCK_DB = 11.5
 MAX_BGM_DUCKED_LUFS = -27.5
 BGM_DUCK_RAMP_S = 0.35
+BGM_SPEECH_MERGE_GAP_S = 2.5
+
+A1_BOUNDARY_FADE_S = 0.35
+OUTDOOR_WIND_SPEED_MPH_THRESHOLD = 12.0
+OUTDOOR_WIND_HPF_FILTER = "highpass=f=240:poles=2,highpass=f=240:poles=2"
+OUTDOOR_WIND_CORE_CLEANUP = "equalizer=f=340:t=q:w=1.0:g=-3.0,lowpass=f=6200,afftdn=nr=20:nf=-30:tn=1"
+OUTDOOR_WIND_INTER_WORD_ATTEN_DB = 12.0
+OUTDOOR_WIND_PRE_WORD_ATTACK_S = 0.25
+OUTDOOR_WIND_POST_WORD_DECAY_S = 0.45
+WHISPER_STEM_WORDS_CACHE_FILENAME = ".whisper_stem_words_v2_cache.json"
+ROCK_VO_MID_DIP_EQ = "equalizer=f=2200:t=q:w=1.2:g=-2.0"
+TTS_VOCAL_FRY_MIN_F0_HZ = 68.0
+_DEFAULT_WHISPER_MODEL = Path.home() / ".cache" / "whisper" / "ggml-large-v3-turbo.bin"
 
 TRIM_ONLY_VO_FILTER = (
     "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-55dB:start_silence=0.05:detection=peak,"
@@ -52,6 +70,15 @@ def _norm_lang(lang: str) -> str:
 
 
 def get_audio_duration(path: Path) -> float:
+    if path.suffix.lower() == ".wav" and path.exists():
+        try:
+            with wave.open(str(path), "rb") as wf:
+                fr = wf.getframerate()
+                nf = wf.getnframes()
+                if fr > 0 and nf >= 0:
+                    return nf / float(fr)
+        except Exception:
+            pass
     ffprobe_bin = find_binary("ffprobe") or "ffprobe"
     out = subprocess.check_output(
         [
@@ -218,6 +245,30 @@ def is_mellow_bgm_track(bgm_path: Path) -> bool:
     return False
 
 
+def is_rock_or_punchy_bgm_track(bgm_path: Path | str) -> bool:
+    """Detect high-energy rock / aggressive / punchy guitar BGM tracks that benefit from 2.2 kHz VO midrange ducking."""
+    p = Path(str(bgm_path))
+    if is_mellow_bgm_track(p):
+        return False
+    s = str(bgm_path).lower().replace("\\", "/")
+    rock_keywords = (
+        "03_punchy_climbs",
+        "punchy",
+        "aggressive",
+        "rock",
+        "metal",
+        "punk",
+        "guitar",
+        "overdrive",
+        "riff",
+        "energetic",
+        "driving",
+        "personal_music/",
+        "matched_ride_music/",
+    )
+    return any(kw in s for kw in rock_keywords)
+
+
 def calculate_bgm_gains(
     bgm_path: Path,
     target_riding_db: float | None = None,
@@ -243,8 +294,10 @@ def calculate_bgm_gains(
     midrange_mean_db = mid_stats["mean_volume"]
 
     is_mellow = is_mellow_bgm_track(bgm_path)
+    is_rock = is_rock_or_punchy_bgm_track(bgm_path)
     applied_mellow_boost = round(float(mellow_boost_db), 2) if is_mellow else 0.0
     eq_filter = "equalizer=f=1800:t=q:w=1.2:g=2.0" if is_mellow else ""
+    vo_mid_duck_eq = ROCK_VO_MID_DIP_EQ if is_rock else ""
 
     eff_riding_db = (
         round(float(base_riding_db) + applied_mellow_boost, 2)
@@ -289,6 +342,7 @@ def calculate_bgm_gains(
         "midrange_mean_db": midrange_mean_db,
         "raw_max_db": raw_max_db,
         "is_mellow": is_mellow,
+        "is_rock_or_punchy": is_rock,
         "mellow_boost_db": applied_mellow_boost,
         "target_riding_db": eff_riding_db,
         "target_ducked_db": eff_ducked_db,
@@ -299,6 +353,7 @@ def calculate_bgm_gains(
         "ducked_gain_db": ducked_gain_db,
         "swell_boost_db": swell_boost_db,
         "eq_filter": eq_filter,
+        "vo_mid_duck_eq": vo_mid_duck_eq,
     }
 
 
@@ -307,8 +362,11 @@ def compute_bgm_ducked_gain_db(bgm_path: Path, target_ducked_mean_db: float | No
     return float(res["ducked_gain_db"])
 
 
-def merge_speech_windows(windows: list[tuple[float, float]], min_gap_s: float = 0.45) -> list[tuple[float, float]]:
-    """Merge overlapping or closely spaced speech windows to prevent BGM pumping between sentences."""
+def merge_speech_windows(
+    windows: list[tuple[float, float]],
+    min_gap_s: float = BGM_SPEECH_MERGE_GAP_S,
+) -> list[tuple[float, float]]:
+    """Merge overlapping or closely spaced speech windows (`<= 2.5s` default) to prevent BGM pumping in breathing pauses."""
     cleaned = sorted((max(0.0, float(s)), max(0.0, float(e))) for s, e in windows if float(e) > float(s))
     if not cleaned:
         return []
@@ -522,16 +580,33 @@ def build_dynamic_lift_volume_expr(lift_points: list[tuple[float, float]]) -> st
     return f"({expr})*0.11512925"
 
 
+def _reduce_balanced_fn(terms: list[str], fn_name: str) -> str:
+    """Combine FFmpeg expression terms in an `O(log2 N)` balanced tree so `libavutil/eval.c` never hits nesting limits."""
+    if not terms:
+        return "1.0"
+    layer = list(terms)
+    while len(layer) > 1:
+        nxt_layer: list[str] = []
+        for idx in range(0, len(layer), 2):
+            if idx + 1 < len(layer):
+                nxt_layer.append(f"{fn_name}({layer[idx]},{layer[idx + 1]})")
+            else:
+                nxt_layer.append(layer[idx])
+        layer = nxt_layer
+    return layer[0]
+
+
 def build_bgm_ducking_volume_expr(
     speech_windows: list[tuple[float, float]],
     duck_db: float = DEFAULT_BGM_DUCK_DB,
     ramp_s: float = BGM_DUCK_RAMP_S,
+    merge_gap_s: float = BGM_SPEECH_MERGE_GAP_S,
 ) -> str:
     """
     Build a deterministic FFmpeg keyframed `volume` expression that smoothly ducks BGM by `duck_db`
-    across merged speech windows (`vo_cues` + `boosted_dialogs`) with zero compressor pumping.
+    across merged speech windows (`vo_cues` + `boosted_dialogs`, merging `< 2.5s` pauses) with zero pumping.
     """
-    merged = merge_speech_windows(speech_windows)
+    merged = merge_speech_windows(speech_windows, min_gap_s=merge_gap_s)
     if not merged or duck_db <= 0:
         return "1.0"
 
@@ -552,10 +627,58 @@ def build_bgm_ducking_volume_expr(
         )
         terms.append(term)
 
-    expr = terms[0]
-    for nxt in terms[1:]:
-        expr = f"min({expr},{nxt})"
-    return expr
+    return _reduce_balanced_fn(terms, "min")
+
+
+def build_bgm_vo_midrange_duck_filter(
+    vo_windows: list[tuple[float, float]],
+    bgm_track: Path | str,
+    bgm_tracks_spec: list[dict[str, Any]] | None = None,
+    total_dur_s: float | None = None,
+    ramp_s: float = BGM_DUCK_RAMP_S,
+) -> str:
+    """
+    Build an active-during-VO `-2.0 dB` @ `2.2 kHz` midrange dip (`equalizer=f=2200:t=q:w=1.2:g=-2.0`)
+    whenever `A4` narration plays over high-energy rock / aggressive / punchy guitar BGM, preventing
+    distorted guitar presence from masking voice-over intelligibility while leaving VO-free swells untouched.
+    """
+    merged_vo = merge_speech_windows(vo_windows, min_gap_s=BGM_SPEECH_MERGE_GAP_S)
+    if not merged_vo:
+        return ""
+
+    rock_spans: list[tuple[float, float]] = []
+    max_t = float(total_dur_s) if total_dur_s is not None and total_dur_s > 0 else max(ed for _, ed in merged_vo) + 10.0
+    if bgm_tracks_spec and len(bgm_tracks_spec) > 0:
+        for b_item in bgm_tracks_spec:
+            if not isinstance(b_item, dict) or not b_item.get("file"):
+                continue
+            if is_rock_or_punchy_bgm_track(b_item["file"]):
+                bst = max(0.0, float(b_item.get("start_s", 0.0)))
+                bend = min(max_t, float(b_item.get("end_s", max_t)))
+                if bend > bst:
+                    rock_spans.append((bst, bend))
+    elif is_rock_or_punchy_bgm_track(bgm_track):
+        rock_spans.append((0.0, max_t))
+
+    if not rock_spans:
+        return ""
+
+    pad = max(0.05, float(ramp_s) * 0.5)
+    active_vo_over_rock: list[tuple[float, float]] = []
+    for vst, ved in merged_vo:
+        for rst, red in rock_spans:
+            ov_st = max(vst, rst)
+            ov_ed = min(ved, red)
+            if ov_ed > ov_st + 0.05:
+                active_vo_over_rock.append((max(0.0, ov_st - pad), min(max_t, ov_ed + pad)))
+
+    merged_active = merge_speech_windows(active_vo_over_rock, min_gap_s=BGM_SPEECH_MERGE_GAP_S)
+    if not merged_active:
+        return ""
+
+    enable_terms = [f"between(t,{st:.2f},{ed:.2f})" for st, ed in merged_active]
+    enable_expr = "+".join(enable_terms)
+    return f"{ROCK_VO_MID_DIP_EQ}:enable='{enable_expr}'"
 
 
 def verify_no_same_language_vo_dialog_overlap(
@@ -859,8 +982,758 @@ def _audit_speech_head_and_modulation(
             )
 
 
-def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs: list[dict[str, Any]]) -> None:
-    """Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS with head & tail cutoff protection."""
+_GPX_POINTS_CACHE: dict[str, list[tuple[float, float]]] = {}
+
+
+def _load_cached_gpx_epoch_speeds(gpx_path: Path) -> list[tuple[float, float]]:
+    """Parse `(epoch_utc_s, speed_mph)` tuples from a GPX file once per path for fast subclip wind-speed lookup."""
+    key = str(gpx_path.resolve())
+    if key in _GPX_POINTS_CACHE:
+        return _GPX_POINTS_CACHE[key]
+    pts_out: list[tuple[float, float]] = []
+    if gpx_path.exists():
+        try:
+            from agvs_core.telemetry_gpx import parse_gpx_with_summary
+
+            pts, *_ = parse_gpx_with_summary(gpx_path)
+            for pt in pts:
+                t_val = pt.get("time")
+                spd_mph = pt.get("speed_mph")
+                if spd_mph is None and pt.get("speed_kmh") is not None:
+                    spd_mph = float(pt["speed_kmh"]) / 1.609344
+                if t_val is not None and spd_mph is not None:
+                    if isinstance(t_val, _dt.datetime):
+                        ep = t_val.timestamp()
+                    else:
+                        ep = _dt.datetime.fromisoformat(str(t_val).replace("Z", "+00:00")).timestamp()
+                    pts_out.append((ep, float(spd_mph)))
+        except Exception:
+            pts_out = []
+    _GPX_POINTS_CACHE[key] = pts_out
+    return pts_out
+
+
+def _load_project_manifest_if_available(proj_dir: Path | None, raw_dir: Path | None) -> dict[str, Any]:
+    for cand_dir in (proj_dir, raw_dir):
+        if cand_dir is not None:
+            mp = Path(cand_dir) / "project_manifest.json"
+            if mp.exists():
+                try:
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:
+                    pass
+    return {}
+
+
+def resolve_cut_speed_mph(
+    cut_or_bd: dict[str, Any],
+    *,
+    cut_meta: dict[str, Any] | None = None,
+    manifest: dict[str, Any] | None = None,
+    proj_dir: Path | None = None,
+    raw_dir: Path | None = None,
+) -> float:
+    """
+    Resolve riding speed (`mph`) for an A1 cut or `boosted_dialogs` entry across:
+      1. Explicit `speed_mph` (or `speed_kmh`) on `cut_or_bd` or `cut_meta`
+      2. Subclip-window GPX trackpoints (`[matched_gpx_utc + src_in, + dur]`) when GPX is present
+      3. `project_manifest.json` `media_inventory[].editorial.speed_mph`
+    """
+    for obj in (cut_or_bd, cut_meta):
+        if isinstance(obj, dict):
+            if obj.get("speed_mph") is not None:
+                return max(0.0, float(obj["speed_mph"]))
+            if obj.get("speed_kmh") is not None:
+                return max(0.0, float(obj["speed_kmh"]) / 1.609344)
+
+    eff_manifest = manifest if isinstance(manifest, dict) else _load_project_manifest_if_available(proj_dir, raw_dir)
+    src_name = str(
+        cut_or_bd.get("source")
+        or (cut_meta.get("source") if isinstance(cut_meta, dict) else "")
+        or ""
+    ).strip()
+    if not src_name or not eff_manifest:
+        return 0.0
+
+    inv = eff_manifest.get("media_inventory") or eff_manifest.get("media_items") or []
+    item = next((m for m in inv if str(m.get("filename", "")).lower() == src_name.lower()), None)
+    if not isinstance(item, dict):
+        return 0.0
+
+    ed = item.get("editorial") or {}
+    if not isinstance(ed, dict):
+        return 0.0
+
+    src_in = float(cut_or_bd.get("src_in", cut_meta.get("src_in", 0.0) if isinstance(cut_meta, dict) else 0.0) or 0.0)
+    dur = float(
+        cut_or_bd.get(
+            "stem_dur",
+            cut_or_bd.get("dur", cut_meta.get("dur", 0.0) if isinstance(cut_meta, dict) else 0.0),
+        )
+        or 0.0
+    )
+
+    gpx_rel = str(eff_manifest.get("gpx_file") or "").strip()
+    matched_utc_str = str(ed.get("matched_gpx_utc") or "").strip()
+    if gpx_rel and matched_utc_str and ed.get("in_gpx_ride_window") and dur > 0.0:
+        for base_d in (raw_dir, proj_dir):
+            if base_d is not None and (Path(base_d) / gpx_rel).exists():
+                try:
+                    base_ep = _dt.datetime.fromisoformat(matched_utc_str.replace("Z", "+00:00")).timestamp()
+                    gpx_pts = _load_cached_gpx_epoch_speeds(Path(base_d) / gpx_rel)
+                    win_lo = base_ep + src_in - 1.5
+                    win_hi = base_ep + src_in + dur + 1.5
+                    win_spds = [spd for ep, spd in gpx_pts if win_lo <= ep <= win_hi]
+                    if win_spds:
+                        return round(sum(win_spds) / float(len(win_spds)), 2)
+                except Exception:
+                    pass
+                break
+
+    if ed.get("speed_mph") is not None:
+        return max(0.0, float(ed["speed_mph"]))
+    if ed.get("speed_kmh") is not None:
+        return max(0.0, float(ed["speed_kmh"]) / 1.609344)
+    return 0.0
+
+
+def sanitize_outdoor_dialog_filter(raw_af: str, *, is_outdoor_wind: bool) -> str:
+    """
+    Sanitize `boosted_dialogs` custom/default FFmpeg audio filter chains:
+      - Always strip hardcoded `afade=t=in:...` / `afade=t=out:...` micro-fades (`0.015–0.03s`) so smooth `0.35s`
+        boundary fades control head/tail transitions without premature muting.
+      - When `is_outdoor_wind=True` (`speed_mph >= 12`), upgrade any legacy `highpass=f=130`/`150`/`170`, weak
+        `lowpass=f=7200`/`7500`, and mild `afftdn` stages to steep 4th-order 240 Hz Butterworth + `-3 dB` @ `340 Hz`
+        wind-buffet scoop + `6200 Hz` air-turbulence roll-off + `20 dB` spectral wind denoiser
+        (`highpass=f=240:poles=2,highpass=f=240:poles=2,equalizer=f=340:t=q:w=1.0:g=-3.0,lowpass=f=6200,afftdn=nr=20:nf=-30:tn=1`),
+        and strip dynamic single-pass `loudnorm` so pure wind pauses are never AGC-boosted up to `-16 LUFS`.
+    """
+    tokens = [tok.strip() for tok in str(raw_af or "").split(",") if tok.strip()]
+    cleaned: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low.startswith("afade="):
+            continue
+        if is_outdoor_wind and (
+            low.startswith("highpass=")
+            or low.startswith("loudnorm=")
+            or low.startswith("lowpass=")
+            or low.startswith("afftdn=")
+            or low.startswith("equalizer=f=340:")
+        ):
+            continue
+        cleaned.append(tok)
+
+    if is_outdoor_wind:
+        return ",".join([OUTDOOR_WIND_HPF_FILTER, OUTDOOR_WIND_CORE_CLEANUP, *cleaned])
+    return ",".join(cleaned)
+
+
+def _detect_speech_bursts_from_pcm(samples: _array.array[int], sr: int = 16000) -> list[tuple[float, float]]:
+    """Detect active spoken bursts `[local_start_s, local_end_s]` from denoised 520–3400 Hz speech-formant 16 kHz mono PCM."""
+    win = int(round(0.030 * sr))  # 30 ms
+    hop = int(round(0.015 * sr))  # 15 ms
+    if len(samples) < win * 3:
+        return []
+    rms_list: list[tuple[float, float]] = []
+    for idx in range(0, len(samples) - win + 1, hop):
+        c = samples[idx : idx + win]
+        rms_v = math.sqrt(sum(int(x) * int(x) for x in c) / float(win))
+        rms_list.append((idx / float(sr), rms_v))
+    if not rms_list:
+        return []
+
+    vals = sorted(r for _, r in rms_list)
+    p25 = max(60.0, vals[int(0.25 * (len(vals) - 1))])
+    p90 = vals[int(0.90 * (len(vals) - 1))]
+    if p90 < max(160.0, p25 * 1.35):
+        return []
+
+    thresh = max(180.0, p25 * 1.95, p25 + 0.30 * (p90 - p25))
+    raw_active = [(t, t + 0.030) for t, r in rms_list if r >= thresh]
+    if not raw_active:
+        return []
+
+    merged = merge_speech_windows(raw_active, min_gap_s=0.14)
+    return [(round(a, 3), round(b, 3)) for a, b in merged if (b - a) >= 0.055]
+
+
+_NON_LEXICAL_NOISE_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+_WHISPER_NOISE_HALLUCINATIONS = (
+    "blank_audio",
+    "wind blowing",
+    "dimatorzok",
+    "субтитры",
+    "продолжение следует",
+    "подписывайтесь",
+    "thanks for watching",
+)
+
+
+def _strip_whisper_token_to_lexical(raw_text: Any) -> str:
+    """Strip Whisper bracketed/parenthesized/musical noise tags and return text only if it contains alphanumeric characters."""
+    s = _NON_LEXICAL_NOISE_TAG_RE.sub(" ", str(raw_text or "")).strip()
+    if not s or not any(ch.isalnum() for ch in s):
+        return ""
+    low = s.lower()
+    if any(h in low for h in _WHISPER_NOISE_HALLUCINATIONS):
+        return ""
+    return s
+
+
+def _normalize_explicit_word_windows(
+    raw_words: Any,
+    max_dur_s: float,
+    *,
+    cap_single_word_s: float | None = 0.75,
+) -> list[tuple[float, float]]:
+    if not isinstance(raw_words, (list, tuple)):
+        return []
+    out: list[tuple[float, float]] = []
+    for item in raw_words:
+        st_f: float | None = None
+        ed_f: float | None = None
+        is_single_word_dict = False
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            st_f, ed_f = float(item[0]), float(item[1])
+        elif isinstance(item, dict):
+            if "text" in item:
+                lex_txt = _strip_whisper_token_to_lexical(item.get("text"))
+                if not lex_txt:
+                    continue
+                is_single_word_dict = len(lex_txt.split()) <= 1
+            st_raw = item.get("start_s", item.get("start", item.get("t0")))
+            ed_raw = item.get("end_s", item.get("end", item.get("t1")))
+            if st_raw is None and isinstance(item.get("offsets"), dict):
+                off = item["offsets"]
+                if off.get("from") is not None:
+                    st_raw = float(off["from"]) / 1000.0
+                if off.get("to") is not None:
+                    ed_raw = float(off["to"]) / 1000.0
+            if st_raw is not None:
+                st_f = float(st_raw)
+                ed_f = float(ed_raw) if ed_raw is not None else st_f + 0.25
+        if st_f is not None and ed_f is not None:
+            c0 = max(0.0, min(max_dur_s, st_f))
+            c1 = max(c0, min(max_dur_s, ed_f))
+            if is_single_word_dict and cap_single_word_s is not None and (c1 - c0) > float(cap_single_word_s):
+                c1 = min(max_dur_s, c0 + float(cap_single_word_s))
+            if c1 - c0 >= 0.02:
+                out.append((round(c0, 3), round(c1, 3)))
+    return sorted(out)
+
+
+def detect_stem_word_windows(
+    src_path: Path,
+    src_in: float,
+    dur: float,
+    *,
+    explicit_words: Any = None,
+    proj_dir: Path | None = None,
+    raw_dir: Path | None = None,
+    run_whisper: bool = True,
+) -> list[tuple[float, float]]:
+    """
+    Detect local `[word_start_s, word_end_s]` timestamps inside `[src_in, src_in + dur]` for `-12 dB`
+    inter-phrase wind attenuation:
+      1. Uses `explicit_words` (`bd["word_timestamps"]` / `bd["whisper_words"]`) directly when supplied
+         (stripping punctuation/noise tokens and capping single-word `-sow` stretches to `<= 0.75s`).
+      2. Queries cached (`.whisper_stem_words_v2_cache.json`) or live `whisper-cli -ml 1 -sow -oj` lexical
+         word timestamps tightened against denoised `520–3400 Hz` speech-formant bursts so punctuation tokens,
+         boundary wind phantoms, and stretched Whisper decoder tokens never bridge multi-second wind-roar gaps.
+      3. Falls back deterministically to denoised `520–3400 Hz` speech-formant bursts when `whisper-cli` is unavailable.
+    """
+    if explicit_words is not None:
+        return _normalize_explicit_word_windows(explicit_words, max_dur_s=dur, cap_single_word_s=0.75)
+    if not src_path.exists() or dur <= 0.1:
+        return []
+
+    # Purge any stale v1 cache files that previously retained punctuation/stretched contiguous spans
+    for cand_dir, old_name in (
+        (Path(proj_dir) / "overlays" if proj_dir is not None else None, ".whisper_stem_words_cache.json"),
+        (Path(raw_dir) / ".proxies" if raw_dir is not None else None, "whisper_stem_words_cache.json"),
+    ):
+        if cand_dir is not None and (cand_dir / old_name).exists():
+            try:
+                (cand_dir / old_name).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    pcm_res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-v",
+            "error",
+            "-vn",
+            "-i",
+            str(src_path),
+            "-af",
+            (
+                f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                "highpass=f=520:poles=2,highpass=f=520:poles=2,lowpass=f=3400,afftdn=nr=20:nf=-30:tn=1"
+            ),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    acoustic_bursts: list[tuple[float, float]] = []
+    if pcm_res.returncode == 0 and len(pcm_res.stdout) >= 1600:
+        samples = _array.array("h", pcm_res.stdout)
+        acoustic_bursts = _detect_speech_bursts_from_pcm(samples, sr=16000)
+
+    cache_key = f"v2:{src_path.name}:{src_in:.2f}:{dur:.2f}"
+    cache_file: Path | None = None
+    if proj_dir is not None:
+        ov_dir = Path(proj_dir) / "overlays"
+        if ov_dir.exists():
+            cache_file = ov_dir / WHISPER_STEM_WORDS_CACHE_FILENAME
+    elif raw_dir is not None and (Path(raw_dir) / ".proxies").exists():
+        cache_file = Path(raw_dir) / ".proxies" / "whisper_stem_words_v2_cache.json"
+
+    raw_whisper_spans: list[tuple[float, float]] | None = None
+    cache_data: dict[str, Any] = {}
+    if cache_file is not None and cache_file.exists():
+        try:
+            cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cache_data, dict) and cache_key in cache_data:
+                return _normalize_explicit_word_windows(cache_data[cache_key], max_dur_s=dur, cap_single_word_s=0.75)
+        except Exception:
+            cache_data = {}
+
+    if run_whisper:
+        whisper_bin = shutil.which("whisper-cli") or find_binary("whisper-cli", required=False)
+        if whisper_bin and _DEFAULT_WHISPER_MODEL.exists():
+            try:
+                with tempfile.TemporaryDirectory(prefix="agvs_wstem_") as td:
+                    td_p = Path(td)
+                    slice_wav = td_p / "stem_16k.wav"
+                    out_pref = td_p / "words"
+                    w_ff = subprocess.run(
+                        [
+                            ffmpeg_bin,
+                            "-y",
+                            "-v",
+                            "error",
+                            "-vn",
+                            "-i",
+                            str(src_path),
+                            "-af",
+                            f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS",
+                            "-ac",
+                            "1",
+                            "-ar",
+                            "16000",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(slice_wav),
+                        ],
+                        capture_output=True,
+                        check=False,
+                    )
+                    if w_ff.returncode == 0 and slice_wav.exists():
+                        subprocess.run(
+                            [
+                                whisper_bin,
+                                "-m",
+                                str(_DEFAULT_WHISPER_MODEL),
+                                "-f",
+                                str(slice_wav),
+                                "-l",
+                                "auto",
+                                "-ml",
+                                "1",
+                                "-sow",
+                                "-oj",
+                                "-of",
+                                str(out_pref),
+                                "-np",
+                            ],
+                            capture_output=True,
+                            check=False,
+                        )
+                        j_out = Path(f"{out_pref}.json")
+                        if j_out.exists():
+                            raw_j = json.loads(j_out.read_text(encoding="utf-8", errors="replace"))
+                            # Keep un-capped lexical spans first so acoustic_bursts can locate words spoken near the end of a stretched span!
+                            raw_whisper_spans = _normalize_explicit_word_windows(
+                                raw_j.get("transcription", []),
+                                max_dur_s=dur,
+                                cap_single_word_s=None,
+                            )
+            except Exception:
+                raw_whisper_spans = None
+
+    final_words: list[tuple[float, float]]
+    if raw_whisper_spans:
+        if not acoustic_bursts:
+            final_words = [
+                (ws, round(min(we, ws + 0.75), 3))
+                for ws, we in raw_whisper_spans
+                if min(we, ws + 0.75) - ws >= 0.02
+            ]
+        else:
+            first_ac_st = acoustic_bursts[0][0]
+            last_ac_ed = acoustic_bursts[-1][1]
+            tightened: list[tuple[float, float]] = []
+            for ws, we in raw_whisper_spans:
+                sub_hits = [
+                    (round(max(ws, ba), 3), round(min(we, bb), 3))
+                    for ba, bb in acoustic_bursts
+                    if min(we + 0.06, bb) - max(ws - 0.06, ba) >= 0.04 and min(we, bb) > max(ws, ba)
+                ]
+                if sub_hits:
+                    # Cap any single-word acoustic burst match that drifted across a wind gust
+                    for ha, hb in sub_hits:
+                        if (hb - ha) > 0.90 and (we - ws) > 0.90:
+                            tightened.append((ha, round(ha + 0.75, 3)))
+                        else:
+                            tightened.append((ha, hb))
+                else:
+                    # Drop leading/trailing boundary wind phantoms or stretched (>0.38s) unvoiced pause-drift tokens
+                    if ws <= 0.20 and first_ac_st > we + 0.12:
+                        continue
+                    if we >= dur - 0.20 and last_ac_ed < ws - 0.12:
+                        continue
+                    if (we - ws) <= 0.35:
+                        tightened.append((ws, we))
+            final_words = sorted(tightened) if tightened else list(acoustic_bursts)
+    else:
+        final_words = list(acoustic_bursts)
+
+    if cache_file is not None and raw_whisper_spans is not None:
+        cache_data[cache_key] = [[round(a, 3), round(b, 3)] for a, b in final_words]
+        try:
+            cache_file.write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    return final_words
+
+
+def build_inter_word_wind_attenuation_expr(
+    word_windows: list[tuple[float, float]] | list[dict[str, Any]],
+    total_dur_s: float,
+    *,
+    atten_db: float = OUTDOOR_WIND_INTER_WORD_ATTEN_DB,
+    pre_attack_s: float = OUTDOOR_WIND_PRE_WORD_ATTACK_S,
+    post_decay_s: float = OUTDOOR_WIND_POST_WORD_DECAY_S,
+    ramp_s: float = 0.18,
+) -> tuple[str, list[tuple[float, float]]]:
+    """
+    Build a smooth FFmpeg `volume` downward-expansion expression that holds `1.0` (`0 dB`) across active
+    speech words (`[w_start - 0.25s, w_end + 0.45s]`) and drops inter-phrase wind-roar valleys by `-10 dB`.
+    Returns `(ffmpeg_volume_expr, merged_speech_plateaus)`.
+    """
+    dur = max(0.05, float(total_dur_s))
+    norm_words = _normalize_explicit_word_windows(word_windows, max_dur_s=dur)
+    floor_lin = round(10.0 ** (-abs(float(atten_db)) / 20.0), 4)
+    if not norm_words:
+        return f"{floor_lin}", []
+
+    expanded = [
+        (round(max(0.0, ws - float(pre_attack_s)), 3), round(min(dur, we + float(post_decay_s)), 3))
+        for ws, we in norm_words
+        if we > ws
+    ]
+    plateaus = merge_speech_windows(expanded, min_gap_s=0.10)
+    if not plateaus:
+        return f"{floor_lin}", []
+    if len(plateaus) == 1 and plateaus[0][0] <= 0.02 and plateaus[0][1] >= dur - 0.02:
+        return "1.0", plateaus
+
+    ramp = max(0.04, float(ramp_s))
+    terms: list[str] = []
+    for st, ed in plateaus:
+        a1 = round(st, 3)
+        b0 = round(ed, 3)
+        a0 = max(0.0, round(a1 - ramp, 3))
+        b1 = min(round(dur, 3), round(b0 + ramp, 3))
+
+        if a1 <= 0.01 and b0 >= dur - 0.01:
+            terms.append("1.0")
+            continue
+
+        parts_expr = f"{floor_lin}"
+        if b1 > b0 + 0.01 and b0 < dur - 0.01:
+            dn_span = max(0.02, round(b1 - b0, 3))
+            parts_expr = (
+                f"if(between(t,{b0:.3f},{b1:.3f}),"
+                f"1.0-(1.0-{floor_lin})*(t-{b0:.3f})/{dn_span:.3f},{parts_expr})"
+            )
+        parts_expr = f"if(between(t,{a1:.3f},{b0:.3f}),1.0,{parts_expr})"
+        if a1 > a0 + 0.01 and a1 > 0.01:
+            up_span = max(0.02, round(a1 - a0, 3))
+            parts_expr = (
+                f"if(between(t,{a0:.3f},{a1:.3f}),"
+                f"{floor_lin}+(1.0-{floor_lin})*(t-{a0:.3f})/{up_span:.3f},{parts_expr})"
+            )
+        terms.append(parts_expr)
+
+    return _reduce_balanced_fn(terms, "max"), plateaus
+
+
+def measure_speech_gated_lufs(
+    src_path: Path,
+    src_in: float,
+    dur: float,
+    core_af: str,
+    speech_plateaus: list[tuple[float, float]],
+) -> float:
+    """
+    Measure integrated EBU R128 loudness (`LUFS`) strictly across active `speech_plateaus` so pure
+    wind-roar pauses are never boosted up to `-16 LUFS`! Falls back to speech-gated `volumedetect`
+    `mean_volume` on sub-450ms utterances.
+    """
+    if not src_path.exists() or dur <= 0.05:
+        return -16.0
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    valid_spans = [(max(0.0, s), min(dur, e)) for s, e in speech_plateaus if min(dur, e) - max(0.0, s) >= 0.05]
+    select_part = ""
+    if valid_spans:
+        sel_expr = "+".join(f"between(t,{s:.3f},{e:.3f})" for s, e in valid_spans)
+        select_part = f"aselect='{sel_expr}',asetpts=N/SR/TB,"
+    af_chain = (
+        f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+        f"{core_af},{select_part}ebur128,volumedetect"
+    )
+    try:
+        out = subprocess.check_output(
+            [ffmpeg_bin, "-vn", "-i", str(src_path), "-af", af_chain, "-f", "null", "-"],
+            stderr=subprocess.STDOUT,
+        ).decode("utf-8", errors="replace")
+        summary_lines = [ln.strip() for ln in out.splitlines() if "I:" in ln and "LUFS" in ln]
+        if summary_lines:
+            lufs_val = float(summary_lines[-1].split("I:")[1].split("LUFS")[0].strip())
+            if -65.0 < lufs_val <= 0.0:
+                return lufs_val
+        for line in out.splitlines():
+            if "mean_volume:" in line:
+                mv = float(line.split("mean_volume:")[1].split("dB")[0].strip())
+                if -65.0 < mv <= 0.0:
+                    return mv
+    except Exception:
+        pass
+    return -16.0
+
+
+def audit_tts_vocal_fry_tail(
+    wav_path: Path,
+    *,
+    min_f0_hz: float = TTS_VOCAL_FRY_MIN_F0_HZ,
+    max_tail_rms_drop_db: float = 10.5,
+) -> dict[str, Any]:
+    """
+    Deterministic acoustic tail auditor for synthesized TTS WAV takes (`< 2 ms` pure-Python PCM path).
+    Inspects the final ~25% (`0.6–1.5s`) of active speech relative to the utterance body for:
+      1. `low_f0_tail`: Fundamental pitch / subharmonic period-doubling creak dropping below `min_f0_hz` (`68 Hz`).
+      2. `rms_collapse_tail`: Active speech tail collapsing by `> max_tail_rms_drop_db` (`10.5 dB`) relative to body.
+      3. `aperiodic_glottal_creak`: Sparse impulsive glottal fry clicks (`crest >= 5.2`, low periodicity, `>= 6 dB` drop).
+    """
+    default_ok = {
+        "passed": True,
+        "has_vocal_fry": False,
+        "reasons": [],
+        "active_dur_s": 0.0,
+        "body_median_f0_hz": 0.0,
+        "tail_median_f0_hz": 0.0,
+        "tail_low_f0_ratio": 0.0,
+        "tail_rms_drop_db": 0.0,
+    }
+    if not wav_path.exists():
+        return default_ok
+
+    samples: _array.array[int] | None = None
+    sr = 24000
+    try:
+        if wav_path.stat().st_size < 1024:
+            return default_ok
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            nframes = wf.getnframes()
+            if sw == 2 and nframes > 0 and sr >= 8000:
+                raw_bytes = wf.readframes(nframes)
+                arr = _array.array("h", raw_bytes)
+                samples = _array.array("h", arr[::nch]) if nch > 1 else arr
+    except Exception:
+        samples = None
+
+    if samples is None:
+        ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+        res = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", str(wav_path), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0 or len(res.stdout) < 3200:
+            return default_ok
+        samples = _array.array("h", res.stdout)
+        sr = 16000
+
+    total_dur_s = len(samples) / float(max(1, sr))
+    if total_dur_s < 0.85:
+        return default_ok
+
+    from operator import mul as _mul
+
+    step_ds = max(1, sr // 4000)
+    ds = [float(samples[i]) for i in range(0, len(samples), step_ds)]
+    esr = sr / float(step_ds)
+    win = max(48, int(round(0.045 * esr)))
+    hop = max(20, int(round(0.020 * esr)))
+    if len(ds) < win * 6:
+        return default_ok
+
+    raw_frames: list[tuple[float, float, float]] = []
+    for idx in range(0, len(ds) - win + 1, hop):
+        c = ds[idx : idx + win]
+        rms = math.sqrt(sum(map(_mul, c, c)) / float(win))
+        pk = max(-min(c), max(c))
+        raw_frames.append((idx / esr, rms, pk))
+
+    non_zero_rms = sorted(f[1] for f in raw_frames if f[1] > 40.0)
+    if len(non_zero_rms) < 12:
+        return default_ok
+
+    p85_rms = non_zero_rms[min(len(non_zero_rms) - 1, int(0.85 * (len(non_zero_rms) - 1)))]
+    if p85_rms < 250.0:
+        return default_ok
+
+    # Trim leading & trailing digital silence (< -27 dB below p85 body level, floor ~ -45 dBFS)
+    # while keeping collapsed -11..-24 dB vocal-fry tails inside the active utterance span!
+    silence_gate = max(140.0, 0.042 * p85_rms)
+    active_indices = [i for i, f in enumerate(raw_frames) if f[1] >= silence_gate]
+    if len(active_indices) < 12:
+        return default_ok
+
+    first_act = active_indices[0]
+    last_act = active_indices[-1]
+    utterance_frames = raw_frames[first_act : last_act + 1]
+    active_dur_s = (utterance_frames[-1][0] - utterance_frames[0][0]) + 0.045
+    if active_dur_s < 0.85 or len(utterance_frames) < 12:
+        return default_ok
+
+    tail_span_s = min(1.50, max(0.60, 0.25 * active_dur_s))
+    tail_cutoff_t = utterance_frames[-1][0] + 0.045 - tail_span_s
+    body_indices = [first_act + i for i, f in enumerate(utterance_frames) if f[0] < tail_cutoff_t]
+    tail_indices = [first_act + i for i, f in enumerate(utterance_frames) if f[0] >= tail_cutoff_t]
+    if len(body_indices) < 6 or len(tail_indices) < 5:
+        return default_ok
+
+    # Exclude internal silence pauses inside body/tail when comparing voiced energy & pitch
+    voiced_gate = max(140.0, 0.042 * p85_rms)
+    body_voiced = [i for i in body_indices if raw_frames[i][1] >= voiced_gate]
+    tail_voiced = [i for i in tail_indices if raw_frames[i][1] >= voiced_gate]
+    if len(body_voiced) < 4 or len(tail_voiced) < 4:
+        return default_ok
+
+    body_mean_rms = sum(raw_frames[i][1] for i in body_voiced) / float(len(body_voiced))
+    tail_mean_rms = sum(raw_frames[i][1] for i in tail_voiced) / float(len(tail_voiced))
+    tail_rms_drop_db = 20.0 * math.log10(max(1.0, tail_mean_rms) / max(1.0, body_mean_rms))
+
+    min_lag = max(2, int(esr / 280.0))
+    max_lag = min(win - 2, int(esr / 35.0))
+
+    def _estimate_frame_f0_and_corr(frame_idx: int) -> tuple[float, float, float]:
+        start_s_idx = frame_idx * hop
+        c = ds[start_s_idx : start_s_idx + win]
+        rms_v = raw_frames[frame_idx][1]
+        crest = raw_frames[frame_idx][2] / max(1.0, rms_v)
+        psq = [0.0] * (win + 1)
+        acc = 0.0
+        for idx_s, v_s in enumerate(c, 1):
+            acc += v_s * v_s
+            psq[idx_s] = acc
+        corrs: dict[int, float] = {}
+        for lag in range(min_lag, max_lag + 1):
+            n_cmp = win - lag
+            e1 = psq[n_cmp]
+            e2 = psq[win] - psq[lag]
+            denom = math.sqrt(e1 * e2) + 1e-9
+            corrs[lag] = sum(map(_mul, c[:n_cmp], c[lag:])) / denom
+        if not corrs:
+            return 0.0, 0.0, crest
+        gmax = max(corrs.values())
+        if gmax < 0.38:
+            return 0.0, gmax, crest
+        chosen_lag = max(corrs, key=corrs.get)  # type: ignore[arg-type]
+        for lag in range(min_lag + 1, max_lag):
+            if corrs[lag] >= corrs[lag - 1] and corrs[lag] >= corrs[lag + 1] and corrs[lag] >= 0.85 * gmax:
+                chosen_lag = lag
+                break
+        return esr / float(chosen_lag), gmax, crest
+
+    body_pitch_gate = max(200.0, 0.08 * p85_rms)
+    body_stride = 2 if len(body_voiced) > 24 else 1
+    body_f0s = sorted(
+        f0
+        for i in body_voiced[::body_stride]
+        if raw_frames[i][1] >= body_pitch_gate
+        for f0, _c, _cr in (_estimate_frame_f0_and_corr(i),)
+        if f0 > 0.0
+    )
+    tail_metrics = [_estimate_frame_f0_and_corr(i) for i in tail_voiced]
+    tail_f0s = sorted(m[0] for m in tail_metrics if m[0] > 0.0)
+    tail_mean_corr = sum(m[1] for m in tail_metrics) / float(len(tail_metrics))
+    tail_mean_crest = sum(m[2] for m in tail_metrics) / float(len(tail_metrics))
+
+    body_med_f0 = body_f0s[len(body_f0s) // 2] if body_f0s else 0.0
+    tail_med_f0 = tail_f0s[len(tail_f0s) // 2] if tail_f0s else 0.0
+    tail_low_count = sum(1 for f0 in tail_f0s if 0.0 < f0 < float(min_f0_hz))
+    tail_low_ratio = tail_low_count / float(max(1, len(tail_f0s)))
+
+    reasons: list[str] = []
+    if len(tail_f0s) >= 4:
+        if tail_med_f0 > 0.0 and tail_med_f0 < float(min_f0_hz):
+            reasons.append("low_f0_tail")
+        elif tail_low_ratio >= 0.30 and (body_med_f0 <= 0.0 or body_med_f0 >= float(min_f0_hz) + 8.0):
+            reasons.append("low_f0_tail")
+
+    if tail_rms_drop_db <= -abs(float(max_tail_rms_drop_db)):
+        reasons.append("rms_collapse_tail")
+
+    if tail_mean_crest >= 5.2 and tail_rms_drop_db <= -6.0 and tail_mean_corr < 0.58:
+        reasons.append("aperiodic_glottal_creak")
+
+    has_fry = len(reasons) > 0
+    return {
+        "passed": not has_fry,
+        "has_vocal_fry": has_fry,
+        "reasons": reasons,
+        "active_dur_s": round(active_dur_s, 3),
+        "body_median_f0_hz": round(body_med_f0, 1),
+        "tail_median_f0_hz": round(tail_med_f0, 1),
+        "tail_low_f0_ratio": round(tail_low_ratio, 3),
+        "tail_rms_drop_db": round(tail_rms_drop_db, 2),
+    }
+
+
+def prepare_boosted_dialog_stems(
+    proj_dir: Path,
+    raw_dir: Path,
+    boosted_dialogs: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> None:
+    """
+    Extract sample-accurate boosted live dialogue stems normalized to -16 LUFS with:
+      - Head & tail mid-sentence cutoff protection
+      - Outdoor wind-roar taming (`speed_mph >= 12`): 4th-order 240 Hz Butterworth HPF
+        (`highpass=f=240:poles=2,highpass=f=240:poles=2`), `-10 dB` inter-word wind downward expansion
+        preserving `0.25s` pre-word attack & `0.45s` post-word decay, speech-gated `-16 LUFS` calibration,
+        and smooth `0.35s` head/tail fades (`afade=t=in:d=0.35` / `afade=t=out:d=0.35`).
+    """
     if not boosted_dialogs:
         return
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
@@ -870,19 +1743,32 @@ def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs:
         "acompressor=threshold=-24dB:ratio=2.5:attack=12:release=220:makeup=6dB,"
         "loudnorm=I=-16:TP=-1.5:LRA=9"
     )
+    eff_cuts = cuts_spec
+    if eff_cuts is None and (proj_dir / "timeline_spec.json").exists():
+        try:
+            eff_cuts = json.loads((proj_dir / "timeline_spec.json").read_text(encoding="utf-8")).get("cuts")
+        except Exception:
+            eff_cuts = None
+    cuts_by_num = {int(c["cut_num"]): c for c in (eff_cuts or []) if isinstance(c, dict) and "cut_num" in c}
+    eff_manifest = manifest if isinstance(manifest, dict) else _load_project_manifest_if_available(proj_dir, raw_dir)
+
     for bd in boosted_dialogs:
         if bd.get("stem_only", False) or not bd.get("source"):
             continue
         src = raw_dir / bd["source"]
         dst = proj_dir / bd["stem_file"]
+        dst.parent.mkdir(parents=True, exist_ok=True)
         src_in = float(bd.get("src_in", 0.0))
         requested_dur = float(bd.get("stem_dur", bd["dur"]))
+        cut_num_raw = bd.get("cut_num", "?")
+        cut_meta = cuts_by_num.get(int(cut_num_raw)) if str(cut_num_raw).isdigit() else None
+
         if bd.get("protect_speech_head", True):
             _audit_speech_head_and_modulation(
                 src,
                 src_in,
                 requested_dur,
-                cut_num=bd.get("cut_num", "?"),
+                cut_num=cut_num_raw,
                 stem_file=str(bd.get("stem_file", "")),
             )
         dur = (
@@ -891,14 +1777,60 @@ def prepare_boosted_dialog_stems(proj_dir: Path, raw_dir: Path, boosted_dialogs:
             else requested_dur
         )
         bd["_effective_stem_dur"] = dur
-        raw_af = str(bd.get("filter") or default_af)
-        # Strip any hardcoded early `afade=t=out:...` inside custom filters so `_effective_stem_dur` is never muted early!
-        clean_af = re.sub(r",?\bafade=t=out:[^,]+", "", raw_af).strip(",")
-        fout_st = max(0.0, dur - 0.025)
-        chain = (
-            f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d=0.015,{clean_af},afade=t=out:st={fout_st:.3f}:d=0.025"
+
+        speed_mph = resolve_cut_speed_mph(
+            bd,
+            cut_meta=cut_meta,
+            manifest=eff_manifest,
+            proj_dir=proj_dir,
+            raw_dir=raw_dir,
         )
+        is_outdoor_wind = speed_mph >= OUTDOOR_WIND_SPEED_MPH_THRESHOLD
+        bd["_resolved_speed_mph"] = round(speed_mph, 2)
+        bd["_outdoor_wind_dsp"] = is_outdoor_wind
+
+        raw_af = str(bd.get("filter") or default_af)
+        clean_af = sanitize_outdoor_dialog_filter(raw_af, is_outdoor_wind=is_outdoor_wind)
+        fade_d = round(min(A1_BOUNDARY_FADE_S, max(0.05, dur * 0.35)), 2)
+        fout_st = max(0.0, dur - fade_d)
+
+        if is_outdoor_wind:
+            word_wins = detect_stem_word_windows(
+                src,
+                src_in,
+                dur,
+                explicit_words=bd.get("word_timestamps") or bd.get("whisper_words"),
+                proj_dir=proj_dir,
+                raw_dir=raw_dir,
+                run_whisper=bool(bd.get("run_whisper", True)),
+            )
+            wind_expr, speech_plateaus = build_inter_word_wind_attenuation_expr(
+                word_wins,
+                dur,
+                atten_db=float(bd.get("wind_atten_db", OUTDOOR_WIND_INTER_WORD_ATTEN_DB)),
+                pre_attack_s=OUTDOOR_WIND_PRE_WORD_ATTACK_S,
+                post_decay_s=OUTDOOR_WIND_POST_WORD_DECAY_S,
+            )
+            speech_lufs = measure_speech_gated_lufs(src, src_in, dur, clean_af, speech_plateaus)
+            speech_gain_db = round(max(-14.0, min(18.0, -16.0 - speech_lufs)), 2)
+            chain = (
+                f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"{clean_af},"
+                f"volume='{wind_expr}':eval=frame,"
+                f"volume={speech_gain_db:.2f}dB,"
+                f"alimiter=limit=0.8414:level=false:attack=3:release=50,"
+                f"afade=t=in:d={fade_d:.2f}:curve=qsin,"
+                f"afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin"
+            )
+        else:
+            chain = (
+                f"atrim=start={src_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
+                f"{clean_af},"
+                f"afade=t=in:d={fade_d:.2f}:curve=qsin,"
+                f"afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin"
+            )
+
+        bd["_applied_filter_chain"] = chain
         subprocess.run(
             [
                 ffmpeg_bin, "-y",
@@ -927,17 +1859,30 @@ def build_broadcast_audio_mixes(
     languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
     bgm_in_s: float = 0.0,
     bgm_duck_db: float | None = None,
+    total_v1_dur_s: float | None = None,
+    a1_crossfade_s: float = A1_BOUNDARY_FADE_S,
 ) -> float:
     """
-    Build sample-accurate 4-track broadcast audio masters (`full_audio_{lang}.m4a`) with:
-    - A1 camera audio + boosted live dialogue stems
-    - A2 BGM calibrated via 180 Hz midrange RMS + keyframed 11.5 dB speech ducking (supports multi-phase bgm_tracks)
+    Build sample-accurate 4-track broadcast audio masters (`full_audio_{lang}.m4a`) strictly clamped to `total_v1_dur_s`:
+    - A1 camera audio + boosted live dialogue stems with smooth `0.35s` head/tail fades & `0.35s` J/L crossfades
+    - A2 BGM calibrated via 180 Hz midrange RMS + keyframed 11.5 dB speech ducking (`2.5s` merge gap) + `-2.0 dB` @ `2.2 kHz` rock VO dip
     - A3 peak-aligned SFX cues
     - A4 single-pass Studio-Dry narration cues (gracefully handling 0-VO or 0-video slideshows)
     """
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
     studio_root = get_studio_root()
     bd_by_cut = {int(bd["cut_num"]): bd for bd in boosted_dialogs}
+    eff_manifest = _load_project_manifest_if_available(proj_dir, raw_dir)
+
+    v1_sum_s = round(sum(float(c["dur"]) for c in cuts_spec), 6) if cuts_spec else float(total_dur)
+    eff_total_dur = max(
+        0.05,
+        float(total_v1_dur_s)
+        if total_v1_dur_s is not None
+        else (min(float(total_dur), v1_sum_s) if cuts_spec else float(total_dur)),
+    )
+    xf_s = max(0.05, float(a1_crossfade_s))
+    half_xf_s = 0.5 * xf_s
 
     cam_inputs: list[str] = []
     cam_filter_parts: list[str] = []
@@ -945,11 +1890,21 @@ def build_broadcast_audio_mixes(
     dialog_windows: list[tuple[float, float]] = []
     curr_t = 0.0
     input_idx = 0
+    prev_ambient_post_gain_db: float | None = None
 
-    for cut in cuts_spec:
+    for cut_idx, cut in enumerate(cuts_spec):
+        if curr_t >= eff_total_dur - 1e-4:
+            break
         cut_num = int(cut["cut_num"])
-        dur = float(cut["dur"])
+        dur = min(float(cut["dur"]), max(0.0, eff_total_dur - curr_t))
+        if dur <= 1e-4:
+            continue
+
+        nxt_cut = cuts_spec[cut_idx + 1] if cut_idx + 1 < len(cuts_spec) else None
+        nxt_is_boosted = bool(nxt_cut and int(nxt_cut["cut_num"]) in bd_by_cut)
+
         if cut_num in bd_by_cut:
+            prev_ambient_post_gain_db = None
             bd = bd_by_cut[cut_num]
             stem_p = proj_dir / bd["stem_file"]
             gain_db = float(bd.get("mix_gain_db", 0.0))
@@ -959,13 +1914,21 @@ def build_broadcast_audio_mixes(
                 if stem_p.exists()
                 else float(bd.get("_effective_stem_dur", bd.get("stem_dur", dur)))
             )
-            eff_dlg_dur = min(max(dur, stem_avail), max(0.05, total_dur - curr_t))
-            fout_st = max(0.0, eff_dlg_dur - 0.025)
+            max_span = dur if nxt_is_boosted else max(dur, stem_avail)
+            eff_dlg_dur = min(max_span, max(0.05, eff_total_dur - curr_t))
+            fade_d = round(min(xf_s, max(0.05, eff_dlg_dur * 0.35)), 2)
+            fout_st = max(0.0, eff_dlg_dur - fade_d)
+            already_faded = bool("_applied_filter_chain" in bd and abs(eff_dlg_dur - stem_avail) <= 0.04 and stem_in <= 0.01)
+            fade_clause = (
+                ""
+                if already_faded
+                else f"afade=t=in:d={fade_d:.2f}:curve=qsin,afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin,"
+            )
             cam_inputs.extend(["-i", str(stem_p)])
             cam_filter_parts.append(
                 f"[{input_idx}:a]volume={gain_db:.1f}dB,atrim=start={stem_in:.3f}:duration={eff_dlg_dur:.3f},asetpts=PTS-STARTPTS,"
-                f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.025,"
-                f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
+                f"{fade_clause}"
+                f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={eff_total_dur:.6f}s[c{cut_num}]"
             )
             cam_labels.append(f"[c{cut_num}]")
             if bd.get("duck_bgm", True):
@@ -983,39 +1946,85 @@ def build_broadcast_audio_mixes(
             or cut.get("silent_camera_audio", False)
             or (str(cut.get("source", "")).startswith("bookend_") and not cut.get("allow_bookend_audio", False))
         ):
+            prev_ambient_post_gain_db = None
             curr_t += dur
             continue
         else:
             src = cut["source"]
             src_in = float(cut.get("src_in", 0.0))
             p = overlays_dir / src if (overlays_dir / src).exists() else raw_dir / src
-            fast_seek = max(0.0, src_in - 1.5)
-            rel_in = src_in - fast_seek
-            fout_st = max(0.0, dur - 0.020)
-            if fast_seek > 0.01:
-                cam_inputs.extend(["-ss", f"{fast_seek:.3f}", "-t", f"{rel_in + dur + 0.5:.3f}", "-i", str(p)])
-            else:
-                cam_inputs.extend(["-t", f"{rel_in + dur + 0.5:.3f}", "-i", str(p)])
             gain_val = float(cut.get("a1_gain") if cut.get("a1_gain") is not None else -14.0)
+            if gain_val <= -58.0:
+                prev_ambient_post_gain_db = None
+                curr_t += dur
+                continue
+
+            cut_spd = resolve_cut_speed_mph(cut, manifest=eff_manifest, proj_dir=proj_dir, raw_dir=raw_dir)
+            hpf_stage = OUTDOOR_WIND_HPF_FILTER if cut_spd >= OUTDOOR_WIND_SPEED_MPH_THRESHOLD else "highpass=f=90"
+
+            # Smooth inter-camera ambient wind floor discrepancies across consecutive ambient cuts (e.g. DJI <-> Rover)
+            if p.exists() and -50.0 < gain_val <= -18.0:
+                try:
+                    c_stats = measure_volume_stats(
+                        p,
+                        highpass_hz=240 if cut_spd >= OUTDOOR_WIND_SPEED_MPH_THRESHOLD else None,
+                        start_s=src_in,
+                        dur_s=min(dur, 6.0),
+                    )
+                    est_post_db = c_stats["mean_volume"] + gain_val
+                    if prev_ambient_post_gain_db is not None and abs(est_post_db - prev_ambient_post_gain_db) > 6.0:
+                        target_post_db = (
+                            min(-34.0, prev_ambient_post_gain_db - 4.0)
+                            if est_post_db < prev_ambient_post_gain_db
+                            else prev_ambient_post_gain_db + 4.0
+                        )
+                        adj_db = max(-8.0, min(10.0, target_post_db - est_post_db))
+                        gain_val = round(gain_val + adj_db, 1)
+                        est_post_db = c_stats["mean_volume"] + gain_val
+                    prev_ambient_post_gain_db = est_post_db
+                except Exception:
+                    pass
+
+            # Centered 0.35s J/L crossfade pre-roll & post-roll handles across adjacent A1 cut boundaries
+            pre_s = min(half_xf_s, src_in, curr_t) if cut_idx > 0 else 0.0
+            post_s = min(half_xf_s, max(0.0, eff_total_dur - (curr_t + dur))) if nxt_cut is not None else 0.0
+            adj_src_in = max(0.0, src_in - pre_s)
+            adj_timeline_start = max(0.0, curr_t - pre_s)
+            adj_span_dur = min(dur + pre_s + post_s, max(0.05, eff_total_dur - adj_timeline_start))
+
+            fast_seek = max(0.0, adj_src_in - 1.5)
+            rel_in = adj_src_in - fast_seek
+            fade_d = round(min(xf_s, max(0.05, adj_span_dur * 0.35)), 2)
+            fout_st = max(0.0, adj_span_dur - fade_d)
+            if fast_seek > 0.01:
+                cam_inputs.extend(["-ss", f"{fast_seek:.3f}", "-t", f"{rel_in + adj_span_dur + 0.5:.3f}", "-i", str(p)])
+            else:
+                cam_inputs.extend(["-t", f"{rel_in + adj_span_dur + 0.5:.3f}", "-i", str(p)])
             cam_filter_parts.append(
-                f"[{input_idx}:a]atrim=start={rel_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS,"
-                f"highpass=f=90,volume={gain_val:.1f}dB,"
-                f"afade=t=in:st=0:d=0.012,afade=t=out:st={fout_st:.3f}:d=0.020,"
-                f"adelay={int(round(curr_t * 1000))}|{int(round(curr_t * 1000))},apad=whole_dur={total_dur}s[c{cut_num}]"
+                f"[{input_idx}:a]atrim=start={rel_in:.3f}:duration={adj_span_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"{hpf_stage},volume={gain_val:.1f}dB,"
+                f"afade=t=in:d={fade_d:.2f}:curve=qsin,afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin,"
+                f"adelay={int(round(adj_timeline_start * 1000))}|{int(round(adj_timeline_start * 1000))},"
+                f"apad=whole_dur={eff_total_dur:.6f}s[c{cut_num}]"
             )
             cam_labels.append(f"[c{cut_num}]")
             input_idx += 1
         curr_t += dur
 
+    dur_arg = f"{eff_total_dur:.6f}"
     cam_stem = proj_dir / "camera_audio_master.wav"
     if input_idx > 0:
         cam_mix_inputs = "".join(cam_labels)
-        cam_fc = ";".join(cam_filter_parts) + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=first:dropout_transition=0:normalize=0[cam_master]"
+        cam_fc = (
+            ";".join(cam_filter_parts)
+            + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=first:dropout_transition=0:normalize=0,"
+            f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[cam_master]"
+        )
         subprocess.run(
             [
                 ffmpeg_bin, "-y", *cam_inputs,
                 "-filter_complex", cam_fc,
-                "-map", "[cam_master]", "-t", str(total_dur),
+                "-map", "[cam_master]", "-t", dur_arg,
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(cam_stem),
             ],
             check=True,
@@ -1023,31 +2032,41 @@ def build_broadcast_audio_mixes(
         )
     else:
         subprocess.run(
-            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", str(total_dur), "-c:a", "pcm_s16le", str(cam_stem)],
+            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", dur_arg, "-c:a", "pcm_s16le", str(cam_stem)],
             check=True,
             capture_output=True,
         )
 
     sfx_stem = proj_dir / "sfx_master.wav"
-    if sfx_cues:
+    valid_sfx = [
+        sc
+        for sc in sfx_cues
+        if resolve_sfx_start_s(sc["file"], float(sc["start_s"]), align_peak=bool(sc.get("align_peak", False))) < eff_total_dur - 0.02
+    ]
+    if valid_sfx:
         sfx_inputs: list[str] = []
         sfx_parts: list[str] = []
-        for idx, sc in enumerate(sfx_cues):
+        for idx, sc in enumerate(valid_sfx):
             p = studio_root / "03_Audio_Library" / "02_SFX" / sc["file"]
             sfx_inputs.extend(["-i", str(p)])
             sgain = float(sc.get("gain_db", -10.0))
             st_s = resolve_sfx_start_s(sc["file"], float(sc["start_s"]), align_peak=bool(sc.get("align_peak", False)))
+            rem_sfx = max(0.02, eff_total_dur - st_s)
             sfx_parts.append(
-                f"[{idx}:a]volume={sgain:.1f}dB,asetpts=PTS-STARTPTS,"
-                f"adelay={int(st_s * 1000)}|{int(st_s * 1000)},apad=whole_dur={total_dur}s[sfx{idx}]"
+                f"[{idx}:a]atrim=0:{rem_sfx:.6f},volume={sgain:.1f}dB,asetpts=PTS-STARTPTS,"
+                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},apad=whole_dur={dur_arg}s[sfx{idx}]"
             )
-        sfx_mix = "".join(f"[sfx{i}]" for i in range(len(sfx_cues)))
-        sfx_fc = ";".join(sfx_parts) + f";{sfx_mix}amix=inputs={len(sfx_cues)}:duration=first:dropout_transition=0:normalize=0[sfx_master]"
+        sfx_mix = "".join(f"[sfx{i}]" for i in range(len(valid_sfx)))
+        sfx_fc = (
+            ";".join(sfx_parts)
+            + f";{sfx_mix}amix=inputs={len(valid_sfx)}:duration=first:dropout_transition=0:normalize=0,"
+            f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[sfx_master]"
+        )
         subprocess.run(
             [
                 ffmpeg_bin, "-y", *sfx_inputs,
                 "-filter_complex", sfx_fc,
-                "-map", "[sfx_master]", "-t", str(total_dur),
+                "-map", "[sfx_master]", "-t", dur_arg,
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(sfx_stem),
             ],
             check=True,
@@ -1055,7 +2074,7 @@ def build_broadcast_audio_mixes(
         )
     else:
         subprocess.run(
-            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", str(total_dur), "-c:a", "pcm_s16le", str(sfx_stem)],
+            [ffmpeg_bin, "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", dur_arg, "-c:a", "pcm_s16le", str(sfx_stem)],
             check=True,
             capture_output=True,
         )
@@ -1072,25 +2091,33 @@ def build_broadcast_audio_mixes(
         bgm_track,
         duck_amount_db=eff_duck_arg,
         start_s=eff_top_src_in,
-        dur_s=total_dur,
+        dur_s=eff_total_dur,
     )
     riding_gain_db = float(bgm_calib["riding_gain_db"])
     duck_amount_db = float(bgm_duck_db) if bgm_duck_db is not None else float(bgm_calib["swell_boost_db"])
     eq_filter = str(bgm_calib["eq_filter"])
     eq_prefix = f"{eq_filter}," if eq_filter else ""
 
-    # Pre-render continuous (or multi-phase crossfaded) un-ducked BGM bed at riding_gain_db
+    # Pre-render continuous (or multi-phase crossfaded) un-ducked BGM bed at riding_gain_db, strictly clamped to eff_total_dur
     bgm_bed_stem = proj_dir / "bgm_bed_master.wav"
+    clamped_bgm_specs: list[dict[str, Any]] = []
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
+        for b_item in bgm_tracks_spec:
+            bst = max(0.0, float(b_item.get("start_s", 0.0)))
+            bend = min(eff_total_dur, float(b_item.get("end_s", eff_total_dur)))
+            if bend > bst + 0.05:
+                clamped_bgm_specs.append({**b_item, "start_s": bst, "end_s": bend})
+
+    if len(clamped_bgm_specs) > 1:
         b_inputs: list[str] = []
         b_parts: list[str] = []
-        for b_idx, b_item in enumerate(bgm_tracks_spec):
+        for b_idx, b_item in enumerate(clamped_bgm_specs):
             from agvs_core.config import resolve_bgm_track_path
 
             bp = resolve_bgm_track_path(b_item["file"], studio_root=studio_root)
-            bst = float(b_item.get("start_s", 0.0))
-            bed_end = float(b_item.get("end_s", total_dur))
-            bdur = max(0.5, bed_end - bst)
+            bst = float(b_item["start_s"])
+            bed_end = float(b_item["end_s"])
+            bdur = max(0.05, min(bed_end - bst, eff_total_dur - bst))
             b_src_in = max(0.0, float(b_item.get("bgm_in_s", 0.0) or 0.0))
             bc = calculate_bgm_gains(bp, duck_amount_db=eff_duck_arg, start_s=b_src_in, dur_s=bdur)
             bg_gain = float(bc["riding_gain_db"])
@@ -1099,28 +2126,37 @@ def build_broadcast_audio_mixes(
             lift_pts = compute_bgm_dynamic_lift_curve(bp, src_in_s=b_src_in, seg_dur_s=bdur, riding_gain_db=bg_gain)
             lift_expr = build_dynamic_lift_volume_expr(lift_pts)
             lift_filter = f"volume='exp({lift_expr})':eval=frame," if lift_expr else ""
-            fin = 0.6 if b_idx == 0 else 1.8
-            fout = 2.2 if b_idx == len(bgm_tracks_spec) - 1 else 1.8
+            fin = min(bdur * 0.45, 0.6 if b_idx == 0 else 1.8)
+            fout = min(bdur * 0.45, 2.2 if b_idx == len(clamped_bgm_specs) - 1 else 1.8)
             b_inputs.extend(["-stream_loop", "-1", "-i", str(bp)])
             b_parts.append(
-                f"[{b_idx}:a]{trim_prefix}atrim=0:{bdur:.3f},asetpts=PTS-STARTPTS,{beq}volume={bg_gain:.1f}dB,{lift_filter}"
+                f"[{b_idx}:a]{trim_prefix}atrim=0:{bdur:.6f},asetpts=PTS-STARTPTS,{beq}volume={bg_gain:.1f}dB,{lift_filter}"
                 f"afade=t=in:st=0:d={fin:.2f}:curve=hsin,"
                 f"afade=t=out:st={max(0.0, bdur - fout):.2f}:d={fout:.2f}:curve=hsin,"
-                f"adelay={int(bst * 1000)}|{int(bst * 1000)},apad=whole_dur={total_dur}s[bgm{b_idx}]"
+                f"adelay={int(round(bst * 1000))}|{int(round(bst * 1000))},apad=whole_dur={dur_arg}s[bgm{b_idx}]"
             )
-        bmix = "".join(f"[bgm{i}]" for i in range(len(bgm_tracks_spec)))
-        bfc = ";".join(b_parts) + f";{bmix}amix=inputs={len(bgm_tracks_spec)}:duration=first:dropout_transition=0:normalize=0[bgm_bed]"
+        bmix = "".join(f"[bgm{i}]" for i in range(len(clamped_bgm_specs)))
+        bfc = (
+            ";".join(b_parts)
+            + f";{bmix}amix=inputs={len(clamped_bgm_specs)}:duration=first:dropout_transition=0:normalize=0,"
+            f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[bgm_bed]"
+        )
         subprocess.run(
             [
                 ffmpeg_bin, "-y", *b_inputs,
                 "-filter_complex", bfc,
-                "-map", "[bgm_bed]", "-t", str(total_dur),
+                "-map", "[bgm_bed]", "-t", dur_arg,
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bgm_bed_stem),
             ],
             check=True,
             capture_output=True,
         )
     else:
+        single_track_p = bgm_track
+        if clamped_bgm_specs:
+            from agvs_core.config import resolve_bgm_track_path
+
+            single_track_p = resolve_bgm_track_path(clamped_bgm_specs[0]["file"], studio_root=studio_root)
         single_src_in = max(
             0.0,
             float(
@@ -1129,15 +2165,21 @@ def build_broadcast_audio_mixes(
             ),
         )
         trim_prefix = f"atrim=start={single_src_in:.3f},asetpts=PTS-STARTPTS," if single_src_in > 0.001 else ""
-        lift_pts = compute_bgm_dynamic_lift_curve(bgm_track, src_in_s=single_src_in, seg_dur_s=total_dur, riding_gain_db=riding_gain_db)
+        lift_pts = compute_bgm_dynamic_lift_curve(single_track_p, src_in_s=single_src_in, seg_dur_s=eff_total_dur, riding_gain_db=riding_gain_db)
         lift_expr = build_dynamic_lift_volume_expr(lift_pts)
         lift_filter = f"volume='exp({lift_expr})':eval=frame," if lift_expr else ""
-        outro_st = max(0.0, total_dur - 2.2)
+        outro_d = min(2.2, eff_total_dur * 0.45)
+        outro_st = max(0.0, eff_total_dur - outro_d)
+        intro_d = min(0.6, eff_total_dur * 0.35)
         subprocess.run(
             [
-                ffmpeg_bin, "-y", "-stream_loop", "-1", "-i", str(bgm_track),
-                "-af", f"{trim_prefix}{eq_prefix}volume={riding_gain_db:.1f}dB,{lift_filter}afade=t=in:st=0.0:d=0.6:curve=hsin,afade=t=out:st={outro_st:.2f}:d=2.2:curve=hsin",
-                "-t", str(total_dur), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bgm_bed_stem),
+                ffmpeg_bin, "-y", "-stream_loop", "-1", "-i", str(single_track_p),
+                "-af", (
+                    f"{trim_prefix}atrim=0:{dur_arg},asetpts=PTS-STARTPTS,{eq_prefix}volume={riding_gain_db:.1f}dB,"
+                    f"{lift_filter}afade=t=in:st=0.0:d={intro_d:.2f}:curve=hsin,"
+                    f"afade=t=out:st={outro_st:.2f}:d={outro_d:.2f}:curve=hsin"
+                ),
+                "-t", dur_arg, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bgm_bed_stem),
             ],
             check=True,
             capture_output=True,
@@ -1147,8 +2189,10 @@ def build_broadcast_audio_mixes(
         avail_vo: list[tuple[float, float, Path]] = []
         for cue in vo_cues:
             p = proj_dir / f"voiceover_{lang}_{cue['id']}_paced.wav"
-            if p.exists():
-                avail_vo.append((float(cue["start_s"]), get_audio_duration(p), p))
+            st_vo = float(cue["start_s"])
+            if p.exists() and st_vo < eff_total_dur - 0.02:
+                vo_dur = min(get_audio_duration(p), max(0.02, eff_total_dur - st_vo))
+                avail_vo.append((st_vo, vo_dur, p))
 
         # Skip optional secondary languages if vo_cues were specified but not synthesized for that language
         if vo_cues and not avail_vo and lang != "en":
@@ -1156,39 +2200,53 @@ def build_broadcast_audio_mixes(
 
         sub_wins = (
             [
-                (float(ls["start_s"]), float(ls["end_s"]))
+                (float(ls["start_s"]), min(eff_total_dur, float(ls["end_s"])))
                 for ls in (live_subtitles or [])
-                if "start_s" in ls and "end_s" in ls
+                if "start_s" in ls and "end_s" in ls and float(ls["start_s"]) < eff_total_dur
             ]
             if not dialog_windows
             else []
         )
-        speech_wins = list(dialog_windows) + sub_wins + [(st, st + dur) for st, dur, _ in avail_vo]
-        vol_expr = build_bgm_ducking_volume_expr(speech_wins, duck_db=duck_amount_db, ramp_s=BGM_DUCK_RAMP_S)
+        vo_wins = [(st, st + dur) for st, dur, _ in avail_vo]
+        speech_wins = list(dialog_windows) + sub_wins + vo_wins
+        vol_expr = build_bgm_ducking_volume_expr(
+            speech_wins,
+            duck_db=duck_amount_db,
+            ramp_s=BGM_DUCK_RAMP_S,
+            merge_gap_s=BGM_SPEECH_MERGE_GAP_S,
+        )
+        rock_vo_eq = build_bgm_vo_midrange_duck_filter(
+            vo_wins,
+            bgm_track,
+            bgm_tracks_spec=clamped_bgm_specs if clamped_bgm_specs else bgm_tracks_spec,
+            total_dur_s=eff_total_dur,
+            ramp_s=BGM_DUCK_RAMP_S,
+        )
+        rock_vo_eq_suffix = f",{rock_vo_eq}" if rock_vo_eq else ""
 
         vo_inputs: list[str] = []
         vo_parts: list[str] = []
-        for vidx, (st_s, _, p) in enumerate(avail_vo):
+        for vidx, (st_s, vo_dur, p) in enumerate(avail_vo):
             vo_inputs.extend(["-i", str(p)])
             vo_parts.append(
-                f"[{3 + vidx}:a]volume=0.0dB,asetpts=PTS-STARTPTS,"
-                f"adelay={int(st_s * 1000)}|{int(st_s * 1000)},apad=whole_dur={total_dur}s[vo{vidx}]"
+                f"[{3 + vidx}:a]atrim=0:{vo_dur:.6f},volume=0.0dB,asetpts=PTS-STARTPTS,"
+                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},apad=whole_dur={dur_arg}s[vo{vidx}]"
             )
 
-        bgm_duck_chain = f"[0:a]volume='{vol_expr}':eval=frame[bgm_ducked]"
+        bgm_duck_chain = f"[0:a]volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
         if avail_vo:
             vo_mix = "".join(f"[vo{i}]" for i in range(len(avail_vo)))
             vo_fc = ";".join(vo_parts) + f";{vo_mix}amix=inputs={len(avail_vo)}:duration=first:dropout_transition=0:normalize=0[vo_master]"
             mix_fc = (
                 f"{vo_fc};{bgm_duck_chain};"
                 f"[1:a][2:a][bgm_ducked][vo_master]amix=inputs=4:duration=first:dropout_transition=0:normalize=0[out_master];"
-                f"[out_master]alimiter=limit=0.78:level=false:attack=2[norm_master]"
+                f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
         else:
             mix_fc = (
                 f"{bgm_duck_chain};"
                 f"[1:a][2:a][bgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[out_master];"
-                f"[out_master]alimiter=limit=0.78:level=false:attack=2[norm_master]"
+                f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
 
         out_wav = proj_dir / f"full_audio_{lang}.wav"
@@ -1202,7 +2260,7 @@ def build_broadcast_audio_mixes(
                 *vo_inputs,
                 "-filter_complex", mix_fc,
                 "-map", "[norm_master]",
-                "-t", str(total_dur),
+                "-t", dur_arg,
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
                 str(out_wav),
             ],
@@ -1210,7 +2268,16 @@ def build_broadcast_audio_mixes(
             capture_output=True,
         )
         subprocess.run(
-            [ffmpeg_bin, "-y", "-i", str(out_wav), "-c:a", "aac", "-b:a", "192k", str(out_m4a)],
+            [
+                ffmpeg_bin, "-y",
+                "-i", str(out_wav),
+                "-af", f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS",
+                "-t", dur_arg,
+                "-ar", "48000",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                str(out_m4a),
+            ],
             check=True,
             capture_output=True,
         )

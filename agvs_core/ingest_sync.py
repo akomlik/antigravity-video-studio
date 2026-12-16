@@ -449,10 +449,10 @@ def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: fl
             [
                 ffmpeg_bin,
                 "-y",
-                "-ss",
-                "0.1",
                 "-i",
                 str(video_path),
+                "-ss",
+                "0.100",
                 "-frames:v",
                 "1",
                 "-vf",
@@ -469,14 +469,18 @@ def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: fl
     if not thumb_path.exists():
         if ffmpeg_bin:
             seek_s = max(0.0, round(duration_s * 0.25, 2))
+            pre_seek = round(max(0.0, seek_s - 2.0), 3)
+            rel_seek = round(max(0.0, seek_s - pre_seek), 3)
+            pre_args = ["-ss", f"{pre_seek:.3f}"] if pre_seek > 0.01 else []
+            post_args = ["-ss", f"{rel_seek:.3f}"] if rel_seek > 0.001 else []
             subprocess.run(
                 [
                     ffmpeg_bin,
                     "-y",
-                    "-ss",
-                    str(seek_s),
+                    *pre_args,
                     "-i",
                     str(video_path),
+                    *post_args,
                     "-frames:v",
                     "1",
                     "-vf",
@@ -507,12 +511,21 @@ def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: fl
                 ql_png.unlink(missing_ok=True)
 
     if duration_s >= 10.0 and not strip_path.exists() and ffmpeg_bin:
-        # Fast keyframe-seek 3x2 contact strip (decodes 6 frames instead of full 4K HEVC stream)
+        # IDR-safe two-stage seek 3x2 contact strip (pre-rolls >=2.0s before each target timestamp to decode clean I-frame)
         times = [round(max(0.1, duration_s * frac), 2) for frac in (0.04, 0.21, 0.38, 0.56, 0.74, 0.91)]
         cmd = [ffmpeg_bin, "-y"]
+        rel_offsets: list[float] = []
         for t_s in times:
-            cmd.extend(["-ss", f"{t_s:.2f}", "-i", str(video_path)])
-        scale_chain = "".join(f"[{i}:v]scale=480:-1[v{i}];" for i in range(6))
+            pre_s = round(max(0.0, t_s - 2.0), 3)
+            rel_s = round(max(0.0, t_s - pre_s), 3)
+            rel_offsets.append(rel_s)
+            if pre_s > 0.01:
+                cmd.extend(["-ss", f"{pre_s:.3f}"])
+            cmd.extend(["-t", f"{rel_s + 0.25:.3f}", "-i", str(video_path)])
+        scale_chain = "".join(
+            f"[{i}:v]trim=start={rel_offsets[i]:.3f},setpts=PTS-STARTPTS,scale=480:-1[v{i}];"
+            for i in range(6)
+        )
         fc = (
             scale_chain
             + "[v0][v1][v2]hstack=inputs=3[top];"

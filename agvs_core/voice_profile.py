@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from agvs_core.audio_dsp import STUDIO_DRY_CORE_FILTER
+from agvs_core.audio_dsp import STUDIO_DRY_CORE_FILTER, audit_tts_vocal_fry_tail
 from agvs_core.config import (
     find_binary,
     get_gemini_voice_id,
@@ -355,6 +355,53 @@ def apply_tts_phonetics(
     return out
 
 
+def _capitalize_sentence_starts(s: str) -> str:
+    """Uppercase the first letter after sentence-ending punctuation `.`, `!`, or `?`."""
+    return re.sub(
+        r"(^|[.!?]\s+)([a-zа-яёіїєґáéíóúñ])",
+        lambda m: m.group(1) + m.group(2).upper(),
+        s,
+    )
+
+
+def sanitize_tts_vocal_fry_punctuation(text: str, retry_attempt: int = 1) -> str:
+    """
+    Clean trailing ellipses, em-dashes, semicolons, and run-on multi-clause drops into crisp
+    declarative sentences so Gemini TTS maintains clean subglottal support without vocal-fry tail drop-offs.
+    """
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return ""
+
+    # Preserve terminal `?` or `!`, otherwise strip trailing ellipses/dashes/commas/semicolons to crisp `.`
+    terminal = "!" if cleaned.endswith("!") else ("?" if cleaned.endswith("?") else ".")
+    cleaned = re.sub(r"(?:\.{2,}|[…—–\-;:,.\s])+$", "", cleaned).strip()
+    if not cleaned:
+        return ""
+
+    before_breaks = cleaned
+    # Split internal ellipses, em/en-dashes, spaced hyphens, and semicolons into crisp sentence boundaries
+    cleaned = re.sub(r"\s*(?:\.{2,}|…|—|–|--|;)\s*", ". ", cleaned)
+    cleaned = re.sub(r"\s+-\s+", ". ", cleaned)
+
+    # Split run-on multi-clause drops if retry >= 2 or if pass 1 had no dashes/ellipses to break
+    need_clause_split = retry_attempt >= 2 or (cleaned == before_breaks and len(cleaned) > 55 and "," in cleaned)
+    if need_clause_split:
+        cleaned = re.sub(
+            r",\s+(?=(?:and|but|until|while|so|yet|though|although|пока|доки|а|но|та|і|хотя|хоча)\b)",
+            ". ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if retry_attempt >= 2 and len(cleaned) > 65 and ", " in cleaned:
+            cleaned = re.sub(r",\s+", ". ", cleaned)
+
+    cleaned = re.sub(r"\.\s*\.", ".", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(".,;:")
+    cleaned = _capitalize_sentence_starts(cleaned)
+    return f"{cleaned}{terminal}"
+
+
 def synthesize_narration(
     text: str,
     out_wav: Path,
@@ -363,69 +410,112 @@ def synthesize_narration(
     lang: str = "en",
     style: Optional[str] = None,
     custom_phonetics: Optional[dict[str, str]] = None,
+    max_vocal_fry_retries: int = 2,
 ) -> Path:
     """
     Synthesizes conversational narration via Gemini TTS (`speech_metadata.style` omitted by default
-    so prosody varies naturally across sentences; Mallorcan TTS phonetics applied automatically) and
+    so prosody varies naturally across sentences; Mallorcan TTS phonetics applied automatically),
+    audits the synthesized WAV tail via `audit_tts_vocal_fry_tail`, automatically sanitizes clause
+    punctuation & retries (up to `max_vocal_fry_retries=2`) if vocal-fry drop-off is detected, and
     writes clean raw PCM WAV for single-pass `-16 LUFS` `STUDIO_DRY_VO_FILTER` normalization.
     """
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    raw_wav = out_wav.with_suffix(".raw24k.wav")
-    spoken_text = apply_tts_phonetics(text, lang=lang, custom_phonetics=custom_phonetics)
-
-    text_part: dict[str, Any] = {"type": "text", "text": spoken_text}
-    if style and style.strip():
-        text_part["annotations"] = [
-            {
-                "type": "speech_metadata",
-                "style": style.strip(),
-            }
-        ]
 
     def _alarm_handler(signum: int, frame: Any) -> None:
         raise TimeoutError("Gemini TTS request exceeded 28s hard wall-clock timeout")
 
-    last_err: Optional[Exception] = None
-    for attempt in range(3):
-        old_handler = None
-        use_sigalrm = hasattr(signal, "SIGALRM")
-        try:
-            if use_sigalrm:
-                old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-                signal.alarm(28)
-            interaction = client.interactions.create(
-                model="gemini-3.8-flash-tts",
-                input=[
-                    {
-                        "type": "user_input",
-                        "content": [text_part],
-                    }
-                ],
-                response_format={"type": "audio"},
-                generation_config={"speech_config": [{"voice": voice_id}]},
-                timeout=25.0,
-                automatic_continuation=False,
-                store=False,
+    max_retries = max(0, int(max_vocal_fry_retries))
+    try_wavs: list[Path] = []
+    best_wav: Optional[Path] = None
+    best_rank: tuple[Any, ...] | None = None
+
+    try:
+        for fry_attempt in range(max_retries + 1):
+            candidate_text = (
+                text if fry_attempt == 0 else sanitize_tts_vocal_fry_punctuation(text, retry_attempt=fry_attempt)
             )
-            if use_sigalrm:
-                signal.alarm(0)
-            raw_wav.write_bytes(base64.b64decode(interaction.output_audio.data))
-            last_err = None
-            break
-        except Exception as exc:
-            if use_sigalrm:
-                signal.alarm(0)
-            last_err = exc
-            print(f"  [Attempt {attempt + 1}/3] Gemini TTS retry ({exc})...", flush=True)
-            time.sleep(2.0 * (attempt + 1))
-        finally:
-            if use_sigalrm and old_handler is not None:
-                signal.signal(signal.SIGALRM, old_handler)
+            spoken_text = apply_tts_phonetics(candidate_text, lang=lang, custom_phonetics=custom_phonetics)
 
-    if last_err is not None:
-        raise RuntimeError(f"Gemini TTS failed after 3 attempts: {last_err}")
+            text_part: dict[str, Any] = {"type": "text", "text": spoken_text}
+            if style and style.strip():
+                text_part["annotations"] = [
+                    {
+                        "type": "speech_metadata",
+                        "style": style.strip(),
+                    }
+                ]
 
-    raw_wav.replace(out_wav)
+            try_wav = out_wav.with_suffix(f".raw24k.try{fry_attempt}.wav")
+            try_wavs.append(try_wav)
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                old_handler = None
+                use_sigalrm = hasattr(signal, "SIGALRM")
+                try:
+                    if use_sigalrm:
+                        old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+                        signal.alarm(28)
+                    interaction = client.interactions.create(
+                        model="gemini-3.8-flash-tts",
+                        input=[
+                            {
+                                "type": "user_input",
+                                "content": [text_part],
+                            }
+                        ],
+                        response_format={"type": "audio"},
+                        generation_config={"speech_config": [{"voice": voice_id}]},
+                        timeout=25.0,
+                        automatic_continuation=False,
+                        store=False,
+                    )
+                    if use_sigalrm:
+                        signal.alarm(0)
+                    try_wav.write_bytes(base64.b64decode(interaction.output_audio.data))
+                    last_err = None
+                    break
+                except Exception as exc:
+                    if use_sigalrm:
+                        signal.alarm(0)
+                    last_err = exc
+                    print(f"  [Attempt {attempt + 1}/3] Gemini TTS retry ({exc})...", flush=True)
+                    time.sleep(2.0 * (attempt + 1))
+                finally:
+                    if use_sigalrm and old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+
+            if last_err is not None:
+                raise RuntimeError(f"Gemini TTS failed after 3 attempts: {last_err}")
+
+            fry_audit = audit_tts_vocal_fry_tail(try_wav)
+            rank = (
+                not bool(fry_audit["has_vocal_fry"]),
+                -len(fry_audit.get("reasons") or []),
+                float(fry_audit.get("tail_rms_drop_db", 0.0)),
+                float(fry_audit.get("tail_median_f0_hz", 0.0)),
+            )
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best_wav = try_wav
+
+            if not fry_audit["has_vocal_fry"]:
+                break
+
+            if fry_attempt < max_retries:
+                print(
+                    f"  [TTS-FRY-GUARD] Vocal-fry tail detected in '{out_wav.name}' "
+                    f"(reasons={fry_audit['reasons']}, tail_f0={fry_audit['tail_median_f0_hz']}Hz, "
+                    f"rms_drop={fry_audit['tail_rms_drop_db']}dB) -> sanitizing punctuation & retrying "
+                    f"({fry_attempt + 1}/{max_retries})...",
+                    flush=True,
+                )
+
+        assert best_wav is not None
+        best_wav.replace(out_wav)
+    finally:
+        for tw in try_wavs:
+            tw.unlink(missing_ok=True)
+
     print(f"Synthesized raw voice-over take -> {out_wav} ({out_wav.stat().st_size // 1024} KB)", flush=True)
     return out_wav
 
