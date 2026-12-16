@@ -4101,32 +4101,35 @@ def execute_edition_exports(
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if not mux_audio_only:
-        env_status = verify_filmcraft_environment(auto_sync_cli=True, check_remote=False)
-        cli_bin = env_status.get("cli_binary") or find_binary("filmcraft-cli") or "filmcraft-cli"
-        for render_step in plan["filmcraft_renders"]:
-            ed = render_step["edition"]
-            if render_en_only and ed != "en":
-                continue
-            if render_ru_only and ed != "ru":
-                continue
-            if render_es_only and ed != "es":
-                continue
-            ed_suffix = f"_{ed.upper()}" if ed != "en" else ""
-            fcproj = proj_dir / f"{proj_dir.name}{ed_suffix}.fcproj"
-            out_mp4 = exports_dir / f"{proj_dir.name}{ed_suffix}.mp4"
-            if not fcproj.exists():
-                fcproj = proj_dir / f"{proj_dir.name}.fcproj"
-            subprocess.run(
-                [
-                    cli_bin,
-                    "--project", str(fcproj),
-                    "export", str(out_mp4),
-                    "--preset", render_step["preset"],
-                    "--settings", '{"burnCaptions": false}',
-                ],
-                check=True,
-                cwd=str(cache_dir),
-            )
+        from agvs_core.concurrency import acquire_resource
+
+        with acquire_resource("gpu_render", project=proj_dir.name, operation="filmcraft-4k-export"):
+            env_status = verify_filmcraft_environment(auto_sync_cli=True, check_remote=False)
+            cli_bin = env_status.get("cli_binary") or find_binary("filmcraft-cli") or "filmcraft-cli"
+            for render_step in plan["filmcraft_renders"]:
+                ed = render_step["edition"]
+                if render_en_only and ed != "en":
+                    continue
+                if render_ru_only and ed != "ru":
+                    continue
+                if render_es_only and ed != "es":
+                    continue
+                ed_suffix = f"_{ed.upper()}" if ed != "en" else ""
+                fcproj = proj_dir / f"{proj_dir.name}{ed_suffix}.fcproj"
+                out_mp4 = exports_dir / f"{proj_dir.name}{ed_suffix}.mp4"
+                if not fcproj.exists():
+                    fcproj = proj_dir / f"{proj_dir.name}.fcproj"
+                subprocess.run(
+                    [
+                        cli_bin,
+                        "--project", str(fcproj),
+                        "export", str(out_mp4),
+                        "--preset", render_step["preset"],
+                        "--settings", '{"burnCaptions": false}',
+                    ],
+                    check=True,
+                    cwd=str(cache_dir),
+                )
 
     produced: list[Path] = []
     for remux in plan["ffmpeg_remuxes"]:
@@ -4313,7 +4316,10 @@ def render_dual_cam_composites(
             str(out_path),
         ]
         assert_no_mid_gop_stream_copy(cmd)
-        subprocess.run(cmd, check=True, capture_output=True)
+        from agvs_core.concurrency import acquire_resource
+
+        with acquire_resource("gpu_render", project=raw_dir.name, operation="dual-cam-4k-composite"):
+            subprocess.run(cmd, check=True, capture_output=True)
         hash_file.write_text(hash_val, encoding="utf-8")
 
 
@@ -4358,32 +4364,37 @@ def render_headless_qa_proof_frames(
             break
 
     rendered: list[Path] = []
-    for idx, (ts, lbl) in enumerate(selected, start=1):
-        out_png = qa_dir / f"qa_{idx:02d}_{ts:06.2f}s_{lbl}.png"
-        res = subprocess.run(
-            [
-                cli_bin,
-                "--project",
-                str(fcproj_path),
-                "render",
-                "--seconds",
-                f"{ts:.2f}",
-                "--out",
-                str(out_png),
-                "--scale",
-                "0.5",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=str(get_cache_dir()),
-        )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"[QA-RENDER FAILED] Headless GPU render failed on '{fcproj_path.name}' at t={ts:.2f}s ({lbl}): "
-                f"{(res.stderr or res.stdout).strip()}"
+    if not selected:
+        return rendered
+    from agvs_core.concurrency import acquire_resource
+
+    with acquire_resource("gpu_render", project=fcproj_path.stem, operation="headless-gpu-proof-frames"):
+        for idx, (ts, lbl) in enumerate(selected, start=1):
+            out_png = qa_dir / f"qa_{idx:02d}_{ts:06.2f}s_{lbl}.png"
+            res = subprocess.run(
+                [
+                    cli_bin,
+                    "--project",
+                    str(fcproj_path),
+                    "render",
+                    "--seconds",
+                    f"{ts:.2f}",
+                    "--out",
+                    str(out_png),
+                    "--scale",
+                    "0.5",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(get_cache_dir()),
             )
-        rendered.append(out_png)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"[QA-RENDER FAILED] Headless GPU render failed on '{fcproj_path.name}' at t={ts:.2f}s ({lbl}): "
+                    f"{(res.stderr or res.stdout).strip()}"
+                )
+            rendered.append(out_png)
     if rendered:
         print(f"  [QA-RENDER] Verified {len(rendered)} headless GPU proof frames -> {qa_dir}")
     return rendered
@@ -4749,29 +4760,40 @@ def build_project_timeline(
                 pass
 
     if open_gui:
-        cache_dir = get_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        prim_lang = str(spec.get("primary_language") or "en").strip().lower()
-        gui_fcproj = (
-            fcproj_ru_path
-            if prim_lang == "ru" and fcproj_ru_path.exists()
-            else (fcproj_es_path if prim_lang == "es" and fcproj_es_path.exists() else fcproj_path)
-        )
-        cli_bin = find_binary("filmcraft-cli")
-        opened_via_bridge = False
-        if cli_bin:
-            res_open = subprocess.run(
-                [cli_bin, "--bridge", "127.0.0.1:9876", "run", "-"],
-                input=json.dumps({"id": "file.open", "params": {"path": str(gui_fcproj)}}) + "\n",
-                capture_output=True,
-                text=True,
-                check=False,
-                cwd=str(cache_dir),
+        from agvs_core.concurrency import acquire_resource, is_other_chat_rendering_or_uploading
+
+        other_busy, other_reason = is_other_chat_rendering_or_uploading()
+        if other_busy:
+            print(
+                f"  [AGVS-FIFO] Deferring live FilmCraft GUI switch ({other_reason}) — "
+                f"'{fcproj_path.name}' saved cleanly without interrupting parallel chat.",
+                flush=True,
             )
-            opened_via_bridge = res_open.returncode == 0
-        if not opened_via_bridge:
-            subprocess.run(["open", "-a", "FilmCraft", "--args", "--control", "9876", str(gui_fcproj)], cwd=str(cache_dir), check=False)
-            subprocess.run(["open", "-a", "FilmCraft", str(gui_fcproj)], cwd=str(cache_dir), check=False)
+        else:
+            with acquire_resource("filmcraft_gui", project=proj_dir.name, operation="filmcraft-gui-open"):
+                cache_dir = get_cache_dir()
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                prim_lang = str(spec.get("primary_language") or "en").strip().lower()
+                gui_fcproj = (
+                    fcproj_ru_path
+                    if prim_lang == "ru" and fcproj_ru_path.exists()
+                    else (fcproj_es_path if prim_lang == "es" and fcproj_es_path.exists() else fcproj_path)
+                )
+                cli_bin = find_binary("filmcraft-cli")
+                opened_via_bridge = False
+                if cli_bin:
+                    res_open = subprocess.run(
+                        [cli_bin, "--bridge", "127.0.0.1:9876", "run", "-"],
+                        input=json.dumps({"id": "file.open", "params": {"path": str(gui_fcproj)}}) + "\n",
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        cwd=str(cache_dir),
+                    )
+                    opened_via_bridge = res_open.returncode == 0
+                if not opened_via_bridge:
+                    subprocess.run(["open", "-a", "FilmCraft", "--args", "--control", "9876", str(gui_fcproj)], cwd=str(cache_dir), check=False)
+                    subprocess.run(["open", "-a", "FilmCraft", str(gui_fcproj)], cwd=str(cache_dir), check=False)
 
     edition_visual_mode = resolve_effective_edition_visual_mode(proj_dir, spec)
     if (render_ru_only or render_es_only) and edition_visual_mode == "universal_4k_remux":

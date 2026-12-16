@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import contextlib
 import datetime as dt
 import json
 import os
@@ -1339,6 +1340,13 @@ def import_project_keeper_stills_to_lightroom(
     review_collection_used: Optional[str] = DEFAULT_LR_REVIEW_COLLECTION_PATH if stage_review_collection else None
 
     if not dry_run and to_import:
+        from agvs_core.concurrency import acquire_resource
+        ctx_lr = acquire_resource("lightroom_catalog", project=cat_p.name, operation="import-keeper-stills")
+    else:
+        ctx_lr = contextlib.nullcontext()
+
+    with ctx_lr:
+      if not dry_run and to_import:
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_paths_imported: list[str] = []
         featured_dest_paths: list[str] = []

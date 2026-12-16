@@ -28,6 +28,7 @@ dependencies = [
 agvs-restore = "agvs_core.restore_cli:main"
 agvs-release-queue = "agvs_core.release_pacing:main"
 agvs-hygiene = "agvs_core.storage_hygiene:main"
+agvs-semaphore = "agvs_core.concurrency:main"
 
 [project.optional-dependencies]
 dev = [

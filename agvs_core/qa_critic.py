@@ -660,9 +660,12 @@ def render_qa_review_proxy(
             subprocess.run(cmd, check=True, capture_output=True)
             return seg_out
 
+        from agvs_core.concurrency import acquire_resource
+
         workers = max(1, min(int(max_workers), n_cuts))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            seg_files = list(pool.map(_render_single_cut_segment, enumerate(cuts_windows)))
+        with acquire_resource("gpu_render", project=proj_dir.name, operation=f"qa-720p-proxy-{ed}"):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                seg_files = list(pool.map(_render_single_cut_segment, enumerate(cuts_windows)))
 
         concat_txt = tmp / "concat_list.txt"
         concat_txt.write_text(
@@ -2650,11 +2653,14 @@ def run_multimodal_video_qa(
         spec=spec,
     )
 
-    uploaded = _call_with_network_retry(
-        lambda: client.files.upload(file=str(proxy_mp4)),
-        retries=retry_attempts,
-        base_delay_s=retry_base_delay_s,
-    )
+    from agvs_core.concurrency import acquire_resource
+
+    with acquire_resource("network_upload", project=proj_dir.name, operation="gemini-files-api-qa-upload"):
+        uploaded = _call_with_network_retry(
+            lambda: client.files.upload(file=str(proxy_mp4)),
+            retries=retry_attempts,
+            base_delay_s=retry_base_delay_s,
+        )
     remote_name = getattr(uploaded, "name", None)
     try:
         for _ in range(max_polls):

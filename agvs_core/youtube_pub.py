@@ -1267,10 +1267,13 @@ def register_in_archive_index(meta: dict[str, Any], youtube_url: str) -> None:
         "chapters": meta.get("chapters", []),
         "project_name": meta.get("project_name", ""),
     }
-    yt_idx = get_yt_index_path()
-    yt_idx.parent.mkdir(parents=True, exist_ok=True)
-    with yt_idx.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    from agvs_core.concurrency import acquire_resource
+
+    with acquire_resource("archive_ledger", project=str(meta.get("project_name") or vid_id), operation="yt-archive-index"):
+        yt_idx = get_yt_index_path()
+        yt_idx.parent.mkdir(parents=True, exist_ok=True)
+        with yt_idx.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def assign_playlists_and_captions(youtube: Any, vid_id: str, meta: dict[str, Any], meta_path: Path | None = None) -> None:
@@ -1734,56 +1737,59 @@ def upload_raw_video(
         body["recordingDetails"] = {"recordingDate": rec_iso}
         parts.append("recordingDetails")
 
-    media = MediaFileUpload(str(video_path), chunksize=8 * 1024 * 1024, resumable=True)
-    req = youtube.videos().insert(part=",".join(parts), body=body, media_body=media)
-    response = None
-    transient_retries = 0
-    while response is None:
-        try:
-            status, response = req.next_chunk(num_retries=5)
-            if status:
-                pct = int(status.progress() * 100)
-                if pct % 20 == 0:
-                    print(f"  [YouTube Upload] {pct}% ({video_path.name})", flush=True)
-            transient_retries = 0
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError) as exc:
-            transient_retries += 1
-            if transient_retries > 8:
-                raise
-            import time as _time
-            if hasattr(req, "http") and hasattr(req.http, "connections"):
-                req.http.connections.clear()
-            wait_s = min(15.0, 1.5 * transient_retries)
-            print(f"  [YouTube Upload] Transient socket reset ({exc}); resuming chunk in {wait_s:.1f}s (attempt {transient_retries}/8)...", flush=True)
-            _time.sleep(wait_s)
+    from agvs_core.concurrency import acquire_resource
 
-    vid_id = response["id"]
-    yt_url = f"https://www.youtube.com/watch?v={vid_id}"
+    with acquire_resource("network_upload", project=video_path.stem, operation="youtube-4k-upload"):
+        media = MediaFileUpload(str(video_path), chunksize=8 * 1024 * 1024, resumable=True)
+        req = youtube.videos().insert(part=",".join(parts), body=body, media_body=media)
+        response = None
+        transient_retries = 0
+        while response is None:
+            try:
+                status, response = req.next_chunk(num_retries=5)
+                if status:
+                    pct = int(status.progress() * 100)
+                    if pct % 20 == 0:
+                        print(f"  [YouTube Upload] {pct}% ({video_path.name})", flush=True)
+                transient_retries = 0
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError) as exc:
+                transient_retries += 1
+                if transient_retries > 8:
+                    raise
+                import time as _time
+                if hasattr(req, "http") and hasattr(req.http, "connections"):
+                    req.http.connections.clear()
+                wait_s = min(15.0, 1.5 * transient_retries)
+                print(f"  [YouTube Upload] Transient socket reset ({exc}); resuming chunk in {wait_s:.1f}s (attempt {transient_retries}/8)...", flush=True)
+                _time.sleep(wait_s)
 
-    if thumbnail_path and thumbnail_path.exists():
-        try:
-            youtube.thumbnails().set(
-                videoId=vid_id,
-                media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
-            ).execute()
-            # Pre-warm YouTube maxresdefault CDN & OpenGraph page so social scrapers see the 16:9 card immediately
-            import urllib.request as _ureq
-            for _warm_url in (f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg", yt_url):
-                try:
-                    _r = _ureq.Request(_warm_url, headers={"User-Agent": "facebookexternalhit/1.1"})
-                    with _ureq.urlopen(_r, timeout=4) as _resp:
-                        _resp.read(4096)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        vid_id = response["id"]
+        yt_url = f"https://www.youtube.com/watch?v={vid_id}"
 
-    assign_playlists_and_captions(
-        youtube,
-        vid_id,
-        {"playlists": playlists or [], "srt_files": srt_files or {}},
-        meta_path=meta_path,
-    )
+        if thumbnail_path and thumbnail_path.exists():
+            try:
+                youtube.thumbnails().set(
+                    videoId=vid_id,
+                    media_body=MediaFileUpload(str(thumbnail_path), mimetype="image/jpeg"),
+                ).execute()
+                # Pre-warm YouTube maxresdefault CDN & OpenGraph page so social scrapers see the 16:9 card immediately
+                import urllib.request as _ureq
+                for _warm_url in (f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg", yt_url):
+                    try:
+                        _r = _ureq.Request(_warm_url, headers={"User-Agent": "facebookexternalhit/1.1"})
+                        with _ureq.urlopen(_r, timeout=4) as _resp:
+                            _resp.read(4096)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        assign_playlists_and_captions(
+            youtube,
+            vid_id,
+            {"playlists": playlists or [], "srt_files": srt_files or {}},
+            meta_path=meta_path,
+        )
     return vid_id, yt_url
 
 

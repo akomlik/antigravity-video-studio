@@ -95,6 +95,7 @@ Batch-cutting multiple films while memories are fresh is ideal—just use **`unl
 
 
 - **One-Command Drip Queue (`agvs-release-queue`):** When wrapping up an edit session with a companion edition or Part 2 ready in `unlisted`, queue the staggered flip immediately with `agvs-release-queue --queue-option-b-ru "+18h"` or `agvs-release-queue --queue-public "+48h"` (check pending drops anytime via `agvs-release-queue status`).
+- **Overnight Multi-Chat Autopilot (`agvs-semaphore` + `agvs-release-queue`):** You can tell **2 or 3 simultaneous chats** before going to bed to *"build, QA, render, and publish"* different movies with zero manual coordination. `agvs_core.concurrency` (`./.venv/bin/agvs-semaphore status`) automatically queues all parallel chats in strict FIFO ticket order across `gpu_render` (Apple Silicon VideoToolbox/Metal), `network_upload` (preventing `10 Mb/s` hotel Wi-Fi saturation while pipelining GPU renders with uploads), `filmcraft_gui` (deferring live GUI switches while another chat renders), `lightroom_catalog`, and `archive_ledger`—and auto-evicts crashed PIDs so a stopped chat never stalls the rest of the overnight queue.
 
 ### Six Pre-Flip, Pre-Render & Storage Hygiene Guardrails (Automated in AGVS v3.3)
 

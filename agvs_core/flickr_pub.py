@@ -355,20 +355,23 @@ def upload_video_to_flickr(
         m_ch = re.match(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$", ln)
         if m_ch:
             assert_plain_human_storytelling(m_ch.group(1), field_name="flickr.description.chapter")
+    from agvs_core.concurrency import acquire_resource
+
     if video_path.stat().st_size >= 980_000_000:
-        ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
-        transcoded_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")
-        subprocess.run(
-            [
-                ffmpeg_bin, "-y", "-i", str(video_path),
-                "-vf", "scale=1920:1080",
-                "-c:v", "h264_videotoolbox", "-b:v", "14M",
-                "-c:a", "copy",
-                str(transcoded_path),
-            ],
-            check=True,
-        )
-        video_path = transcoded_path
+        with acquire_resource("gpu_render", project=video_path.stem, operation="flickr-1080p-transcode"):
+            ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+            transcoded_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-i", str(video_path),
+                    "-vf", "scale=1920:1080",
+                    "-c:v", "h264_videotoolbox", "-b:v", "14M",
+                    "-c:a", "copy",
+                    str(transcoded_path),
+                ],
+                check=True,
+            )
+            video_path = transcoded_path
 
     upload_url = "https://up.flickr.com/services/upload/"
     data = {
@@ -399,14 +402,15 @@ def upload_video_to_flickr(
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
 
-    with video_path.open("rb") as f:
-        files = {"photo": (video_path.name, f, "video/mp4")}
-        res = requests.post(
-            upload_url,
-            data=data,
-            files=files,
-            headers={"Authorization": signed_headers["Authorization"]},
-        )
+    with acquire_resource("network_upload", project=video_path.stem, operation="flickr-video-upload"):
+        with video_path.open("rb") as f:
+            files = {"photo": (video_path.name, f, "video/mp4")}
+            res = requests.post(
+                upload_url,
+                data=data,
+                files=files,
+                headers={"Authorization": signed_headers["Authorization"]},
+            )
 
     if res.status_code != 200:
         raise RuntimeError(f"Flickr upload failed (HTTP {res.status_code}): {res.text[:300]}")
@@ -498,18 +502,21 @@ def assign_photo_to_album(session: Any, photo_id: str, album_name: str) -> None:
 
 
 def register_in_flickr_index(entry: dict[str, Any], flickr_url: str) -> None:
-    idx_path = get_flickr_index_path()
-    idx_path.parent.mkdir(parents=True, exist_ok=True)
-    rec = {
-        "timestamp_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "project_name": entry.get("project_name", ""),
-        "title": entry.get("title", ""),
-        "flickr_url": flickr_url,
-        "album": entry.get("album", ""),
-        "video_file": Path(entry.get("video_file", "")).name if entry.get("video_file") else "",
-    }
-    with idx_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    from agvs_core.concurrency import acquire_resource
+
+    with acquire_resource("archive_ledger", project=str(entry.get("project_name") or "flickr"), operation="flickr-archive-index"):
+        idx_path = get_flickr_index_path()
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "timestamp_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "project_name": entry.get("project_name", ""),
+            "title": entry.get("title", ""),
+            "flickr_url": flickr_url,
+            "album": entry.get("album", ""),
+            "video_file": Path(entry.get("video_file", "")).name if entry.get("video_file") else "",
+        }
+        with idx_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 def cross_link_flickr_on_youtube(entry: dict[str, Any], flickr_url: str) -> None:
