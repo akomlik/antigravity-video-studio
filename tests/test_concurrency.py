@@ -227,3 +227,36 @@ def test_timeout_cleans_up_waiter_ticket_and_cli_status(tmp_path: Path, monkeypa
     assert rc == 0
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["concurrency_dir"] == str(sdir.resolve())
+
+
+def test_birth_signature_is_utc_timezone_invariant(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Crossing a road-trip timezone border (e.g. America/Phoenix MST <-> America/Los_Angeles PST) must never alter birth_sig."""
+    from agvs_core.concurrency import get_pid_birth_signature, is_pid_alive
+
+    monkeypatch.setenv("TZ", "America/Phoenix")
+    sig_mst = get_pid_birth_signature(os.getpid())
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    sig_pst = get_pid_birth_signature(os.getpid())
+    assert sig_mst
+    assert sig_mst == sig_pst
+    assert is_pid_alive(os.getpid(), sig_mst) is True
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not Path("/usr/bin/caffeinate").exists(), reason="macOS caffeinate test")
+def test_battery_wake_guard_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Active gpu_render / network_upload leases must spawn caffeinate -dim -w <pid> and terminate it cleanly on release."""
+    from agvs_core.concurrency import _start_battery_wake_guard, _stop_battery_wake_guard
+
+    monkeypatch.setenv("AGVS_TEST_CAFFEINATE", "1")
+    monkeypatch.delenv("AGVS_DISABLE_CAFFEINATE", raising=False)
+    assert _start_battery_wake_guard("archive_ledger", os.getpid()) is None
+
+    proc = _start_battery_wake_guard("network_upload", os.getpid())
+    assert proc is not None
+    try:
+        assert proc.poll() is None
+    finally:
+        _stop_battery_wake_guard(proc)
+    assert proc.poll() is not None
+
+

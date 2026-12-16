@@ -68,6 +68,7 @@ RESOURCE_DESCRIPTIONS: dict[str, str] = {
 
 DEFAULT_TIMEOUT_S: float = 14400.0  # 4 hours max overnight multi-movie queue wait
 DEFAULT_POLL_INTERVAL_S: float = 1.5
+_WAKE_GUARD_RESOURCES: frozenset[str] = frozenset({"gpu_render", "network_upload"})
 
 _PROCESS_LOCK = threading.RLock()
 # Keyed by `(pid, resource)` so forked children never inherit parent re-entrancy state
@@ -144,6 +145,51 @@ def semaphores_disabled(*, explicit_state_dir: Path | None = None) -> bool:
     return False
 
 
+def _start_battery_wake_guard(
+    resource: str,
+    pid: int,
+    *,
+    caffeinate_bin: str = "/usr/bin/caffeinate",
+) -> Optional[subprocess.Popen[bytes]]:
+    """
+    Assert macOS `PreventUserIdleDisplaySleep` (`-d`), `PreventUserIdleSystemSleep` (`-i`), and
+    `PreventDiskIdle` (`-m`) bound to `pid` (`-w <pid>`) while waiting for or holding `gpu_render`
+    or `network_upload`. On macOS battery power (`displaysleep=2`, `womp=0`, `networkoversleep=0`),
+    display sleep after 2 minutes of trackpad inactivity drops Wi-Fi (`en0`) mid-upload unless `-d`
+    is asserted; `-w <pid>` guarantees instant auto-release even if Python crashes or is SIGKILLed.
+    """
+    if resource not in _WAKE_GUARD_RESOURCES:
+        return None
+    if os.environ.get("AGVS_DISABLE_CAFFEINATE", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    if "PYTEST_CURRENT_TEST" in os.environ and os.environ.get("AGVS_TEST_CAFFEINATE", "").strip() != "1":
+        return None
+    if sys.platform != "darwin" or not Path(caffeinate_bin).exists():
+        return None
+    try:
+        return subprocess.Popen(
+            [caffeinate_bin, "-dim", "-w", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+
+def _stop_battery_wake_guard(proc: Optional[subprocess.Popen[bytes]]) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def _validate_resource(resource: str) -> str:
     clean = str(resource or "").strip().lower()
     if clean not in KNOWN_RESOURCES:
@@ -152,7 +198,7 @@ def _validate_resource(resource: str) -> str:
 
 
 def get_pid_birth_signature(pid: int) -> str:
-    """Return OS process start-time signature (`ps -p <pid> -o lstart=`) to defeat PID-reuse races."""
+    """Return UTC-pinned OS process start-time signature (`TZ=UTC ps -p <pid> -o lstart=`) to defeat PID-reuse & road-trip TZ-shift races."""
     if pid <= 0:
         return ""
     try:
@@ -162,6 +208,7 @@ def get_pid_birth_signature(pid: int) -> str:
             text=True,
             check=False,
             timeout=2.0,
+            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
         )
         if res.returncode == 0:
             return res.stdout.strip()
@@ -368,6 +415,7 @@ def _sweep_dead_entries(
     state: dict[str, Any],
     *,
     alive_fn: Callable[[int, str], bool] = is_pid_alive,
+    protect_waiter_ticket: Optional[tuple[int, int]] = None,
 ) -> list[str]:
     """Evict crashed/terminated holder or waiter PIDs so the FIFO queue never deadlocks."""
     evicted: list[str] = []
@@ -383,7 +431,11 @@ def _sweep_dead_entries(
     for w in state.get("waiters") or []:
         if not isinstance(w, dict):
             continue
+        w_ticket = int(w.get("ticket", -1))
         w_pid = int(w.get("pid", 0) or 0)
+        if protect_waiter_ticket is not None and (w_ticket, w_pid) == protect_waiter_ticket:
+            surviving_waiters.append(w)
+            continue
         w_sig = str(w.get("birth_sig") or "")
         if alive_fn(w_pid, w_sig):
             surviving_waiters.append(w)
@@ -476,6 +528,7 @@ def acquire_resource(
     sdir.mkdir(parents=True, exist_ok=True)
     birth_sig = get_pid_birth_signature(my_pid)
     t_start = time.monotonic()
+    wake_guard_proc = _start_battery_wake_guard(res_name, my_pid)
 
     def _check_unmanaged(reg_pids: set[int]) -> list[dict[str, Any]]:
         if unmanaged_detector is not None:
@@ -564,16 +617,22 @@ def acquire_resource(
 
             with _control_file_lock(res_name, sdir):
                 state = _load_queue_state(res_name, sdir)
-                evicted = _sweep_dead_entries(state, alive_fn=alive_fn)
+                evicted = _sweep_dead_entries(
+                    state,
+                    alive_fn=alive_fn,
+                    protect_waiter_ticket=(ticket, my_pid),
+                )
                 if evicted and not quiet:
                     print(f"  [AGVS-FIFO] Auto-evicted stale {res_name} entries: {', '.join(evicted)}", flush=True)
 
                 now_iso = _utc_iso()
-                # Refresh our waiter heartbeat (re-inserting if file was reset)
+                birth_sig = get_pid_birth_signature(my_pid) or birth_sig
+                # Refresh our waiter heartbeat & birth_sig (re-inserting if file was reset)
                 found_self = False
                 for w in state["waiters"]:
                     if int(w.get("ticket", -1)) == ticket and int(w.get("pid", -1)) == my_pid:
                         w["heartbeat_utc"] = now_iso
+                        w["birth_sig"] = birth_sig
                         found_self = True
                         break
                 if not found_self:
@@ -642,6 +701,7 @@ def acquire_resource(
             reentrant=False,
         )
     finally:
+        _stop_battery_wake_guard(wake_guard_proc)
         with _PROCESS_LOCK:
             _LOCAL_HELD_DEPTH.pop(key, None)
             _LOCAL_HELD_TICKET.pop(key, None)

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -403,14 +404,42 @@ def upload_video_to_flickr(
     )
 
     with acquire_resource("network_upload", project=video_path.stem, operation="flickr-video-upload"):
-        with video_path.open("rb") as f:
-            files = {"photo": (video_path.name, f, "video/mp4")}
-            res = requests.post(
-                upload_url,
-                data=data,
-                files=files,
-                headers={"Authorization": signed_headers["Authorization"]},
-            )
+        res = None
+        last_exc: Exception | None = None
+        for attempt in range(1, 6):
+            try:
+                with video_path.open("rb") as f:
+                    files = {"photo": (video_path.name, f, "video/mp4")}
+                    res = requests.post(
+                        upload_url,
+                        data=data,
+                        files=files,
+                        headers={"Authorization": signed_headers["Authorization"]},
+                        timeout=(30, 900),
+                    )
+                if res.status_code in {429, 500, 502, 503, 504} and attempt < 5:
+                    wait_s = min(20.0, 2.5 * attempt)
+                    print(
+                        f"  [Flickr Upload] Transient HTTP {res.status_code}; retrying in {wait_s:.1f}s "
+                        f"(attempt {attempt}/5)...",
+                        flush=True,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt >= 5:
+                    raise RuntimeError(f"Flickr upload failed after 5 attempts: {exc}") from exc
+                wait_s = min(25.0, 3.0 * attempt)
+                print(
+                    f"  [Flickr Upload] Transient Wi-Fi/socket drop ({exc}); retrying in {wait_s:.1f}s "
+                    f"(attempt {attempt}/5)...",
+                    flush=True,
+                )
+                time.sleep(wait_s)
+        if res is None:
+            raise RuntimeError(f"Flickr upload failed: {last_exc}")
 
     if res.status_code != 200:
         raise RuntimeError(f"Flickr upload failed (HTTP {res.status_code}): {res.text[:300]}")
