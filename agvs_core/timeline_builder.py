@@ -1493,6 +1493,8 @@ def verify_and_align_vo_telemetry_peaks(
     alignments: list[dict[str, Any]] = []
     for idx, cue in enumerate(vo_cues):
         cid = str(cue.get("id", f"cue_{idx}"))
+        if cid.startswith("qa_vo_") or bool(cue.get("skip_peak_sync")):
+            continue
         texts: list[str] = []
         for k in ("text", "script", "en", "ru", "ua"):
             if isinstance(cue.get(k), str):

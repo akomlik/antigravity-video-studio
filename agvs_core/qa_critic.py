@@ -2114,6 +2114,8 @@ def run_deterministic_qa_audit(
     vo_cues = [v for v in (spec.get("vo_cues") or []) if isinstance(v, dict) and v.get("id")]
     for idx_v, cue in enumerate(vo_cues):
         cid = str(cue["id"])
+        if cid.startswith("qa_vo_") or bool(cue.get("skip_peak_sync")):
+            continue
         cue_st = float(cue.get("start_s", 0.0))
         cue_txt = str(
             cue.get("text")
