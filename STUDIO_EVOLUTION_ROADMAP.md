@@ -45,36 +45,37 @@
 | **Primary 4K Road & Swim Cam** | **DJI Osmo Action 5 Pro (`Standard Combo`)** | True `4K60`, `1/1.3"` HDR sensor, `47 GB` built-in storage, `20m` bare waterproofing (Skalki swims!), 1-press QuickCapture right under Garmin, and 1-sec magnetic pop-off at cafés/viewpoints. |
 | **2-Person Dialogue Mic Kit** | **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** | Dual `10g` mics for conversations with Nina—pairs receiver-free to Action 5 Pro (`OsmoAudio`) *and* plugs into iPhone 15 Pro via the included USB-C `RX`. |
 | **Cockpit Mounts Across All 3 Trek Bikes (Already Owned!)** | **Émonda (`Blendr Duo Base`) + Domane SLR 9 & Mallorca Madone 7 (`Panmout Extended Out-Front`)** | All 3 bikes already have a bottom 3-prong GoPro mount! Adding a 2-pack of spare **Osmo Action Magnetic Quick-Release Bases (`~$15–$19`)** lets one Action 5 Pro click between all 3 bikes in 1 second with zero tools (plus optional `$15` `1-1/8"` Top-Cap GoPro Mount on Domane/Madone—or Émonda w/ thin spacer—if stem-top cockpit POV is desired). |
-| **Optional Memory Expansion** | **`256GB` microSDXC (`V30 A2`, e.g. SanDisk Extreme / Samsung PRO Plus, `~$22`)** | Expands built-in `47 GB` storage to `6+ hours` of 4K60 footage (must be rated `V30 A2`). |
-| **Secondary Instant-Glance Cam** | **BleeqUP Ranger Glasses** *(Existing)* | Keep for instant 1-tap head-turn moments (`"¡Hola!"` peloton passes, sideways glances at friends, goats, or landmarks) that a forward bar camera can't see. |
+| **Optional Memory Expansion** | **`128GB` SanDisk Extreme microSDXC (`V30 A2`)** *(Installed Dec 2026)* | Paired with `47 GB` built-in storage for `~3h 58m` continuous `4K30 10-bit` matched 1:1 to battery runtime. |
+| **Secondary Instant-Glance Cam** | **BleeqUP Rover Glasses (`64 GB` + `Power Plus`)** *(Upgraded Dec 2026)* | Primary eye-level POV and `3.5s` lateral head-turn moments (`"¡Hola!"` peloton passes, sideways glances at friends, goats, or landmarks) when Action 5 Pro faces rearward under the saddle. |
 | **Pocket Cinema & 2-Mic Cam** | **iPhone 15 Pro + `CAMOLO MG-05` Tripod** *(Existing)* | Pocketed safely; MagSafe front face + `Coldshoe Mount` / `1/4"-20` back slot; used at cafés, market strolls, Apple-Watch-framed roadside pass-bys, and 2-mic chats with Nina. |
 | **1" Sensor `10×` Telephoto Cam** | **Panasonic LUMIX `ZS100` (`25–250mm` Leica) + Red `Pedco UltraPod`** *(Existing)* | Real `10×` (`250mm`) Leica optical compression + `1"` sensor `4K30` (`P117*.MP4` / `.RW2` stills) for distant coastal vistas, Zumba/court action, wildlife, and strapping onto trees/rails/signposts with the UltraPod's built-in Velcro strap! *(No mic jack—if recording distant dialogue at `200mm`, record audio via DJI Mic Mini into pocket iPhone and sync in AGVS in 1 sec!)* |
 
-### Pre-Trip Setup Checklist (`Before Apr 1, 2027`)
-- [x] Order **DJI Osmo Action 5 Pro Standard Combo** *(Ordered Nov 30, 2026 via Sweetwater w/ 2-yr warranty + Capital One rewards; ETA Dec 1 in Palm Springs)*.
-- [x] Order **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** *(Ordered Nov 30, 2026 via Amazon to Palm Springs)*.
-- [ ] Optional `256GB V30 A2` microSDXC card *(built-in `47 GB` storage works out of the box immediately)*.
-- [ ] Swap bottom mount adapter back to GoPro prongs under the Garmin Edge 1040.
-- [ ] Configure Action 5 Pro to **`4K 60fps` (or `4K 30fps`)**, `RockSteady`, built-in wind-noise reduction `On`, and `QuickCapture` enabled (1 press wakes & records; 1 press stops & sleeps to save battery).
-- [ ] Sync camera clock via DJI Mimo app before first ride so `ingest_and_sync_media.py` merges DJI `.MP4` + BleeqUP `VIDEO_*.MP4` + iPhone `IMG_*.MOV` seamlessly against GPX.
+### Pre-Trip Setup Checklist (`Completed Dec 2026 — Ahead of Apr 1, 2027`)
+- [x] Order **DJI Osmo Action 5 Pro Standard Combo** *(Ordered Nov 30, 2026 via Sweetwater w/ 2-yr warranty + Capital One rewards; delivered & field-calibrated Dec 2026 in Palm Springs)*.
+- [x] Order **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** *(Delivered & calibrated Dec 2026: `NC: Strong` ON / yellow-green `TX1` LED + furry windscreen on bike; USB-C `RX` at dial `0` on iPhone 15 Pro)*.
+- [x] Install **`128GB` SanDisk Extreme `V30 A2` microSDXC card** *(`128 GB` + `47 GB` internal = `~3h 58m` continuous `4K30` matched to battery)*.
+- [x] Install **`83 mm` Cestbon Blendr** bottom GoPro prongs under Garmin Edge 1040 (`C1` forward) + **`DJI Osmo Flexible Mount`** under saddle/seat-tube (`C2` rear chase) + handlebar **DJI GPS Bluetooth Remote**.
+- [x] Configure Action 5 Pro to **`4K 30fps 10-bit BT.709` (`~92 Mbps`)**, `RockSteady ON` (`C1 Wide`) / `HorizonBalancing` (`C2`), `Orientation Lock: AUTO`, and `QuickCapture` enabled.
+- [x] Sync camera clock via DJI Mimo app and verify multi-camera timecode + GPX fusion across `DJI_*.MP4` + BleeqUP Rover `VIDEO_*.MP4` + iPhone `IMG_*.MOV` (`2026-12-12`, `2026-12-13`, `2026-12-14`).
 
 ---
 
-## 3. Phase 2: Paid Music Upgrade for 42"+ 4K TV Swells
+## 3. Phase 2: Paid Music Upgrade for 42"+ 4K TV Swells (`Completed Dec 2026`)
 
 ### Why Upgrade Beyond Free Loops
 Free `CreatorMix` and YouTube Audio Library tracks work well ducked under dense narration, but when `A4` voice-over steps back for `20s–45s+` **4K TV scenic swells**, full-arc tracks (`3–4 min` real acoustic/indie-folk guitar, dynamic builds, and optional vocals) elevate the emotional feel dramatically.
 
-### Action Plan (`Artlist` vs. `Epidemic Sound`)
-- [ ] **Test a 30-day trial of Epidemic Sound** (`~$10–$15/mo` monthly flexibility) or **Artlist Social** (`~$10–$16/mo` billed annually; what *The Kim & Mike Show* uses—*Ziv Moran*, *Ian Post*, *Tony Peterson*).
-- [ ] **Mandatory First Step Before Uploading:** Connect `@akomlik` (`UCPnZPAb5gGB8kgkUR_Nb_gw`) to the service's **Safelist / Clearlist** dashboard so every video published during an active subscription remains copyright-cleared forever (Flickr `_RU.mp4` uploads have no Content ID claims).
-- [ ] Drop downloaded `.mp3`/`.wav` tracks into `03_Audio_Library/01_Curated_BGM/<Category>/` via `save_music_track.py` (`[BPM]_[Mood]_[TrackName]_[Artist].mp3`)—100% compatible with `agvs_core.audio_dsp` (`-15.5 LUFS` open swell / `-26.5 LUFS` ducked speech).
+### Completed Action Plan (`Epidemic Sound` + Native MCP)
+- [x] **Subscribed to Epidemic Sound & Integrated `epidemic-sound` MCP (`agvs_core.epidemic_sound`):** Wired directly into `/find-music`, `/storyboard`, and `/build-timeline` via `envvar:EPIDEMIC_SOUND_MCP_API_KEY`, including `--similar` acoustic matching (auto-substituting Content ID global-block rock artists) and 4-stem downloads.
+- [x] **Connected & Safelisted `@akomlik` (`UCPnZPAb5gGB8kgkUR_Nb_gw`):** Registered on Epidemic Sound's **Safelist / Clearlist** dashboard so every video published under the active subscription stays copyright-cleared permanently.
+- [x] **Automated `03_Audio_Library/01_Curated_BGM/<Category>/` Ingestion:** Tracks auto-save as `[BPM]bpm_[Mood]_[TrackName]_ES_[Artist].mp3` and calibrate cleanly through `agvs_core.audio_dsp` (`-15.5 LUFS` open swell / `11.5 dB` smooth speech duck with `2.5s` anti-pumping plateau).
 
 ---
 
 ## 4. Phase 3: AGVS Engine & Storytelling Enhancements
 
-- [ ] **Optional Slanted Polaroid In-Video Snapshot Pop-Ins (`agvs_core.vintage_cards`):** Render angled white-bordered photo callouts on `V2` paired with a subtle camera-shutter SFX (`03_Audio_Library/02_SFX/`) so quick companion/flashback photos appear over moving 4K road video without breaking forward momentum.
+- [x] **Slanted Live-Moving Polaroid Bookends (`agvs_core.bookends`):** Tilted white-bordered Polaroid intro (`3.5s`, `-2.0°`) and outro (`5.5s`, `+1.5°`, `<= 6` single-line `44–50pt` credits) compositing live moving video over shaded GPX topo basemaps.
+- [ ] **Optional Mid-Video Slanted Polaroid Snapshot Pop-Ins (`agvs_core.vintage_cards`):** Render angled white-bordered photo callouts on `V2` paired with a subtle camera-shutter SFX (`03_Audio_Library/02_SFX/`) so quick companion/flashback photos appear over moving 4K road video without breaking forward momentum.
 - [ ] **Optional Thumbnail Series Pill (`thumbnail.series_badge` in `Storyboard.md`):** Support a clean, consistent series badge (e.g., `MALLORCA • SPRING 2027`) alongside 2–4 word magazine headlines (`RODE WITH A PRO`, `LOTUS #84`) to encourage playlist binge-watching.
 - [ ] **Banked High-Potential Signature Films Ready in Archive:**
   1. ***"From Lotus #84 to Road Bikes"*** — Origin story bridging `2000–2009` SCCA & GGLC Autocross leadership (`491` Lightroom photos + Salinas/Marina action shots + `2010–2011` Fort Ord / Mt. Hamilton crossover folders) to SJBC Masters & Mallorca cycling.
