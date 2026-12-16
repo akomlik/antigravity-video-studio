@@ -89,6 +89,7 @@ PatchAction = Literal[
     "clamp_audio_to_v1",
     "sanitize_wind_dsp",
     "sanitize_card_and_bookend_telemetry",
+    "demote_a1_dialog",
     "none",
 ]
 
@@ -103,7 +104,7 @@ class QASpecPatch(BaseModel):
             "extend_cut_to_silence_valley, shift_vo_cue, deduplicate_cut, "
             "add_v3_bilingual_card, force_v3_png_cards, add_split_screen_labels, "
             "rebuild_overlay, trim_credits, extend_outro_hold, clamp_audio_to_v1, "
-            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, or none."
+            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, demote_a1_dialog, or none."
         ),
     )
     cut_num: Optional[int] = Field(default=None, description="1-based target cut_num in cuts[]")
@@ -123,6 +124,13 @@ class QASpecPatch(BaseModel):
     max_bullets: Optional[int] = Field(default=None, description="Maximum closing credit bullets (<= 6)")
     bad_rel_start_s: Optional[float] = Field(default=None, description="Relative start offset of defect inside cut")
     bad_rel_end_s: Optional[float] = Field(default=None, description="Relative end offset of defect inside cut")
+    replacement_vo_text: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional concise first-person 4-beat VO text (Surprise -> Rationalization -> Conclusion -> Acceptance) "
+            "to transmute a demoted strained/windy or orphan solo A1 monologue."
+        ),
+    )
     reason: Optional[str] = Field(default=None, description="Concise rationale for applying this patch")
 
 
@@ -2357,7 +2365,7 @@ def _build_cold_eyes_critic_prompt(
         f"the rendered {edition.upper()}-edition review proxy of '{project_name}'.\n"
         "You did NOT edit this video. Have ZERO mercy or confirmation bias. Watch and listen to EVERY "
         "SECOND of video and audio from 0.0s to EOF and report every visual, audio, graphic, or pacing defect.\n\n"
-        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 9 CATEGORIES):\n"
+        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 10 CATEGORIES):\n"
         "1. **Camera Orientation (`P0`)**: Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
         "   -> If the cut is `[A1_DIALOG]`, recommend `action='cover_cut_video'` (so spoken A1 dialogue stays intact while replacing V1 video with an upright subclip); if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
@@ -2390,9 +2398,18 @@ def _build_cold_eyes_critic_prompt(
         "as `trailing_black_frames` or `shortened_outro_hold`! Only flag `trailing_black_frames` if solid black persists for "
         "`> 0.95s` at EOF or if full-opacity readable credits hold for `< 4.5s`.\n"
         "   -> Recommend `add_v3_bilingual_card`, `force_v3_png_cards`, `trim_credits`, `extend_outro_hold`, or `clamp_audio_to_v1`.\n"
-        "9. **VO-to-Visual / Sprint Peak Lag > 3.0s (`P1`)**: Voice-over narrating peak speed/wattage (e.g. '29 miles an hour / 450 watts') "
+        "9. **VO-to-Visual / Sprint Peak Lag > 3.0s (`P1`)**: Voice-over narrating peak speed/wattage (e.g. '30 miles an hour / 450 watts') "
         "more than 3.0s after (or before) the actual on-screen sprint peak / HUD peak.\n"
-        "   -> Recommend `shift_vo_cue` with `cue_id` and `new_start_s`.\n\n"
+        "   -> Recommend `shift_vo_cue` with `cue_id` and `new_start_s`.\n"
+        "10. **Audio-Visual Effort Mismatch & Orphan Out-of-Context Utterances (`P1` — Article II)**:\n"
+        "   - `strained_or_windy_a1_effort_mismatch`: Solo forward-POV `[A1_DIALOG]` clip (speaker's lips NOT visible on screen) "
+        "where raw camera speech suffers un-cancelled wind buffeting/muffling OR labored above-Zone-2 heavy breathing/panting played "
+        "over visually calm cruising + relaxed music or calm analytical topics (camera UI, FOV/mount swaps, road surface, route logic), "
+        "contradicting the peaceful visuals. (DO NOT flag brief 2–4s spontaneous surprise sparks, steep climb summits / 30 MPH sprints "
+        "where visible physical strain IS the story, 2-person banter with companions, or selfie/3rd-person shots with visible lips!)\n"
+        "   - `orphan_out_of_context_utterance`: An isolated `[A1_DIALOG]` phrase dropped mid-thought with no setup or payoff so a "
+        "first-time viewer asks 'Wait—why is he saying this?' (violating the 4-Beat Thought Arc: Surprise -> Rationalization -> Conclusion -> Acceptance).\n"
+        "   -> Recommend `demote_a1_dialog` with `cut_num` (plus optional concise first-person `replacement_vo_text` completing the 4-beat thought if no VO cue already covers it).\n\n"
         "READ-ONLY CUT & VO INDEX (map timestamps to exact `cut_num` / `cue_id`):\n"
         + "\n".join(cut_rows)
         + ("\nVO CUES:\n" + "\n".join(vo_rows) if vo_rows else "")
@@ -3433,12 +3450,19 @@ def apply_qa_patches_to_timeline_spec(
                 act = "shift_vo_cue"
             elif "chop" in dtype or "mid_word" in dtype:
                 act = "extend_cut_to_silence_valley"
+            elif any(k in dtype for k in ("effort_mismatch", "strained", "panting", "orphan", "out_of_context")):
+                act = "demote_a1_dialog"
             elif "wind" in dtype or "rms" in dtype:
                 act = "sanitize_wind_dsp"
             elif "redundant_telemetry" in dtype:
                 act = "sanitize_card_and_bookend_telemetry"
 
-        target_cut = _find_spec_cut_by_num_or_ts(patch.cut_num, defect.start_s)
+        lookup_ts = (
+            (float(defect.start_s) + float(defect.end_s)) / 2.0
+            if float(defect.end_s) > float(defect.start_s)
+            else float(defect.start_s)
+        )
+        target_cut = _find_spec_cut_by_num_or_ts(patch.cut_num, lookup_ts)
         target_cnum = int(target_cut["cut_num"]) if target_cut else (int(patch.cut_num) if patch.cut_num else -1)
 
         # Protect live A1 dialogue cuts from destructive `drop_cut` / `trim_cut` / wrong `rotate_cut`
@@ -4041,6 +4065,154 @@ def apply_qa_patches_to_timeline_spec(
                     f"sanitize_card_and_bookend_telemetry(bookends={bk_mutated}, v2_badges={len(badge_files_mutated)})"
                 )
 
+        # 16. `demote_a1_dialog` (Field-Note Transmutation & Orphan A1 Removal — Article II)
+        elif act == "demote_a1_dialog" and target_cut is not None:
+            dedup_key = ("demote_a1_dialog", str(target_cnum))
+            if dedup_key in handled_keys:
+                continue
+            handled_keys.add(dedup_key)
+
+            orig_cnum_match = int(target_cut.get("_orig_cut_num", target_cnum))
+            wins_now = _current_windows()
+            win_entry = next((w for w in wins_now if int(w["cut_num"]) == target_cnum), None)
+            w_start = float(win_entry["start_s"]) if win_entry else float(defect.start_s)
+            w_end = float(win_entry["end_s"]) if win_entry else float(defect.end_s)
+
+            # Remove matching `boosted_dialogs` entries & delete stale extracted stem WAV
+            kept_bds: list[dict[str, Any]] = []
+            removed_bd = False
+            for bd in spec.get("boosted_dialogs") or []:
+                if not isinstance(bd, dict):
+                    continue
+                bd_cn = int(bd.get("cut_num", -1))
+                bd_ocn = int(bd.get("_orig_cut_num", bd_cn))
+                if bd_cn == target_cnum or (patch.cut_num is not None and bd_ocn == int(patch.cut_num)) or bd_ocn == orig_cnum_match:
+                    removed_bd = True
+                    stem_f = str(bd.get("stem_file") or "").strip()
+                    if stem_f:
+                        (proj_dir / stem_f).unlink(missing_ok=True)
+                    continue
+                kept_bds.append(bd)
+            if "boosted_dialogs" in spec:
+                spec["boosted_dialogs"] = kept_bds
+            bd_cut_nums.discard(target_cnum)
+
+            wind_damaged = bool(
+                re.search(
+                    r"\b(?:wind\w*|noise|nc|clip\w*|distort\w*|muffl\w*)\b",
+                    f"{dtype} {defect.description} {patch.reason or ''}",
+                    re.IGNORECASE,
+                )
+            )
+            new_a1_gain = -60.0 if wind_damaged else -28.0
+            if float(target_cut.get("a1_gain", 0.0) or 0.0) > new_a1_gain or removed_bd:
+                target_cut["a1_gain"] = new_a1_gain
+
+            # Purge orphan `live_subtitles` & `translation_subtitle` V3 cards tied to the demoted A1 clip
+            if "live_subtitles" in spec and isinstance(spec["live_subtitles"], list):
+                kept_lsubs: list[dict[str, Any]] = []
+                for ls in spec["live_subtitles"]:
+                    if not isinstance(ls, dict):
+                        continue
+                    ls0 = float(ls.get("start_s", 0.0))
+                    ls1 = float(ls.get("end_s", ls0 + 0.1))
+                    ov_dur = max(0.0, min(w_end, ls1) - max(w_start, ls0))
+                    if ov_dur >= 0.6 * max(0.2, ls1 - ls0):
+                        continue
+                    kept_lsubs.append(ls)
+                spec["live_subtitles"] = kept_lsubs
+
+            if "overlays" in spec and isinstance(spec["overlays"], list):
+                kept_ovs: list[dict[str, Any]] = []
+                for ov in spec["overlays"]:
+                    if isinstance(ov, dict) and ov.get("kind") == "translation_subtitle":
+                        os0 = float(ov.get("start_s", 0.0))
+                        os1 = os0 + float(ov.get("dur_s", 0.1))
+                        ov_dur = max(0.0, min(w_end, os1) - max(w_start, os0))
+                        if ov_dur >= 0.6 * max(0.2, os1 - os0):
+                            if ov.get("file"):
+                                stem = Path(str(ov["file"])).stem
+                                for stale_p in overlays_dir.glob(f"{stem}*.png"):
+                                    stale_p.unlink(missing_ok=True)
+                            continue
+                    kept_ovs.append(ov)
+                spec["overlays"] = kept_ovs
+
+            # Optionally transmute into a clean first-person A4 `vo_cue` if `replacement_vo_text` fits the free gap
+            vo_transmuted_id: str | None = None
+            raw_vo_txt = str(patch.replacement_vo_text or "").strip()
+            if raw_vo_txt:
+                cleaned_vo = _strip_unmatched_parens(
+                    sanitize_display_telemetry_text(raw_vo_txt, field_role="bookend_label")
+                ).strip()
+                existing_vos = [v for v in (spec.get("vo_cues") or []) if isinstance(v, dict) and v.get("start_s") is not None]
+                has_overlapping_vo = any(
+                    min(w_end + 0.4, float(v["start_s"]) + float(v.get("max_dur_s", 6.0)))
+                    - max(w_start - 0.4, float(v["start_s"]))
+                    > 0.1
+                    for v in existing_vos
+                )
+                if cleaned_vo and not has_overlapping_vo:
+                    slot_start = round(w_start + 0.25, 2)
+                    total_dur_now = sum(float(w["dur"]) for w in wins_now) if wins_now else (w_end + 5.0)
+                    slot_end = min(w_end + 4.0, max(slot_start + 1.0, total_dur_now - 5.5))
+                    for v in existing_vos:
+                        vst = float(v["start_s"])
+                        if vst > slot_start:
+                            slot_end = min(slot_end, round(vst - 0.7, 2))
+                    demoted_in_pass = {
+                        int(
+                            (_find_spec_cut_by_num_or_ts(
+                                d_other.recommended_spec_patch.cut_num if d_other.recommended_spec_patch else None,
+                                (float(d_other.start_s) + float(d_other.end_s)) / 2.0
+                                if float(d_other.end_s) > float(d_other.start_s)
+                                else float(d_other.start_s),
+                            ) or {}).get("cut_num", -1)
+                        )
+                        for d_other in actionable
+                        if (
+                            (d_other.recommended_spec_patch and d_other.recommended_spec_patch.action == "demote_a1_dialog")
+                            or any(
+                                kw in d_other.defect_type.lower()
+                                for kw in ("effort_mismatch", "strained", "panting", "orphan", "out_of_context")
+                            )
+                        )
+                    }
+                    active_bd_blockers = bd_cut_nums - demoted_in_pass
+                    for w_other in wins_now:
+                        if int(w_other["cut_num"]) in active_bd_blockers and float(w_other["start_s"]) > slot_start:
+                            slot_end = min(slot_end, round(float(w_other["start_s"]) - 0.5, 2))
+                    est_vo_dur = max(2.2, len(cleaned_vo.split()) / 2.9)
+                    if slot_end - slot_start >= est_vo_dur + 0.3:
+                        cue_id = str(patch.cue_id or f"qa_vo_cut{orig_cnum_match:02d}").strip()
+                        vo_list = [v for v in (spec.get("vo_cues") or []) if isinstance(v, dict)]
+                        vo_list.append({
+                            "id": cue_id,
+                            "start_s": slot_start,
+                            "max_dur_s": round(slot_end - slot_start, 2),
+                        })
+                        vo_list.sort(key=lambda x: float(x.get("start_s", 0.0)))
+                        spec["vo_cues"] = vo_list
+
+                        ns_path = proj_dir / "narration_scripts.json"
+                        ns_doc: dict[str, Any] = {}
+                        if ns_path.exists():
+                            try:
+                                ns_doc = json.loads(ns_path.read_text(encoding="utf-8"))
+                            except Exception:
+                                ns_doc = {}
+                        lang_bucket = ns_doc.get(ed)
+                        if not isinstance(lang_bucket, dict):
+                            lang_bucket = {}
+                            ns_doc[ed] = lang_bucket
+                        lang_bucket[cue_id] = cleaned_vo
+                        ns_path.write_text(json.dumps(ns_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        vo_transmuted_id = cue_id
+
+            applied_actions.append(
+                f"demote_a1_dialog(cut_num={target_cnum}, a1_gain={new_a1_gain}, vo_cue={vo_transmuted_id or 'none'})"
+            )
+
     # Strip temporary `_orig_*` tags before saving
     for c_clean in spec.get("cuts") or []:
         c_clean.pop("_orig_cut_num", None)
@@ -4207,6 +4379,36 @@ def write_qa_audit_report_markdown(
 def _invoke_timeline_rebuild(proj_dir: Path, allow_used_music: bool) -> None:
     """Rebuild `.fcproj` + overlays + bookends + audio mixes after `timeline_spec.json` self-healing without recursing."""
     from agvs_core.timeline_builder import build_project_timeline
+
+    # Synthesize any newly transmuted A4 VO cues in `narration_scripts.json` lacking a WAV on disk
+    spec_p = proj_dir / "timeline_spec.json"
+    ns_p = proj_dir / "narration_scripts.json"
+    if spec_p.exists() and ns_p.exists():
+        try:
+            sp_doc = json.loads(spec_p.read_text(encoding="utf-8"))
+            ns_doc = json.loads(ns_p.read_text(encoding="utf-8"))
+            ed_lang = str(sp_doc.get("primary_language") or "en").strip().lower()
+            ed_map = ns_doc.get(ed_lang) if isinstance(ns_doc, dict) else None
+            if isinstance(ed_map, dict):
+                missing_filters = [
+                    f"{ed_lang}:{c['id']}"
+                    for c in (sp_doc.get("vo_cues") or [])
+                    if isinstance(c, dict)
+                    and c.get("id") in ed_map
+                    and not (proj_dir / f"voiceover_{ed_lang}_{c['id']}.wav").exists()
+                ]
+                if missing_filters:
+                    from agvs_core.voice_profile import generate_vo_cli_main
+
+                    generate_vo_cli_main([
+                        "--project-dir",
+                        str(proj_dir),
+                        "--only",
+                        ",".join(missing_filters),
+                        "--skip-existing",
+                    ])
+        except Exception:
+            pass
 
     sig = inspect.signature(build_project_timeline)
     kwargs: dict[str, Any] = {

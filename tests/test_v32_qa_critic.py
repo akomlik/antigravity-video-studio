@@ -1525,6 +1525,118 @@ def test_ban_decimal_speeds_and_redundant_watt_dumps_in_bookends_and_v2_badges(t
     assert [d for d in det_after if d.defect_type == "redundant_telemetry_in_card_or_bookend"] == []
 
 
+def test_demote_a1_dialog_effort_mismatch_and_orphan_utterance_transmutation(tmp_path: Path):
+    from agvs_core.qa_critic import _build_cold_eyes_critic_prompt
+
+    proj_dir = tmp_path / "2026-12-15_Effort_And_Thought_Arc_Test"
+    overlays_dir = proj_dir / "overlays"
+    overlays_dir.mkdir(parents=True)
+
+    (proj_dir / "dialog_cut02.wav").write_bytes(b"RIFF_STALE")
+    (proj_dir / "dialog_cut03.wav").write_bytes(b"RIFF_STALE")
+    (proj_dir / "dialog_cut04.wav").write_bytes(b"RIFF_KEEP")
+    (overlays_dir / "sub_cut02.png").write_bytes(b"PNG_STALE")
+
+    spec = {
+        "project_name": proj_dir.name,
+        "primary_language": "en",
+        "cuts": [
+            {"cut_num": 1, "source": "bookend_intro_4K.mp4", "is_still": False, "src_in": 0.0, "dur": 3.5, "a1_gain": -60.0},
+            {"cut_num": 2, "source": "DJI_CRUISE.MP4", "is_still": False, "src_in": 10.0, "dur": 8.0, "a1_gain": 0.0},
+            {"cut_num": 3, "source": "VIDEO_ORPHAN.MP4", "is_still": False, "src_in": 40.0, "dur": 4.5, "a1_gain": 0.0},
+            {"cut_num": 4, "source": "VIDEO_NINA_CHAT.MP4", "is_still": False, "src_in": 5.0, "dur": 5.0, "a1_gain": 0.0},
+            {"cut_num": 5, "source": "bookend_outro_4K.mp4", "is_still": False, "src_in": 0.0, "dur": 5.5, "a1_gain": -60.0},
+        ],
+        "boosted_dialogs": [
+            {"cut_num": 2, "stem_file": "dialog_cut02.wav", "gain_db": 0.0},
+            {"cut_num": 3, "stem_file": "dialog_cut03.wav", "gain_db": 0.0},
+            {"cut_num": 4, "stem_file": "dialog_cut04.wav", "gain_db": 0.0},
+        ],
+        "vo_cues": [],
+        "live_subtitles": [
+            {"start_s": 3.8, "end_s": 11.2, "text": {"en": "Panting wind-clipped UI ramble..."}},
+            {"start_s": 16.2, "end_s": 20.8, "text": {"en": "Hey Nina, look at the mountains!"}},
+        ],
+        "overlays": [
+            {
+                "kind": "translation_subtitle",
+                "file": "sub_cut02.png",
+                "start_s": 3.8,
+                "dur_s": 7.2,
+                "spoken_lang": "ru",
+                "track": "V3",
+                "spoken": "Забыл шумодав...",
+                "english": "Forgot noise cancellation...",
+            }
+        ],
+    }
+    spec_path = proj_dir / "timeline_spec.json"
+    spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    prompt_txt = _build_cold_eyes_critic_prompt(proj_dir.name, "en", [], spec)
+    assert "CHECK ALL 10 CATEGORIES" in prompt_txt
+    assert "strained_or_windy_a1_effort_mismatch" in prompt_txt
+    assert "orphan_out_of_context_utterance" in prompt_txt
+    assert "demote_a1_dialog" in prompt_txt
+
+    defects = [
+        QADefect(
+            severity="P1",
+            start_s=3.5,
+            end_s=11.5,
+            defect_type="strained_or_windy_a1_effort_mismatch",
+            description="Un-cancelled wind noise and labored Zone 3 breathing over calm cruising camera UI commentary.",
+            source="multimodal",
+            recommended_spec_patch=QASpecPatch(
+                action="demote_a1_dialog",
+                cut_num=2,
+                replacement_vo_text=(
+                    "Switching to HorizonBalancing locked out Ultra-Wide—moving the mount took 28 seconds "
+                    "before rolling back up to 29.2 mph, a tradeoff I will gladly take."
+                ),
+            ),
+        ),
+        QADefect(
+            severity="P1",
+            start_s=11.5,
+            end_s=16.0,
+            defect_type="orphan_out_of_context_utterance",
+            description="Isolated mid-thought A1 fragment with no setup or payoff ('Why is he saying this?').",
+            source="multimodal",
+        ),
+    ]
+
+    res = apply_qa_patches_to_timeline_spec(spec_path, defects)
+    assert res["spec_mutated"] is True
+    assert sum("demote_a1_dialog" in a for a in res["actions"]) == 2
+
+    healed = json.loads(spec_path.read_text(encoding="utf-8"))
+    # Only Cut 4 (2-person Nina banter) remains in boosted_dialogs
+    assert [b["cut_num"] for b in healed["boosted_dialogs"]] == [4]
+    assert not (proj_dir / "dialog_cut02.wav").exists()
+    assert not (proj_dir / "dialog_cut03.wav").exists()
+    assert (proj_dir / "dialog_cut04.wav").exists()
+
+    # Wind-damaged Cut 2 muted (-60.0 dB), orphan clean-air Cut 3 bedded (-28.0 dB)
+    cuts_by_num = {c["cut_num"]: c for c in healed["cuts"]}
+    assert cuts_by_num[2]["a1_gain"] == -60.0
+    assert cuts_by_num[3]["a1_gain"] == -28.0
+
+    # Orphan live_subtitles & V3 card on Cut 2 purged, Cut 4 subtitle preserved
+    assert len(healed["live_subtitles"]) == 1
+    assert "Nina" in healed["live_subtitles"][0]["text"]["en"]
+    assert healed["overlays"] == []
+    assert not (overlays_dir / "sub_cut02.png").exists()
+
+    # Transmuted 4-beat VO cue added & decimal speed rounded to 5-unit milestone (30 mph)
+    assert len(healed["vo_cues"]) == 1
+    assert healed["vo_cues"][0]["id"] == "qa_vo_cut02"
+    ns_doc = json.loads((proj_dir / "narration_scripts.json").read_text(encoding="utf-8"))
+    assert "30 mph" in ns_doc["en"]["qa_vo_cut02"]
+    assert "29.2" not in ns_doc["en"]["qa_vo_cut02"]
+
+
+
 
 
 
