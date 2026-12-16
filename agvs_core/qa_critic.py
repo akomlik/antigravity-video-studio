@@ -92,6 +92,7 @@ PatchAction = Literal[
     "sanitize_wind_dsp",
     "sanitize_card_and_bookend_telemetry",
     "demote_a1_dialog",
+    "enforce_vertical_pip_blur",
     "none",
 ]
 
@@ -106,7 +107,8 @@ class QASpecPatch(BaseModel):
             "extend_cut_to_silence_valley, shift_vo_cue, deduplicate_cut, "
             "add_v3_bilingual_card, force_v3_png_cards, add_split_screen_labels, "
             "rebuild_overlay, trim_credits, extend_outro_hold, clamp_audio_to_v1, "
-            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, demote_a1_dialog, or none."
+            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, demote_a1_dialog, "
+            "enforce_vertical_pip_blur, or none."
         ),
     )
     cut_num: Optional[int] = Field(default=None, description="1-based target cut_num in cuts[]")
@@ -2332,6 +2334,83 @@ def run_deterministic_qa_audit(
             ),
         ))
 
+    # e7. Post-ride / off-bike epilogue chronology reversal (cutting backward from village/dinner wrap-up to daytime highway hammering)
+    from agvs_core.timeline_builder import _parse_iso_utc as _qa_parse_utc
+
+    epilogue_offbike_utc: dt.datetime | None = None
+    for w in cuts_windows:
+        src_name = str(w.get("source") or "")
+        if w.get("is_still") or src_name.lower().startswith(("bookend_", "dualcam_", "ai_", "nb3_")):
+            continue
+        m_item = manifest_inv.get(src_name.lower()) or {}
+        if m_item.get("media_type") != "video":
+            continue
+        ed_m = m_item.get("editorial") or {}
+        c_utc = _qa_parse_utc(m_item.get("creation_time_utc"))
+        if c_utc is not None:
+            c_utc = c_utc + dt.timedelta(seconds=float(w.get("src_in", 0.0) or 0.0))
+        spd_mph = float(ed_m.get("speed_mph") or ed_m.get("avg_speed_mph") or 0.0)
+        phase_str = str(ed_m.get("phase") or "").lower()
+        is_offbike_stop = (spd_mph < 3.0 and ("stop" in phase_str or "walk" in phase_str or not ed_m.get("in_gpx_ride_window", True)))
+
+        if epilogue_offbike_utc is None:
+            if total_v1_dur_s > 20.0 and float(w["start_s"]) >= total_v1_dur_s * 0.68 and is_offbike_stop and c_utc is not None:
+                epilogue_offbike_utc = c_utc
+        elif c_utc is not None and spd_mph >= 10.0 and (epilogue_offbike_utc - c_utc).total_seconds() > 600.0:
+            cnum_ep = int(w["cut_num"])
+            ep_act: PatchAction = "cover_cut_video" if cnum_ep in bd_by_cut else "drop_cut"
+            defects.append(QADefect(
+                severity="P1",
+                start_s=float(w["start_s"]),
+                end_s=float(w["end_s"]),
+                defect_type="epilogue_chronology_reversal",
+                description=(
+                    f"Cut {cnum_ep} ('{src_name}') jumps {(epilogue_offbike_utc - c_utc).total_seconds() / 60.0:.1f} min backward "
+                    f"to {spd_mph:.1f} mph riding footage after the post-ride off-bike epilogue already began."
+                ),
+                recommended_spec_patch=QASpecPatch(
+                    action=ep_act,
+                    cut_num=cnum_ep,
+                    reason="Prevent post-ride village/dinner epilogue from cutting backward to daytime highway riding",
+                ),
+            ))
+
+    # e8. Unblurred `9:16` vertical video "hall-of-mirrors" side-clone wings
+    global_broll_mode = str(spec.get("low_res_broll_mode") or "pip_card").strip().lower()
+    bad_wing_modes = {"side_clone", "side_clones", "sharp_wings", "duplicate_wings", "mirror_wings", "unblurred"}
+    for w in cuts_windows:
+        src_name = str(w.get("source") or "")
+        if w.get("is_still") or src_name.lower().startswith(("bookend_", "dualcam_")):
+            continue
+        m_item = manifest_inv.get(src_name.lower()) or {}
+        mw = int(m_item.get("width") or 0)
+        mh = int(m_item.get("height") or 0)
+        rot_mod = int(round(float(w.get("rotation_deg", 0.0) or 0.0))) % 180
+        is_portrait_video = (m_item.get("media_type") == "video") and (
+            (mw > 0 and mh > mw and rot_mod == 0) or (mw > mh > 0 and rot_mod == 90)
+        )
+        if not is_portrait_video:
+            continue
+        v_framing = str(w.get("vertical_framing") or global_broll_mode).strip().lower()
+        blur_sig = float(w.get("backdrop_blur_sigma", 42.0) if w.get("backdrop_blur_sigma") is not None else 42.0)
+        if v_framing in bad_wing_modes or blur_sig < 20.0:
+            cnum_v = int(w["cut_num"])
+            defects.append(QADefect(
+                severity="P1",
+                start_s=float(w["start_s"]),
+                end_s=float(w["end_s"]),
+                defect_type="unblurred_vertical_side_clones",
+                description=(
+                    f"Portrait 9:16 video Cut {cnum_v} ('{src_name}') uses unblurred/sharp side-clone wings "
+                    f"(framing='{v_framing}', blur_sigma={blur_sig:.1f}) creating hall-of-mirrors duplicate people."
+                ),
+                recommended_spec_patch=QASpecPatch(
+                    action="enforce_vertical_pip_blur",
+                    cut_num=cnum_v,
+                    reason="Frame vertical 9:16 video inside centered pip_card over deeply blurred (sigma=42) backdrop",
+                ),
+            ))
+
     return defects
 
 
@@ -2371,18 +2450,20 @@ def _build_cold_eyes_critic_prompt(
         "1. **Camera Orientation (`P0`)**: Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
         "   -> If the cut is `[A1_DIALOG]`, recommend `action='cover_cut_video'` (so spoken A1 dialogue stays intact while replacing V1 video with an upright subclip); if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
-        "2. **Fingers / Hands / Rig Lens Occlusion or Gravel-Staring (`P0`)**: Fingers, palms, thighs, or mounts covering "
-        "the lens, or staring straight down at gravel/curb while unclipping/remounting cameras (e.g. around ~47s).\n"
-        "   -> Recommend `cover_cut_video` (for `[A1_DIALOG]` cuts) or `trim_cut` / `drop_cut` (for `[BROLL]`).\n"
+        "2. **Fingers / Hands / Rig Lens Occlusion, Gravel-Staring, or Persistent Lens Droplet / Smudge (`P0`/`P1`)**: "
+        "Fingers, palms, thighs, or mounts covering the lens, staring straight down at gravel/curb while unclipping/remounting "
+        "cameras (e.g. around ~47s), OR a persistent blurry water droplet / sweat smear / smudge sitting fixed on the lens (`persistent_lens_droplet_or_smudge`).\n"
+        "   -> Recommend `cover_cut_video` (for `[A1_DIALOG]` cuts or multi-cam swaps) or `trim_cut` / `drop_cut` (for `[BROLL]`).\n"
         "3. **Downward Blank-Pavement / Cockpit-Floor Flash Cuts < 2.0s (`P1`)**: Brief ~0.5–1.9s downward pavement "
         "or handlebar floor flashes/jerks (e.g. around ~135s/138s) or orphan cuts < 2.0s.\n"
         "   -> Recommend `drop_cut` or `cover_cut_video` / `trim_cut`.\n"
         "4. **HEVC Datamosh / Grey-or-Green Macroblock Smear (`P0`)**: Missing-keyframe grey/green smeared trees, sky, "
         "or block tearing on any cut transition (e.g. around ~254s).\n"
         "   -> Recommend `rebuild_overlay` or `trim_cut`.\n"
-        "5. **Overlay Collisions, Split-Screen Labels & Frozen Bookends (`P1`)**: Overlapping/colliding badges, "
-        "split-screen comparisons missing per-panel corner labels (`HB · LOCKED` vs `WIDE · LEAN`), or frozen static images inside bookend Polaroid windows.\n"
-        "   -> Recommend `add_split_screen_labels` or `rebuild_overlay`.\n"
+        "5. **Overlay Collisions, Split-Screen Labels, Frozen Bookends & Sharp `9:16` Side-Clone Wings (`P1`)**: Overlapping/colliding badges, "
+        "split-screen comparisons missing per-panel corner labels (`HB · LOCKED` vs `WIDE · LEAN`), frozen static images inside bookend Polaroid windows, "
+        "or vertical `9:16` phone videos duplicated at 100% sharpness on the left/right outer thirds (`unblurred_vertical_side_clones` — 'hall-of-mirrors' triple people or giant edge faces).\n"
+        "   -> Recommend `add_split_screen_labels`, `enforce_vertical_pip_blur`, or `rebuild_overlay`.\n"
         "6. **Duplicate Street / B-Roll Clips (`P1`)**: The exact same road/palm/underpass visual moment appearing twice "
         "(across two V1 cuts, or between a V1 cut and split-screen / closing bookend Polaroid).\n"
         "   -> Recommend `deduplicate_cut` on the repeated cut_num.\n"
@@ -2400,9 +2481,10 @@ def _build_cold_eyes_critic_prompt(
         "as `trailing_black_frames` or `shortened_outro_hold`! Only flag `trailing_black_frames` if solid black persists for "
         "`> 0.95s` at EOF or if full-opacity readable credits hold for `< 4.5s`.\n"
         "   -> Recommend `add_v3_bilingual_card`, `force_v3_png_cards`, `trim_credits`, `extend_outro_hold`, or `clamp_audio_to_v1`.\n"
-        "9. **VO-to-Visual / Sprint Peak Lag > 3.0s (`P1`)**: Voice-over narrating peak speed/wattage (e.g. '30 miles an hour / 450 watts') "
-        "more than 3.0s after (or before) the actual on-screen sprint peak / HUD peak.\n"
-        "   -> Recommend `shift_vo_cue` with `cue_id` and `new_start_s`.\n"
+        "9. **VO-to-Visual / Sprint Peak Lag > 3.0s & Post-Ride Epilogue Chronology Reversals (`P1`)**: Voice-over narrating peak speed/wattage "
+        "(e.g. '30 miles an hour / 450 watts') more than 3.0s after (or before) the actual on-screen sprint peak / HUD peak, OR cutting backward "
+        "from off-bike destination/village/dinner/evening wrap-up scenes to earlier daytime highway cycling while narrating evening meals or going to sleep (`epilogue_chronology_reversal`).\n"
+        "   -> Recommend `shift_vo_cue` (for VO lag) or `drop_cut` / `cover_cut_video` (for `epilogue_chronology_reversal`).\n"
         "10. **Audio-Visual Effort Mismatch & Orphan Out-of-Context Utterances (`P1` — Article II)**:\n"
         "   - `strained_or_windy_a1_effort_mismatch`: Solo forward-POV `[A1_DIALOG]` clip (speaker's lips NOT visible on screen) "
         "where raw camera speech suffers un-cancelled wind buffeting/muffling OR labored above-Zone-2 heavy breathing/panting played "
@@ -3276,6 +3358,8 @@ def apply_qa_patches_to_timeline_spec(
     def _pick_unused_scenic_video_clip(
         exclude_src: str,
         needed_dur_s: float,
+        *,
+        min_utc: dt.datetime | None = None,
     ) -> tuple[str, float, float] | None:
         """Select a completely unused scenic riding clip `(filename, clean_src_in, rotation_deg)` from `manifest_inv`."""
         if not manifest_inv:
@@ -3368,8 +3452,11 @@ def apply_qa_patches_to_timeline_spec(
             in_gpx = 1 if ed_meta.get("in_gpx_ride_window") else 0
             same_cam = 1 if (cand_low.startswith("dji_") == prefer_dji) else 0
             spd = float(ed_meta.get("avg_speed_mph") or ed_meta.get("speed_mph") or ed_meta.get("max_speed_mph") or 0.0)
+            chronology_ok = 1
+            if min_utc is not None and c_utc0 is not None and c_utc0 < min_utc - dt.timedelta(seconds=300):
+                chronology_ok = 0
 
-            score_key = (corridor_sep_ok, no_v1_simul_overlap, in_gpx, same_cam, round(spd, 1), round(cand_dur, 1))
+            score_key = (chronology_ok, corridor_sep_ok, no_v1_simul_overlap, in_gpx, same_cam, round(spd, 1), round(cand_dur, 1))
             ranked.append((score_key, cand_fname, cand_it))
 
         ranked.sort(key=lambda x: x[0], reverse=True)
@@ -3432,8 +3519,12 @@ def apply_qa_patches_to_timeline_spec(
 
         # Infer patch action when multimodal critic leaves action generic or mismatched
         if act in ("none", ""):
-            if any(k in dtype for k in ("sideways", "orientation", "occlus", "finger", "gravel")):
+            if any(k in dtype for k in ("sideways", "orientation", "occlus", "finger", "gravel", "droplet", "smudge")):
                 act = "cover_cut_video"
+            elif "vertical_side_clone" in dtype or "hall_of_mirror" in dtype:
+                act = "enforce_vertical_pip_blur"
+            elif "epilogue_chronology" in dtype or "chronology_reversal" in dtype:
+                act = "drop_cut"
             elif "flash" in dtype:
                 act = "drop_cut"
             elif "duplicate" in dtype:
@@ -4217,6 +4308,16 @@ def apply_qa_patches_to_timeline_spec(
             applied_actions.append(
                 f"demote_a1_dialog(cut_num={target_cnum}, a1_gain={new_a1_gain}, vo_cue={vo_transmuted_id or 'none'})"
             )
+
+        # 17. `enforce_vertical_pip_blur` (Ban sharp 9:16 Hall-of-Mirrors side clones)
+        elif act == "enforce_vertical_pip_blur":
+            spec["low_res_broll_mode"] = "pip_card"
+            if target_cut is not None:
+                target_cut["vertical_framing"] = "pip_card"
+                target_cut["backdrop_blur_sigma"] = max(42.0, float(target_cut.get("backdrop_blur_sigma") or 0.0))
+                applied_actions.append(f"enforce_vertical_pip_blur(cut_num={target_cnum}, sigma=42.0)")
+            else:
+                applied_actions.append("enforce_vertical_pip_blur(global=pip_card)")
 
     # Strip temporary `_orig_*` tags before saving
     for c_clean in spec.get("cuts") or []:

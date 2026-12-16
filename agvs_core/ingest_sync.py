@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
@@ -1252,6 +1253,177 @@ def mine_continuous_roll_subclip_anchors(
     return mined_by_file
 
 
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute forward compass bearing in degrees `[0, 360)` between two WGS84 points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlon = math.radians(lon2 - lon1)
+    y = math.sin(dlon) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def detect_scenic_music_swell_opportunities(
+    media_items: list[dict[str, Any]],
+    gpx_points: list[dict[str, Any]],
+    *,
+    multi_camera_overlaps: Optional[list[dict[str, Any]]] = None,
+    min_window_s: float = 45.0,
+    max_window_s: float = 150.0,
+    max_results: int = 3,
+) -> list[dict[str, Any]]:
+    """Auto-discover dynamic climbs & fast winding descents (`45s–150s`) ideal for optional VO-free pure-music swells.
+
+    Scores continuous video clips (`duration_s >= min_window_s`) against GPX speed, grade, elevation change,
+    compass-bearing curvature (sweeping bends / switchbacks where scenery changes rapidly), and dual-camera
+    overlaps so `/storyboard` can proactively suggest pure-music scenery swells to the operator.
+    """
+    if not media_items or not gpx_points or len(gpx_points) < 10:
+        return []
+
+    overlap_by_clip: dict[str, list[str]] = {}
+    for ov in multi_camera_overlaps or []:
+        ca = str(ov.get("clip_a") or "")
+        cb = str(ov.get("clip_b") or "")
+        if ca and cb and float(ov.get("overlap_duration_s") or 0.0) >= 12.0:
+            overlap_by_clip.setdefault(ca, []).append(cb)
+            overlap_by_clip.setdefault(cb, []).append(ca)
+
+    opportunities: list[dict[str, Any]] = []
+    step_s = 15.0
+
+    for item in media_items:
+        if item.get("media_type") != "video" or item.get("exclude_from_timeline") or item.get("calibration_clock_only"):
+            continue
+        clip_dur = float(item.get("duration_s") or 0.0)
+        if clip_dur < min_window_s:
+            continue
+        clip_dt = parse_media_utc(item, gpx_points)
+        if clip_dt is None:
+            continue
+        fname = str(item.get("filename") or "")
+        clip_pts = [
+            p for p in gpx_points
+            if 0.0 <= (p["time"] - clip_dt).total_seconds() <= clip_dur
+        ]
+        if len(clip_pts) < 8:
+            continue
+
+        target_win_s = min(max_window_s, max(min_window_s, min(90.0, round(clip_dur * 0.75, 1))))
+        best_for_clip: dict[str, Any] | None = None
+        w_start = 0.0
+        while w_start + min_window_s <= clip_dur + 0.5:
+            w_end = min(clip_dur, w_start + target_win_s)
+            if w_end - w_start < min_window_s - 0.5:
+                break
+            sub_pts = [
+                p for p in clip_pts
+                if w_start <= (p["time"] - clip_dt).total_seconds() <= w_end
+            ]
+            if len(sub_pts) >= 6:
+                avg_kmh = sum(float(p.get("speed_kmh") or 0.0) for p in sub_pts) / len(sub_pts)
+                avg_mph = avg_kmh * 0.621371
+                max_mph = max(float(p.get("speed_kmh") or 0.0) for p in sub_pts) * 0.621371
+                avg_grad = sum(float(p.get("gradient_pct") or 0.0) for p in sub_pts) / len(sub_pts)
+                ele_delta_m = float(sub_pts[-1].get("ele") or 0.0) - float(sub_pts[0].get("ele") or 0.0)
+                dist_km = max(0.05, float(sub_pts[-1].get("dist_km") or 0.0) - float(sub_pts[0].get("dist_km") or 0.0))
+
+                # Measure heading curvature across >= 12m chord segments so GPS jitter at low speed never inflates turns
+                bearings: list[float] = []
+                anchor_pt = sub_pts[0]
+                for pt in sub_pts[1:]:
+                    if haversine_m(anchor_pt["lat"], anchor_pt["lon"], pt["lat"], pt["lon"]) >= 12.0:
+                        bearings.append(_bearing_deg(anchor_pt["lat"], anchor_pt["lon"], pt["lat"], pt["lon"]))
+                        anchor_pt = pt
+
+                total_turn_deg = 0.0
+                curve_count = 0
+                accum_curve = 0.0
+                for bi in range(1, len(bearings)):
+                    d_ang = bearings[bi] - bearings[bi - 1]
+                    if d_ang > 180.0:
+                        d_ang -= 360.0
+                    elif d_ang < -180.0:
+                        d_ang += 360.0
+                    total_turn_deg += abs(d_ang)
+                    if accum_curve * d_ang < 0:
+                        accum_curve = d_ang
+                    else:
+                        accum_curve += d_ang
+                    if abs(accum_curve) >= 32.0:
+                        curve_count += 1
+                        accum_curve = 0.0
+
+                curvature_per_km = total_turn_deg / dist_km
+                companions = overlap_by_clip.get(fname) or []
+                dual_cam_bonus = 12.0 if companions else 0.0
+                dji_4k_bonus = 6.0 if fname.upper().startswith("DJI_") else 0.0
+
+                kind: str | None = None
+                raw_score = 0.0
+                if (avg_grad <= -2.2 and avg_mph >= 17.5) or (avg_mph >= 23.0 and avg_grad <= -1.0):
+                    if total_turn_deg >= 75.0 or avg_mph >= 25.0 or ele_delta_m <= -25.0:
+                        kind = "dynamic_descent"
+                        raw_score = (
+                            38.0
+                            + min(26.0, avg_mph * 0.75)
+                            + min(18.0, abs(avg_grad) * 2.4)
+                            + min(22.0, total_turn_deg / 14.0)
+                            + dual_cam_bonus
+                            + dji_4k_bonus
+                        )
+                elif avg_grad >= 3.8 and avg_mph >= 5.0:
+                    if total_turn_deg >= 85.0 or ele_delta_m >= 25.0 or bool(companions):
+                        kind = "scenic_climb"
+                        raw_score = (
+                            36.0
+                            + min(24.0, avg_grad * 2.8)
+                            + min(24.0, total_turn_deg / 12.0)
+                            + min(14.0, max(0.0, ele_delta_m) * 0.25)
+                            + dual_cam_bonus
+                            + dji_4k_bonus
+                        )
+
+                if kind is not None:
+                    score_int = min(100, int(round(raw_score)))
+                    win_dur = round(w_end - w_start, 1)
+                    ele_ft_delta = int(round(ele_delta_m * 3.28084))
+                    rounded_mph_milestone = int(5 * round(avg_mph / 5.0)) if avg_mph >= 10.0 else int(round(avg_mph))
+                    noun = "winding descent" if kind == "dynamic_descent" else "scenic switchback climb"
+                    dual_note = f" + dual-cam intercut with {companions[0]}" if companions else ""
+                    cand_obj = {
+                        "kind": kind,
+                        "clip": fname,
+                        "companion_overlap_clip": companions[0] if companions else None,
+                        "src_in_s": round(w_start, 1),
+                        "dur_s": win_dur,
+                        "suggested_swell_dur_s": win_dur,
+                        "avg_speed_mph": round(avg_mph, 1),
+                        "max_speed_mph": round(max_mph, 1),
+                        "avg_grade_pct": round(avg_grad, 1),
+                        "elevation_delta_ft": ele_ft_delta,
+                        "total_turn_deg": round(total_turn_deg, 1),
+                        "curvature_deg_per_km": round(curvature_per_km, 1),
+                        "curve_count": curve_count,
+                        "dynamic_scenery_score": score_int,
+                        "recommendation": (
+                            f"Optional {int(round(win_dur))}s VO-free pure-music {noun} on {fname} "
+                            f"(~{rounded_mph_milestone} MPH, {avg_grad:+.1f}% grade, {curve_count} sweeping bends / "
+                            f"{int(round(total_turn_deg))}° turns{dual_note})"
+                        ),
+                    }
+                    if best_for_clip is None or cand_obj["dynamic_scenery_score"] > best_for_clip["dynamic_scenery_score"]:
+                        best_for_clip = cand_obj
+            w_start += step_s
+
+        if best_for_clip is not None:
+            opportunities.append(best_for_clip)
+
+    opportunities.sort(key=lambda x: (-int(x["dynamic_scenery_score"]), -float(x["dur_s"])))
+    return opportunities[:max_results]
+
+
+
 def ingest_project_media(
     project_dir: Path,
     genre: str = "auto",
@@ -1397,6 +1569,11 @@ def ingest_project_media(
         multi_camera_overlaps=multi_cam_overlaps,
         transcripts_by_file=offline_tx_map,
     )
+    music_swell_opps = detect_scenic_music_swell_opportunities(
+        media_items,
+        gpx_points,
+        multi_camera_overlaps=multi_cam_overlaps,
+    )
 
     manifest: dict[str, Any] = {
         "project_name": p_dir.name,
@@ -1411,6 +1588,7 @@ def ingest_project_media(
         "archival_gpx_files": [g.name for g in archival_gpx],
         "visual_gpx_anchors": verified_anchors,
         "multi_camera_overlaps": multi_cam_overlaps,
+        "music_swell_opportunities": music_swell_opps,
         "music_library_root": "03_Audio_Library/01_Curated_BGM",
         "recommended_music_candidates": recommend_music_tracks(detected_genre, studio_root=root, allow_online_probe=False),
         "project_summary": {

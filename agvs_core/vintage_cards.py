@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from agvs_core.config import find_binary, get_map_tile_cache_dir
 from agvs_core.telemetry_gpx import (
@@ -2727,6 +2727,147 @@ def _expand_auto_paginated_sub_items(ov: dict) -> list[dict]:
     return expanded
 
 
+def _load_still_image_rgb(source_image: Path) -> Image.Image:
+    """Open any still (`.jpg`, `.png`, `.heic`, etc.) with EXIF orientation applied (using `sips` fallback for `.HEIC`)."""
+    try:
+        with Image.open(source_image) as im:
+            transposed = ImageOps.exif_transpose(im)
+            return transposed.convert("RGB")
+    except Exception:
+        sips_bin = find_binary("sips", required=False)
+        if sips_bin and source_image.exists():
+            with tempfile.TemporaryDirectory(prefix="agvs_polaroid_heic_") as td:
+                tmp_jpg = Path(td) / "conv.jpg"
+                subprocess.run(
+                    [sips_bin, "-s", "format", "jpeg", str(source_image), "--out", str(tmp_jpg)],
+                    capture_output=True,
+                    check=True,
+                )
+                with Image.open(tmp_jpg) as im2:
+                    return ImageOps.exif_transpose(im2).convert("RGB")
+        raise
+
+
+def render_polaroid_popin_card(
+    source_image: Path | str,
+    out_png: Path | str,
+    *,
+    caption: str = "",
+    position: str = "top_right",
+    angle_deg: float | None = None,
+    width_ratio: float = 0.30,
+    canvas_size: tuple[int, int] = (3840, 2160),
+) -> Path:
+    """Render a slanted white-bordered Polaroid snapshot pop-in on a full-frame RGBA canvas (`V2`).
+
+    Keeps `V1` 4K road video moving underneath while displaying a tilted (`±3.2°`) snapshot
+    with drop shadow, subtle inner neatline, and optional 1-line Warm Espresso caption.
+    """
+    src_p = Path(source_image).expanduser().resolve()
+    out_p = Path(out_png).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    scale_k = cw / 3840.0
+    photo_rgb = _load_still_image_rgb(src_p)
+    pw_raw, ph_raw = photo_rgb.size
+    aspect = max(0.62, min(1.78, pw_raw / max(1.0, float(ph_raw))))
+
+    card_w = max(int(480 * scale_k), int(round(cw * max(0.18, min(0.42, float(width_ratio))))))
+    pad_side = max(14, int(round(28 * scale_k)))
+    clean_cap = sanitize_v2_badge_text(strip_unicode_emojis(caption or "")).strip()
+    chin_h = max(44, int(round((112 if clean_cap else 64) * scale_k)))
+
+    inner_w = max(120, card_w - 2 * pad_side)
+    inner_h = max(120, int(round(inner_w / aspect)))
+    max_inner_h = int(round(ch * 0.56))
+    if inner_h > max_inner_h:
+        inner_h = max_inner_h
+        inner_w = max(120, int(round(inner_h * aspect)))
+        card_w = inner_w + 2 * pad_side
+    card_h = pad_side + inner_h + chin_h
+
+    # Center-crop source photo cleanly to `(inner_w, inner_h)`
+    fitted = ImageOps.fit(photo_rgb, (inner_w, inner_h), method=Image.Resampling.LANCZOS)
+
+    margin_pad = max(48, int(round(96 * scale_k)))
+    local_w = card_w + 2 * margin_pad
+    local_h = card_h + 2 * margin_pad
+
+    shadow_layer = Image.new("RGBA", (local_w, local_h), (0, 0, 0, 0))
+    s_draw = ImageDraw.Draw(shadow_layer)
+    sh_dx = max(6, int(round(14 * scale_k)))
+    sh_dy = max(8, int(round(18 * scale_k)))
+    corner_r = max(4, int(round(8 * scale_k)))
+    s_draw.rounded_rectangle(
+        (margin_pad + sh_dx, margin_pad + sh_dy, margin_pad + card_w + sh_dx, margin_pad + card_h + sh_dy),
+        radius=corner_r,
+        fill=(12, 10, 9, 138),
+    )
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=max(6, int(round(20 * scale_k)))))
+
+    card_layer = Image.new("RGBA", (local_w, local_h), (0, 0, 0, 0))
+    c_draw = ImageDraw.Draw(card_layer)
+    c_draw.rounded_rectangle(
+        (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
+        radius=corner_r,
+        fill=(250, 247, 240, 255),
+        outline=COLOR_NEATLINE,
+        width=max(1, int(round(2 * scale_k))),
+    )
+    img_x = margin_pad + pad_side
+    img_y = margin_pad + pad_side
+    card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
+    c_draw.rectangle(
+        (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
+        outline=(198, 189, 174, 255),
+        width=max(1, int(round(2 * scale_k))),
+    )
+
+    if clean_cap:
+        font_sz = max(16, int(round(40 * scale_k)))
+        font = load_apple_font("postcard_script", font_sz, text=clean_cap)
+        max_txt_w = inner_w - int(round(12 * scale_k))
+        bbox = c_draw.textbbox((0, 0), clean_cap, font=font)
+        while (bbox[2] - bbox[0]) > max_txt_w and font_sz > max(12, int(round(24 * scale_k))):
+            font_sz -= 2
+            font = load_apple_font("postcard_script", font_sz, text=clean_cap)
+            bbox = c_draw.textbbox((0, 0), clean_cap, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        tx = margin_pad + (card_w - tw) // 2
+        ty = img_y + inner_h + max(4, (chin_h - th) // 2) - bbox[1]
+        c_draw.text((tx, ty), clean_cap, font=font, fill=COLOR_ESPRESSO_INK)
+
+    combined = Image.alpha_composite(shadow_layer, card_layer)
+    pos_norm = (position or "top_right").strip().lower()
+    eff_angle = (
+        float(angle_deg)
+        if angle_deg is not None
+        else (-3.2 if "right" in pos_norm else 3.2)
+    )
+    rotated = combined.rotate(eff_angle, resample=Image.Resampling.BICUBIC, expand=True)
+
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    rw, rh = rotated.size
+    safe_x = int(round(cw * 0.045))
+    safe_y = int(round(ch * 0.055))
+    if "left" in pos_norm:
+        px = safe_x - margin_pad // 2
+    else:
+        px = cw - rw - safe_x + margin_pad // 2
+    if "bottom" in pos_norm:
+        py = ch - rh - safe_y + margin_pad // 2
+    else:
+        py = safe_y - margin_pad // 2
+
+    px = max(0, min(cw - rw, px))
+    py = max(0, min(ch - rh, py))
+    canvas.alpha_composite(rotated, (px, py))
+    canvas.save(out_p, "PNG")
+    return out_p
+
+
 def render_declarative_overlays(
     overlays_spec: list[dict],
     overlays_dir: Path,
@@ -2785,7 +2926,10 @@ def render_declarative_overlays(
         if ov_kind in ("live_telemetry_hud", "telemetry_hud", "translation_subtitle"):
             continue
         t0, t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
-        ov_pos = (ov.get("position") or ("top_right" if ov_kind == "corner_map" else "bottom_left")).strip().lower()
+        ov_pos = (
+            ov.get("position")
+            or ("top_right" if ov_kind in ("corner_map", "polaroid_popin") else "bottom_left")
+        ).strip().lower()
         if ov_pos in ("bottom_left", "bottom_right") and any(t0 < s_end and t1 > s_start for s_start, s_end in subtitle_windows):
             ov_pos = "top_left"
         if ov_pos in occupied_by_corner:
@@ -3250,7 +3394,12 @@ def render_declarative_overlays(
         out_png_ru = overlays_dir / file_ru
         out_png_es = overlays_dir / file_es
 
-        has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map" or is_animated_mov
+        has_ru_text = (
+            any(k.endswith("_ru") for k in ov.keys())
+            or kind == "corner_map"
+            or (kind == "polaroid_popin" and bool(ov.get("caption_ru")))
+            or is_animated_mov
+        )
         has_es_text = any(k.endswith("_es") for k in ov.keys())
 
         if kind in _V2_SANITIZED_BADGE_KINDS and not is_v3_track:
@@ -3370,6 +3519,49 @@ def render_declarative_overlays(
                         accent_color=accent_col,
                         canvas_size=canvas_size,
                     )
+            elif kind == "polaroid_popin":
+                src_rel = str(ov.get("source_image") or ov.get("photo") or "")
+                cand_paths = []
+                if raw_dir:
+                    cand_paths.extend([raw_dir / src_rel, raw_dir / "archival" / src_rel])
+                cand_paths.extend([overlays_dir.parent / src_rel, overlays_dir / src_rel, Path(src_rel).expanduser()])
+                src_img_p = next((p for p in cand_paths if src_rel and p.exists()), None)
+                if src_img_p is not None:
+                    pop_pos = str(ov.get("position") or "top_right").strip().lower()
+                    pop_ang = float(ov["angle_deg"]) if ov.get("angle_deg") is not None else None
+                    pop_w = float(ov.get("width_ratio", 0.30))
+                    cap_en = str(ov.get("caption") or ov.get("title") or "")
+                    cap_ru = str(ov.get("caption_ru") or ov.get("title_ru") or cap_en)
+                    render_polaroid_popin_card(
+                        src_img_p,
+                        out_png_en,
+                        caption=cap_en,
+                        position=pop_pos,
+                        angle_deg=pop_ang,
+                        width_ratio=pop_w,
+                        canvas_size=canvas_size,
+                    )
+                    if has_ru_text:
+                        render_polaroid_popin_card(
+                            src_img_p,
+                            out_png_ru,
+                            caption=cap_ru,
+                            position=pop_pos,
+                            angle_deg=pop_ang,
+                            width_ratio=pop_w,
+                            canvas_size=canvas_size,
+                        )
+                    if has_es_text:
+                        cap_es = str(ov.get("caption_es") or ov.get("title_es") or cap_en)
+                        render_polaroid_popin_card(
+                            src_img_p,
+                            out_png_es,
+                            caption=cap_es,
+                            position=pop_pos,
+                            angle_deg=pop_ang,
+                            width_ratio=pop_w,
+                            canvas_size=canvas_size,
+                        )
             elif kind == "social_post_flashback":
                 src_rel = str(ov["source_image"])
                 src_img_p = (raw_dir / src_rel) if (raw_dir and (raw_dir / src_rel).exists()) else (overlays_dir.parent / src_rel)

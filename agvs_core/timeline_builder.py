@@ -545,6 +545,64 @@ def sanitize_v1_transitions_for_clean_decode(
     return out
 
 
+DEFAULT_POLAROID_SHUTTER_SFX = "10_Ticks_Clicks/tick_click_01.wav"
+
+
+def ensure_polaroid_popin_shutter_sfx(
+    overlays_spec: list[dict[str, Any]] | None,
+    sfx_cues: list[dict[str, Any]] | None,
+    *,
+    vo_cues: list[dict[str, Any]] | None = None,
+    boosted_dialogs: list[dict[str, Any]] | None = None,
+    cuts_spec: list[dict[str, Any]] | None = None,
+    studio_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Auto-inject a subtle peak-aligned shutter click on `A3` for `polaroid_popin` overlays (skipping active speech)."""
+    out_sfx = [dict(s) for s in (sfx_cues or []) if isinstance(s, dict)]
+    if not overlays_spec:
+        return out_sfx
+
+    root = studio_root or get_studio_root()
+    shutter_file = DEFAULT_POLAROID_SHUTTER_SFX
+    if not (root / "03_Audio_Library" / "02_SFX" / shutter_file).exists():
+        return out_sfx
+
+    # Build speech intervals (`vo_cues` + `boosted_dialogs`) so shutter SFX never fires over human speech (Article VI.2)
+    speech_spans: list[tuple[float, float]] = []
+    for vc in vo_cues or []:
+        if isinstance(vc, dict) and vc.get("start_s") is not None:
+            vst = float(vc["start_s"])
+            speech_spans.append((vst - 0.15, vst + float(vc.get("max_dur_s", 5.0)) + 0.15))
+
+    if cuts_spec and boosted_dialogs:
+        bd_nums = {int(b["cut_num"]) for b in boosted_dialogs if isinstance(b, dict) and b.get("cut_num") is not None}
+        cur_s = 0.0
+        for c in cuts_spec:
+            cdur = float(c.get("dur", 0.0))
+            if int(c.get("cut_num", -1)) in bd_nums:
+                speech_spans.append((cur_s - 0.1, cur_s + cdur + 0.1))
+            cur_s += cdur
+
+    for ov in overlays_spec:
+        if not isinstance(ov, dict) or ov.get("kind") != "polaroid_popin":
+            continue
+        if ov.get("shutter_sfx") is False:
+            continue
+        st_s = round(float(ov.get("start_s", 0.0)), 2)
+        if any(abs(float(s.get("start_s", -99.0)) - st_s) <= 0.40 for s in out_sfx):
+            continue
+        if any(sp0 <= st_s <= sp1 for sp0, sp1 in speech_spans):
+            continue
+        out_sfx.append({
+            "file": str(ov.get("shutter_sfx_file") or shutter_file),
+            "start_s": st_s,
+            "gain_db": float(ov.get("shutter_gain_db", -12.0)),
+            "align_peak": True,
+        })
+    out_sfx.sort(key=lambda s: float(s.get("start_s", 0.0)))
+    return out_sfx
+
+
 def clamp_bgm_tracks_to_duration(
     bgm_tracks_spec: list[dict[str, Any]] | None,
     total_v1_s: float,
@@ -4501,6 +4559,14 @@ def build_project_timeline(
     total_v1_frames = sum(int(round(float(c["dur"]) * 30)) for c in cuts_spec)
     total_dur = round(total_v1_frames / 30.0, 4) if cuts_spec else 0.0
     clamped_bgm_tracks = clamp_bgm_tracks_to_duration(spec.get("bgm_tracks"), total_dur)
+    sfx_cues = ensure_polaroid_popin_shutter_sfx(
+        overlays_spec,
+        sfx_cues,
+        vo_cues=vo_cues,
+        boosted_dialogs=boosted_dialogs,
+        cuts_spec=cuts_spec,
+        studio_root=get_studio_root(),
+    )
 
     prepare_paced_voiceovers(proj_dir, vo_cues)
     if not mux_audio_only and vo_cues:
