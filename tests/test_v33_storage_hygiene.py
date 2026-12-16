@@ -634,3 +634,124 @@ def test_archive_4k_masters_and_magic_movie_purge_raw_with_milestone_protection(
     assert not (raw_dir / "DJI_RAW.MP4").exists()
     assert (masters_root / "2026" / f"{proj_name}.mp4").exists()
 
+
+def test_event_protected_best_of_retention_space_pressure_and_youtube_curation(tmp_path: Path):
+    from agvs_core.storage_hygiene import (
+        analyze_event_youtube_performance,
+        apply_advisory_youtube_unlisting,
+        evaluate_storage_pressure,
+    )
+
+    env = _create_mock_studio(tmp_path)
+    rules = [
+        {"folder": "2026/2026-09-Mallorca", "start_date": "2026-09-24", "end_date": "2026-11-25"},
+        {"folder": "2026/2026-12-Palm_Springs", "start_date": "2026-11-30", "end_date": "2027-01-15"},
+    ]
+
+    # Seed 3 Mallorca prior-season projects + 1 active Palm Springs latest-event project
+    specs = [
+        ("2026-10-02_Mallorca_Sa_Calobra", "vid_calobra", ["vid_calobra", "vid_calobra_ru"], 2400, 95, 14, "public"),
+        ("2026-10-08_Mallorca_Formentor", "vid_formen", ["vid_formen"], 1100, 42, 6, "public"),
+        ("2026-10-12_Mallorca_Flat_Spin", "vid_flat", ["vid_flat"], 75, 0, 0, "public"),
+        ("2026-12-10_Palm_Springs_Canyon", "vid_ps1", ["vid_ps1"], 640, 28, 5, "public"),
+    ]
+    mock_stats: dict[str, dict] = {}
+    for pname, vid0, vids, views, likes, comments, priv in specs:
+        cat_d = env["studio_root"] / "04_Project_Catalog" / "2026" / pname
+        hot_d = env["hot_root"] / "2026" / pname
+        cat_d.mkdir(parents=True)
+        hot_d.mkdir(parents=True)
+        (hot_d / "DJI_0001.MP4").write_bytes(b"4K" * 10000)
+        (cat_d / "Storyboard.md").write_text("# Ride\nflickr_publishing: skip\n", encoding="utf-8")
+        (cat_d / "lightroom_stills_imported.json").write_text(json.dumps({"imported_files": []}), encoding="utf-8")
+        yt_meta = {"published_video_id": vid0, "published_youtube_url": f"https://www.youtube.com/watch?v={vid0}"}
+        if len(vids) > 1:
+            yt_meta["published_video_id_ru"] = vids[1]
+        (cat_d / "youtube_metadata.json").write_text(json.dumps(yt_meta), encoding="utf-8")
+        (cat_d / "project_manifest.json").write_text(
+            json.dumps({"music_swell_opportunities": [{"label": f"{pname}_climb", "dur_s": 42.0}]}),
+            encoding="utf-8",
+        )
+        mock_stats[vid0] = {"views": views, "likes": likes, "comments": comments, "privacy": priv}
+        if len(vids) > 1:
+            mock_stats[vids[1]] = {"views": 900, "likes": 35, "comments": 4, "privacy": priv}
+
+    ps_cat = env["studio_root"] / "04_Project_Catalog" / "2026" / "2026-12-10_Palm_Springs_Canyon"
+    ps_hot = env["hot_root"] / "2026" / "2026-12-10_Palm_Springs_Canyon"
+    mal_cat = env["studio_root"] / "04_Project_Catalog" / "2026" / "2026-10-12_Mallorca_Flat_Spin"
+    mal_hot = env["hot_root"] / "2026" / "2026-10-12_Mallorca_Flat_Spin"
+
+    # 1. Latest major event ('2026/2026-12-Palm_Springs') is strictly protected locally for Best-Of / Director's Cuts!
+    res_latest_purge = purge_published_raw_video(
+        ps_cat,
+        grace_days=0,
+        today=dt.date(2026, 12, 16),
+        raw_media_dir=ps_hot,
+        studio_root=env["studio_root"],
+        trip_rules=rules,
+        confirm_purge=True,
+    )
+    assert res_latest_purge["status"] == "protected_latest_event_for_best_of"
+    assert res_latest_purge["event_id"] == "2026/2026-12-Palm_Springs"
+    assert (ps_hot / "DJI_0001.MP4").exists()
+
+    res_latest_tier = stage_b_tier_hot_to_cold_ssd(
+        ps_cat,
+        tier_after_days=0,
+        today=dt.date(2026, 12, 16),
+        hot_root=env["hot_root"],
+        cold_root=env["cold_root"],
+        studio_root=env["studio_root"],
+        trip_rules=rules,
+    )
+    assert res_latest_tier["status"] == "retained_latest_event_local_for_best_of"
+
+    # 2. Space-pressure gate blocks raw deletion on prior events when Mac SSD has ample room (250 GB >= 120 GB)!
+    res_ample = purge_published_raw_video(
+        mal_cat,
+        grace_days=30,
+        today=dt.date(2026, 12, 16),
+        raw_media_dir=mal_hot,
+        studio_root=env["studio_root"],
+        trip_rules=rules,
+        enforce_space_pressure=True,
+        hot_free_gb=250.0,
+        hot_warn_gb=120.0,
+        confirm_purge=True,
+    )
+    assert res_ample["status"] == "retained_ample_disk_space"
+    assert (mal_hot / "DJI_0001.MP4").exists()
+
+    # Storage pressure advisor recommends nothing when healthy, and recommends offloading Mallorca (not Palm Springs!) when low
+    adv_ok = evaluate_storage_pressure(
+        env["studio_root"],
+        today=dt.date(2026, 12, 16),
+        hot_root=env["hot_root"],
+        cold_root=env["cold_root"],
+        hot_free_gb_override=250.0,
+        cold_free_gb_override=2500.0,
+        trip_rules=rules,
+    )
+    assert adv_ok["recommended_action"] == "none_healthy"
+
+    # 3. YouTube Analytics Best-Of ranking + >=45d low-interest advisory unlist curation
+    perf = analyze_event_youtube_performance(
+        env["studio_root"],
+        event_id="2026/2026-09-Mallorca",
+        today=dt.date(2026, 12, 16),
+        hot_root=env["hot_root"],
+        cold_root=env["cold_root"],
+        trip_rules=rules,
+        stats_by_video_id=mock_stats,
+        unlist_maturity_days=45,
+    )
+    assert perf["ranked_videos"][0]["project_name"] == "2026-10-02_Mallorca_Sa_Calobra"
+    assert "2026-10-02_Mallorca_Sa_Calobra" in perf["best_of_hero_projects"]
+    assert "2026-10-08_Mallorca_Formentor" in perf["best_of_hero_projects"]
+    assert [c["project_name"] for c in perf["advisory_unlist_candidates"]] == ["2026-10-12_Mallorca_Flat_Spin"]
+
+    # Requires explicit `--confirm` before flipping to unlisted
+    blocked_unlist = apply_advisory_youtube_unlisting(perf["advisory_unlist_candidates"], confirm=False)
+    assert blocked_unlist[0]["status"] == "requires_confirm"
+
+

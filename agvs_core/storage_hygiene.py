@@ -485,21 +485,30 @@ def _is_special_milestone_raw_preserved(cat_dir: Path) -> bool:
 def purge_published_raw_video(
     cat_dir: Path | str,
     *,
-    grace_days: int = 14,
+    grace_days: int = 30,
     today: Optional[dt.date] = None,
     raw_media_dir: Optional[Path] = None,
     lrcat_path: Optional[Path] = None,
     studio_root: Optional[Path] = None,
+    protect_latest_event: bool = True,
+    allow_latest_event: bool = False,
+    enforce_space_pressure: bool = False,
+    hot_free_gb: Optional[float] = None,
+    hot_warn_gb: Optional[float] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
     confirm_purge: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Magic-Movie-style post-publish raw footage cleanup directly from `~/Movies/<YEAR>/<project>/`.
+    """Event-aware, space-pressure-gated raw footage cleanup from `~/Movies/<YEAR>/<project>/`.
 
-    Once a routine film is verified live on YouTube + Flickr (or `flickr_publishing: skip`), all keeper
-    `.HEIC`/still originals are verified imported into Lightroom Classic, and `age_days >= grace_days`
-    (default 14 days; `0` for immediate road-trip cleanup), deletes raw `.MP4`/`.MOV`/`DJI_*_D.WAV` rolls
-    without requiring external SSD tiering—unless `Storyboard.md` marks `preserve_raw_archive: true`
-    (special milestone events like reunions/anniversaries).
+    Protects:
+      1. Unpublished films & `preserve_raw_archive: true` milestones.
+      2. The active / most recent major event (`status: "protected_latest_event_for_best_of"`) so all raw
+         4K footage remains available locally for post-trip Director's Cuts and Season Best-Of compilations.
+      3. Analytics maturity (`grace_days`, default 30d) so YouTube view/retention stats accumulate first.
+      4. Disk-space pressure gate (`enforce_space_pressure=True` on CLI): retains raw footage whenever
+         disk free space is healthy (`>= hot_free_space_warn_gb`, default 120 GB), recommending offload
+         of prior events to `/Volumes/Crucial-4T/Movies/` first.
     """
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
@@ -530,6 +539,18 @@ def purge_published_raw_video(
             "dry_run": dry_run,
         }
 
+    if protect_latest_event and not allow_latest_event:
+        proj_ev = resolve_project_event_id(cat_p, proj_date, trip_rules=trip_rules)
+        latest_ev = find_latest_major_event_id(root, today=eff_today, trip_rules=trip_rules)
+        if proj_ev and latest_ev and proj_ev == latest_ev:
+            return {
+                "project_name": cat_p.name,
+                "status": "protected_latest_event_for_best_of",
+                "event_id": proj_ev,
+                "freed_mb": 0.0,
+                "dry_run": dry_run,
+            }
+
     age_days = (eff_today - proj_date).days
     if age_days < grace_days:
         return {
@@ -546,6 +567,24 @@ def purge_published_raw_video(
         if raw_media_dir is not None
         else _resolve_raw_media_dir_for_catalog(cat_p)
     )
+    if enforce_space_pressure:
+        pol = _load_retention_policy()
+        warn_thresh = float(hot_warn_gb if hot_warn_gb is not None else pol["hot_free_space_warn_gb"])
+        measured_free = (
+            float(hot_free_gb)
+            if hot_free_gb is not None
+            else get_volume_free_gb(eff_raw if eff_raw else get_hot_media_dir())
+        )
+        if measured_free is not None and measured_free >= warn_thresh:
+            return {
+                "project_name": cat_p.name,
+                "status": "retained_ample_disk_space",
+                "age_days": age_days,
+                "hot_free_gb": measured_free,
+                "warn_threshold_gb": warn_thresh,
+                "freed_mb": 0.0,
+                "dry_run": dry_run,
+            }
     if not eff_raw or not eff_raw.exists():
         return {
             "project_name": cat_p.name,
@@ -1079,6 +1118,115 @@ def resolve_lightroom_event_folder(
     return eff_pics / year_str / folder_name, []
 
 
+def _load_retention_policy() -> dict[str, Any]:
+    conf = load_config()
+    pol = ((conf.get("storage") or {}).get("retention_policy") or {}) if isinstance(conf, dict) else {}
+    return {
+        "keep_latest_event_local": bool(pol.get("keep_latest_event_local", True)),
+        "min_analytics_maturity_days": int(pol.get("min_analytics_maturity_days", 30)),
+        "unlist_review_maturity_days": int(pol.get("unlist_review_maturity_days", 45)),
+        "hot_free_space_warn_gb": float(pol.get("hot_free_space_warn_gb", 120.0)),
+        "hot_free_space_critical_gb": float(pol.get("hot_free_space_critical_gb", 80.0)),
+        "cold_free_space_warn_gb": float(pol.get("cold_free_space_warn_gb", 350.0)),
+    }
+
+
+def resolve_project_event_id(
+    cat_dir: Path,
+    proj_date: Optional[dt.date] = None,
+    *,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+) -> Optional[str]:
+    """Resolve major multi-day trip/season event ID (e.g. `'2026/2026-09-Mallorca'`, `'2026/2026-12-Palm_Springs'`)."""
+    sb_p = cat_dir / "Storyboard.md"
+    if sb_p.exists():
+        txt = sb_p.read_text(encoding="utf-8", errors="replace")[:3000]
+        m_ev = re.search(r"^\s*(?:event_group|lightroom_event_folder)\s*:\s*([^\n#]+)", txt, re.IGNORECASE | re.MULTILINE)
+        if m_ev:
+            val = m_ev.group(1).strip().strip("\"'/")
+            if val and val.lower() not in {"auto", "none", "null"}:
+                return val
+
+    p_dt = proj_date or parse_project_date(cat_dir)
+    if p_dt is None:
+        return None
+
+    rules = trip_rules
+    if rules is None:
+        conf = load_config()
+        rules = (conf.get("storage") or {}).get("lightroom_trip_folders") or []
+
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        s_raw = str(rule.get("start_date") or "").strip()
+        e_raw = str(rule.get("end_date") or "").strip()
+        f_raw = str(rule.get("folder") or "").strip().strip("/")
+        if not (s_raw and e_raw and f_raw):
+            continue
+        try:
+            if dt.date.fromisoformat(s_raw) <= p_dt <= dt.date.fromisoformat(e_raw):
+                return f_raw
+        except ValueError:
+            continue
+    return None
+
+
+def find_latest_major_event_id(
+    studio_root: Optional[Path] = None,
+    *,
+    today: Optional[dt.date] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+) -> Optional[str]:
+    """Identify the active or most recent major event/season that has started on or before `today`."""
+    eff_today = today or dt.date.today()
+    rules = trip_rules
+    if rules is None:
+        conf = load_config()
+        rules = (conf.get("storage") or {}).get("lightroom_trip_folders") or []
+
+    started_rules: list[tuple[dt.date, dt.date, str]] = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        s_raw = str(rule.get("start_date") or "").strip()
+        e_raw = str(rule.get("end_date") or "").strip()
+        f_raw = str(rule.get("folder") or "").strip().strip("/")
+        if not (s_raw and e_raw and f_raw):
+            continue
+        try:
+            s_dt = dt.date.fromisoformat(s_raw)
+            e_dt = dt.date.fromisoformat(e_raw)
+        except ValueError:
+            continue
+        if s_dt <= eff_today:
+            started_rules.append((s_dt, e_dt, f_raw))
+
+    if not started_rules:
+        return None
+    started_rules.sort(key=lambda x: (x[0], x[1]))
+    return started_rules[-1][2]
+
+
+def get_volume_free_gb(target: Path) -> Optional[float]:
+    """Return available disk space in GiB for `target` (or `None` if `/Volumes/<Drive>` is unmounted)."""
+    p = Path(target).expanduser()
+    parts = p.parts
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+        mount_pt = Path("/") / "Volumes" / parts[2]
+        if not (mount_pt.exists() and mount_pt.is_dir() and os.access(mount_pt, os.R_OK)):
+            return None
+        probe = mount_pt
+    else:
+        probe = p
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+    try:
+        return round(shutil.disk_usage(probe).free / (1024**3), 2)
+    except Exception:
+        return None
+
+
 def _infer_project_lightroom_keywords(
     cat_dir: Path,
     has_gpx: bool,
@@ -1481,9 +1629,12 @@ def stage_b_tier_hot_to_cold_ssd(
     hot_root: Optional[Path] = None,
     cold_root: Optional[Path] = None,
     studio_root: Optional[Path] = None,
+    protect_latest_event: bool = True,
+    allow_latest_event: bool = False,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Migrate published `~/Movies/<YEAR>/<project>/` older than `tier_after_days` to `/Volumes/Crucial-4T/Movies/<YEAR>/`."""
+    """Migrate published `~/Movies/<YEAR>/<project>/` to `/Volumes/Crucial-4T/Movies/<YEAR>/` (preserving latest event locally by default)."""
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
     pub = verify_project_publish_completion(cat_p, studio_root=root)
@@ -1506,6 +1657,19 @@ def stage_b_tier_hot_to_cold_ssd(
             "moved_mb": 0.0,
             "dry_run": dry_run,
         }
+
+    if protect_latest_event and not allow_latest_event:
+        proj_ev = resolve_project_event_id(cat_p, proj_date, trip_rules=trip_rules)
+        latest_ev = find_latest_major_event_id(root, today=eff_today, trip_rules=trip_rules)
+        if proj_ev and latest_ev and proj_ev == latest_ev:
+            return {
+                "project_name": cat_p.name,
+                "stage": "B",
+                "status": "retained_latest_event_local_for_best_of",
+                "event_id": proj_ev,
+                "moved_mb": 0.0,
+                "dry_run": dry_run,
+            }
 
     age_days = (eff_today - proj_date).days
     if age_days < tier_after_days:
@@ -1643,10 +1807,16 @@ def stage_c_sunset_cold_raw_video(
     cold_root: Optional[Path] = None,
     lrcat_path: Optional[Path] = None,
     studio_root: Optional[Path] = None,
+    protect_latest_event: bool = True,
+    allow_latest_event: bool = False,
+    enforce_space_pressure: bool = False,
+    cold_free_gb: Optional[float] = None,
+    cold_warn_gb: Optional[float] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
     confirm_sunset: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Purge `>= 365`-day-old cold raw `.MP4`/`.MOV` camera rolls once YouTube 4K + Lightroom stills are verified."""
+    """Purge `>= 365`-day-old cold raw `.MP4`/`.MOV` camera rolls ONLY when space is needed and YouTube 4K + Lightroom stills are verified."""
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
     pub = verify_project_publish_completion(cat_p, studio_root=root)
@@ -1669,6 +1839,35 @@ def stage_c_sunset_cold_raw_video(
             "freed_mb": 0.0,
             "dry_run": dry_run,
         }
+
+    if protect_latest_event and not allow_latest_event:
+        proj_ev = resolve_project_event_id(cat_p, proj_date, trip_rules=trip_rules)
+        latest_ev = find_latest_major_event_id(root, today=eff_today, trip_rules=trip_rules)
+        if proj_ev and latest_ev and proj_ev == latest_ev:
+            return {
+                "project_name": cat_p.name,
+                "stage": "C",
+                "status": "protected_latest_event_for_best_of",
+                "event_id": proj_ev,
+                "freed_mb": 0.0,
+                "dry_run": dry_run,
+            }
+
+    c_root_probe = (cold_root or get_cold_media_dir()).expanduser().resolve()
+    if enforce_space_pressure:
+        pol = _load_retention_policy()
+        warn_c = float(cold_warn_gb if cold_warn_gb is not None else pol["cold_free_space_warn_gb"])
+        measured_cold_free = float(cold_free_gb) if cold_free_gb is not None else get_volume_free_gb(c_root_probe)
+        if measured_cold_free is not None and measured_cold_free >= warn_c:
+            return {
+                "project_name": cat_p.name,
+                "stage": "C",
+                "status": "retained_ample_cold_disk_space",
+                "cold_free_gb": measured_cold_free,
+                "warn_threshold_gb": warn_c,
+                "freed_mb": 0.0,
+                "dry_run": dry_run,
+            }
 
     age_days = (eff_today - proj_date).days
     if age_days < sunset_after_days:
@@ -1781,13 +1980,365 @@ def _iter_catalog_projects(studio_root: Path, year: Optional[str] = None, projec
     return projects
 
 
+def evaluate_storage_pressure(
+    studio_root: Optional[Path] = None,
+    *,
+    today: Optional[dt.date] = None,
+    hot_root: Optional[Path] = None,
+    cold_root: Optional[Path] = None,
+    hot_free_gb_override: Optional[float] = None,
+    cold_free_gb_override: Optional[float] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Evaluate free space on Mac SSD + external Crucial-4T and produce event-grouped retention recommendations."""
+    root = (studio_root or get_studio_root()).resolve()
+    eff_today = today or dt.date.today()
+    h_root = (hot_root or get_hot_media_dir()).expanduser().resolve()
+    c_root = (cold_root or get_cold_media_dir()).expanduser().resolve()
+    pol = _load_retention_policy()
+
+    hot_free = float(hot_free_gb_override) if hot_free_gb_override is not None else (get_volume_free_gb(h_root) or 0.0)
+    cold_mounted = _is_cold_destination_mounted(c_root) or (cold_free_gb_override is not None)
+    cold_free = (
+        float(cold_free_gb_override)
+        if cold_free_gb_override is not None
+        else (get_volume_free_gb(c_root) if cold_mounted else None)
+    )
+    latest_ev = find_latest_major_event_id(root, today=eff_today, trip_rules=trip_rules)
+
+    latest_event_hot_gb = 0.0
+    latest_event_projects: list[str] = []
+    prior_hot_by_event: dict[str, dict[str, Any]] = {}
+
+    for cat_dir in _iter_catalog_projects(root):
+        p_dt = parse_project_date(cat_dir)
+        ev_id = resolve_project_event_id(cat_dir, p_dt, trip_rules=trip_rules) or f"{cat_dir.parent.name}/standalone"
+        hot_p = h_root / cat_dir.parent.name / cat_dir.name
+        if hot_p.exists() and not hot_p.is_symlink():
+            sz_gb = round(_dir_size_bytes(hot_p) / (1024**3), 2)
+            if sz_gb <= 0.01:
+                continue
+            if latest_ev and ev_id == latest_ev:
+                latest_event_hot_gb = round(latest_event_hot_gb + sz_gb, 2)
+                latest_event_projects.append(cat_dir.name)
+            else:
+                pub = verify_project_publish_completion(cat_dir, studio_root=root)
+                bucket = prior_hot_by_event.setdefault(
+                    ev_id, {"event_id": ev_id, "hot_gb": 0.0, "published_projects": [], "unpublished_projects": []}
+                )
+                bucket["hot_gb"] = round(bucket["hot_gb"] + sz_gb, 2)
+                if pub["ready_to_clean"]:
+                    bucket["published_projects"].append(cat_dir.name)
+                else:
+                    bucket["unpublished_projects"].append(cat_dir.name)
+
+    offloadable = [b for b in prior_hot_by_event.values() if b["published_projects"]]
+    hot_under_pressure = hot_free < pol["hot_free_space_warn_gb"]
+    cold_under_pressure = bool(cold_mounted and cold_free is not None and cold_free < pol["cold_free_space_warn_gb"])
+
+    if not hot_under_pressure and not cold_under_pressure:
+        rec = "none_healthy"
+        cold_note = f" and {cold_free:.1f} GB free on cold SSD" if cold_free is not None else ""
+        msg = (
+            f"HEALTHY — {hot_free:.1f} GB free on Mac SSD (>= {pol['hot_free_space_warn_gb']:.0f} GB){cold_note}; "
+            f"retaining latest event '{latest_ev or 'none'}' ({latest_event_hot_gb:.1f} GB local) and prior events for Best-Of compilations."
+        )
+    elif hot_under_pressure and offloadable:
+        rec = "offload_prior_events_to_cold_ssd"
+        off_gb = round(sum(b["hot_gb"] for b in offloadable), 2)
+        ev_names = ", ".join(b["event_id"] for b in offloadable)
+        msg = (
+            f"MAC SSD LOW ({hot_free:.1f} GB < {pol['hot_free_space_warn_gb']:.0f} GB) — "
+            f"Offload prior published events ({ev_names}: ~{off_gb:.1f} GB) to {c_root} via `agvs-hygiene offload-event` "
+            f"while keeping latest event '{latest_ev}' local."
+        )
+    elif hot_under_pressure:
+        rec = "offload_latest_event_to_cold_ssd"
+        msg = (
+            f"MAC SSD LOW ({hot_free:.1f} GB < {pol['hot_free_space_warn_gb']:.0f} GB) — "
+            f"No prior events remain on internal SSD; consider offloading published rides from '{latest_ev}' to {c_root} "
+            f"via `agvs-hygiene offload-event --include-latest-event`."
+        )
+    else:
+        rec = "suggest_oldest_cold_event_cleanup"
+        msg = (
+            f"COLD SSD LOW ({cold_free:.1f} GB < {pol['cold_free_space_warn_gb']:.0f} GB) — "
+            f"Review oldest already-compiled events on {c_root} via `agvs-hygiene best-of` before running `lifecycle --stage c`."
+        )
+
+    return {
+        "hot_free_gb": hot_free,
+        "hot_warn_gb": pol["hot_free_space_warn_gb"],
+        "hot_under_pressure": hot_under_pressure,
+        "cold_mounted": cold_mounted,
+        "cold_free_gb": cold_free,
+        "cold_warn_gb": pol["cold_free_space_warn_gb"],
+        "cold_under_pressure": cold_under_pressure,
+        "latest_event_id": latest_ev,
+        "latest_event_hot_gb": latest_event_hot_gb,
+        "latest_event_projects": latest_event_projects,
+        "offloadable_prior_events": offloadable,
+        "recommended_action": rec,
+        "advisory_message": msg,
+    }
+
+
+def _extract_project_youtube_ids(cat_dir: Path) -> list[str]:
+    yt_meta_p = cat_dir / "youtube_metadata.json"
+    if not yt_meta_p.exists():
+        return []
+    try:
+        meta = json.loads(yt_meta_p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    ids: list[str] = []
+    for key in ("published_video_id", "published_video_id_en", "published_video_id_ru"):
+        val = str(meta.get(key) or "").strip()
+        if val and val not in ids:
+            ids.append(val)
+    for url_key in ("published_youtube_url", "published_youtube_url_en", "published_youtube_url_ru"):
+        raw_u = str(meta.get(url_key) or "").strip()
+        m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", raw_u)
+        if m and m.group(1) not in ids:
+            ids.append(m.group(1))
+    ed_urls = meta.get("published_edition_urls")
+    if isinstance(ed_urls, dict):
+        for raw_u in ed_urls.values():
+            m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", str(raw_u or ""))
+            if m and m.group(1) not in ids:
+                ids.append(m.group(1))
+    return ids
+
+
+def analyze_event_youtube_performance(
+    studio_root: Optional[Path] = None,
+    *,
+    event_id: Optional[str] = None,
+    year: Optional[str] = None,
+    today: Optional[dt.date] = None,
+    hot_root: Optional[Path] = None,
+    cold_root: Optional[Path] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+    stats_by_video_id: Optional[dict[str, dict[str, Any]]] = None,
+    youtube_service: Any = None,
+    unlist_maturity_days: Optional[int] = None,
+) -> dict[str, Any]:
+    """
+    Rank an event/season's published videos by YouTube engagement (`views + 15*likes + 25*comments`)
+    to select **Season Best-Of Compilation** hero scenes AND surface mature (`>= 45d`) low-interest
+    advisory `unlisted` archive candidates (never auto-unlisting without human confirmation).
+    """
+    root = (studio_root or get_studio_root()).resolve()
+    eff_today = today or dt.date.today()
+    h_root = (hot_root or get_hot_media_dir()).expanduser().resolve()
+    c_root = (cold_root or get_cold_media_dir()).expanduser().resolve()
+    pol = _load_retention_policy()
+    eff_unlist_days = int(unlist_maturity_days if unlist_maturity_days is not None else pol["unlist_review_maturity_days"])
+
+    matched_projects: list[tuple[Path, Optional[dt.date], Optional[str], list[str]]] = []
+    all_vid_ids: list[str] = []
+    for cat_dir in _iter_catalog_projects(root, year=year):
+        p_dt = parse_project_date(cat_dir)
+        ev = resolve_project_event_id(cat_dir, p_dt, trip_rules=trip_rules)
+        if event_id and ev != event_id and (not ev or not ev.endswith(event_id.strip("/"))):
+            continue
+        vids = _extract_project_youtube_ids(cat_dir)
+        if not vids:
+            continue
+        matched_projects.append((cat_dir, p_dt, ev, vids))
+        for v in vids:
+            if v not in all_vid_ids:
+                all_vid_ids.append(v)
+
+    live_stats: dict[str, dict[str, Any]] = dict(stats_by_video_id or {})
+    missing_ids = [v for v in all_vid_ids if v not in live_stats]
+    if missing_ids:
+        yt = youtube_service
+        if yt is None:
+            try:
+                from agvs_core.youtube_pub import get_youtube_service
+
+                yt = get_youtube_service()
+            except Exception:
+                yt = None
+        if yt is not None:
+            for i in range(0, len(missing_ids), 50):
+                batch = missing_ids[i : i + 50]
+                try:
+                    resp = yt.videos().list(part="statistics,status,snippet", id=",".join(batch)).execute()
+                    for item in resp.get("items", []):
+                        st = item.get("statistics") or {}
+                        status_d = item.get("status") or {}
+                        snip = item.get("snippet") or {}
+                        live_stats[item["id"]] = {
+                            "views": int(st.get("viewCount", 0) or 0),
+                            "likes": int(st.get("likeCount", 0) or 0),
+                            "comments": int(st.get("commentCount", 0) or 0),
+                            "privacy": str(status_d.get("privacyStatus") or "unlisted"),
+                            "title": str(snip.get("title") or ""),
+                        }
+                except Exception:
+                    pass
+
+    ranked: list[dict[str, Any]] = []
+    for cat_dir, p_dt, ev, vids in matched_projects:
+        age_d = (eff_today - p_dt).days if p_dt else 0
+        views = sum(int((live_stats.get(v) or {}).get("views", 0)) for v in vids)
+        likes = sum(int((live_stats.get(v) or {}).get("likes", 0)) for v in vids)
+        comments = sum(int((live_stats.get(v) or {}).get("comments", 0)) for v in vids)
+        privacies = {str((live_stats.get(v) or {}).get("privacy") or "unknown") for v in vids}
+        interest_score = round(views + 15.0 * likes + 25.0 * comments, 1)
+        views_per_day = round(views / max(1, age_d), 2)
+
+        hot_p = h_root / cat_dir.parent.name / cat_dir.name
+        cold_p = c_root / cat_dir.parent.name / cat_dir.name
+        has_hot_raw = hot_p.exists() and any(f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS for f in hot_p.glob("*"))
+        has_cold_raw = cold_p.exists() and any(f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS for f in cold_p.glob("*"))
+        raw_loc = "local_hot" if has_hot_raw else ("crucial_cold_ssd" if has_cold_raw else "purged")
+
+        # Harvest top scenic climbs/descents from project_manifest.json for Best-Of compilation assembly
+        swells: list[dict[str, Any]] = []
+        man_p = cat_dir / "project_manifest.json"
+        if man_p.exists():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                swells = list((man.get("music_swell_opportunities") or [])[:3])
+            except Exception:
+                pass
+
+        yt_meta: dict[str, Any] = {}
+        try:
+            yt_meta = json.loads((cat_dir / "youtube_metadata.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        release_tier = str(yt_meta.get("release_tier") or "main_feature").strip().lower()
+
+        ranked.append(
+            {
+                "project_name": cat_dir.name,
+                "event_id": ev,
+                "age_days": age_d,
+                "analytics_mature": age_d >= pol["min_analytics_maturity_days"],
+                "video_ids": vids,
+                "editions_count": len(vids),
+                "privacy_states": sorted(privacies),
+                "release_tier": release_tier,
+                "views": views,
+                "likes": likes,
+                "comments": comments,
+                "views_per_day": views_per_day,
+                "interest_score": interest_score,
+                "raw_footage_location": raw_loc,
+                "best_of_swell_candidates": swells,
+            }
+        )
+
+    ranked.sort(key=lambda r: (r["interest_score"], r["views"]), reverse=True)
+    scores_sorted = sorted(r["interest_score"] for r in ranked if r["release_tier"] != "lab_exercise")
+    median_score = scores_sorted[len(scores_sorted) // 2] if scores_sorted else 0.0
+
+    top_cut_n = max(1, (len(ranked) + 1) // 2) if ranked else 0
+    best_of_heroes = [
+        r["project_name"]
+        for r in ranked[:top_cut_n]
+        if r["raw_footage_location"] in {"local_hot", "crucial_cold_ssd"} and r["interest_score"] > 0
+    ]
+
+    advisory_unlist_candidates: list[dict[str, Any]] = []
+    for r in ranked:
+        is_public = "public" in r["privacy_states"]
+        is_option_b_flagship = r["editions_count"] >= 2
+        if (
+            is_public
+            and not is_option_b_flagship
+            and r["release_tier"] != "lab_exercise"
+            and r["age_days"] >= eff_unlist_days
+            and median_score > 0
+            and r["interest_score"] < 0.35 * median_score
+            and r["likes"] <= 1
+            and r["comments"] == 0
+        ):
+            advisory_unlist_candidates.append(
+                {
+                    "project_name": r["project_name"],
+                    "video_ids": r["video_ids"],
+                    "age_days": r["age_days"],
+                    "views": r["views"],
+                    "interest_score": r["interest_score"],
+                    "median_event_score": median_score,
+                    "reason": (
+                        f"Live {r['age_days']}d (>= {eff_unlist_days}d evergreen buffer) with interest_score "
+                        f"{r['interest_score']} (< 35% of median {median_score:.1f}) and <=1 like / 0 comments. "
+                        f"Candidate to move to 'unlisted' in an Archive playlist (keeps Strava links alive)."
+                    ),
+                }
+            )
+
+    return {
+        "event_filter": event_id,
+        "year_filter": year,
+        "evaluated_count": len(ranked),
+        "min_analytics_maturity_days": pol["min_analytics_maturity_days"],
+        "unlist_review_maturity_days": eff_unlist_days,
+        "median_interest_score": median_score,
+        "best_of_hero_projects": best_of_heroes,
+        "advisory_unlist_candidates": advisory_unlist_candidates,
+        "ranked_videos": ranked,
+    }
+
+
+def apply_advisory_youtube_unlisting(
+    candidates: list[dict[str, Any]],
+    *,
+    youtube_service: Any = None,
+    confirm: bool = False,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Flip human-approved `>= 45d` low-interest candidates from `public` -> `unlisted` (preserving Strava/cross-links)."""
+    out: list[dict[str, Any]] = []
+    if not candidates:
+        return out
+    if not dry_run and not confirm:
+        for cand in candidates:
+            out.append({"project_name": cand["project_name"], "status": "requires_confirm", "video_ids": cand["video_ids"]})
+        return out
+
+    yt = youtube_service
+    if not dry_run and yt is None:
+        from agvs_core.youtube_pub import get_youtube_service
+
+        yt = get_youtube_service()
+
+    for cand in candidates:
+        flipped: list[str] = []
+        if not dry_run and yt is not None:
+            for vid in cand.get("video_ids") or []:
+                resp = yt.videos().list(part="status", id=vid).execute()
+                items = resp.get("items") or []
+                if not items:
+                    continue
+                st_obj = dict(items[0].get("status") or {})
+                if st_obj.get("privacyStatus") == "public":
+                    st_obj["privacyStatus"] = "unlisted"
+                    yt.videos().update(part="status", body={"id": vid, "status": st_obj}).execute()
+                    flipped.append(vid)
+        out.append(
+            {
+                "project_name": cand["project_name"],
+                "status": "dry_run_ready" if dry_run else "flipped_to_unlisted",
+                "flipped_video_ids": cand.get("video_ids", []) if dry_run else flipped,
+            }
+        )
+    return out
+
+
 def audit_studio_storage_hygiene(
     studio_root: Optional[Path] = None,
     *,
     year: Optional[str] = None,
     project: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Scan `04_Project_Catalog/` and report Google Drive recipe-vs-transient MB + Stage A/B/C readiness."""
+    """Scan `04_Project_Catalog/` and report Google Drive recipe-vs-transient MB + space-pressure & event status."""
     root = (studio_root or get_studio_root()).resolve()
     rows: list[dict[str, Any]] = []
     total_recipe_mb = 0.0
@@ -1797,11 +2348,13 @@ def audit_studio_storage_hygiene(
         pub = verify_project_publish_completion(cat_dir, studio_root=root)
         p_date = parse_project_date(cat_dir)
         age_d = (dt.date.today() - p_date).days if p_date else None
+        ev_id = resolve_project_event_id(cat_dir, p_date)
         total_recipe_mb += cls["recipe_mb"]
         total_gdrive_transient_mb += cls["transient_mb"]
         rows.append({
             "project_name": cat_dir.name,
             "year": cat_dir.parent.name,
+            "event_id": ev_id,
             "age_days": age_d,
             "published_ready": pub["ready_to_clean"],
             "recipe_mb": cls["recipe_mb"],
@@ -1809,6 +2362,7 @@ def audit_studio_storage_hygiene(
             "transient_items": [p.name for p in cls["transient_entries"]],
         })
     return {
+        "storage_pressure": evaluate_storage_pressure(root),
         "project_count": len(rows),
         "total_recipe_mb": round(total_recipe_mb, 2),
         "total_gdrive_transient_mb": round(total_gdrive_transient_mb, 2),
@@ -1842,19 +2396,35 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_imp.add_argument("--burst-window-s", type=float, default=2.5, help="Burst deduplication window in seconds (default: 2.5)")
     p_imp.add_argument("--dry-run", action="store_true", help="Preview keeper selection & GPX geotags without importing")
 
-    p_life = sub.add_parser("lifecycle", help="Run Stage A (immediate purge + optional 4K master archive), Stage B (>45d cold SSD tier), and/or Stage C (>365d sunset)")
+    p_life = sub.add_parser("lifecycle", help="Run Stage A (immediate purge + optional 4K master archive), Stage B (>45d cold SSD tier), and/or Stage C (>365d space-pressure sunset)")
     p_life.add_argument("--stage", choices=["a", "b", "c", "all"], default="a", help="Lifecycle stage(s) to execute (default: a)")
     p_life.add_argument("--year", help="Filter by 4-digit year")
     p_life.add_argument("--project", help="Filter by exact project folder name")
     p_life.add_argument("--tier-after-days", type=int, default=45, help="Stage B hot->cold SSD threshold in days (default: 45)")
     p_life.add_argument("--sunset-after-days", type=int, default=365, help="Stage C cold video sunset threshold in days (default: 365)")
+    p_life.add_argument("--allow-latest-event", action="store_true", help="Allow offloading/sunsetting projects inside the latest major event")
+    p_life.add_argument("--force-without-pressure", action="store_true", help="Override Stage C cold-SSD space-pressure threshold")
     p_life.add_argument("--confirm-sunset", action="store_true", help="Explicit confirmation required for Stage C raw video deletion")
     p_life.add_argument("--dry-run", action="store_true", help="Preview freed space without deleting or moving files")
 
-    p_praw = sub.add_parser("purge-raw", help="Magic-Movie-style raw camera footage purge once YT+Flickr+Lightroom stills are verified")
+    p_off = sub.add_parser("offload-event", help="Offload completed prior events/seasons intact to /Volumes/Crucial-4T/Movies/ with automatic .fcproj relinking")
+    p_off.add_argument("--event", help="Specific event ID to offload (e.g. '2026/2026-09-Mallorca'); omit to offload all completed prior events")
+    p_off.add_argument("--include-latest-event", action="store_true", help="Also allow offloading the latest major event to external SSD")
+    p_off.add_argument("--dry-run", action="store_true", help="Preview MB to offload without moving files")
+
+    p_bo = sub.add_parser("best-of", help="Rank an event/season's videos via YouTube stats for Best-Of compilations + advisory >=45d low-interest unlisting")
+    p_bo.add_argument("--event", help="Event/season ID (e.g. '2026/2026-12-Palm_Springs' or '2026/2026-09-Mallorca')")
+    p_bo.add_argument("--year", help="Filter by 4-digit year (e.g. 2026)")
+    p_bo.add_argument("--apply-unlisted", action="store_true", help="Flip >=45d advisory low-interest public videos to unlisted (requires --confirm)")
+    p_bo.add_argument("--confirm", action="store_true", help="Confirm flipping advisory low-interest videos to unlisted")
+    p_bo.add_argument("--dry-run", action="store_true", help="Preview unlisting without calling YouTube update")
+
+    p_praw = sub.add_parser("purge-raw", help="Space-pressure-gated raw camera footage purge (protects latest event & requires >=30d analytics maturity)")
     p_praw.add_argument("--year", help="Filter by 4-digit year")
     p_praw.add_argument("--project", help="Filter by exact project folder name")
-    p_praw.add_argument("--grace-days", type=int, default=14, help="Post-ride grace window in days (default: 14; pass 0 for immediate)")
+    p_praw.add_argument("--grace-days", type=int, default=30, help="YouTube analytics maturity grace window in days (default: 30)")
+    p_praw.add_argument("--allow-latest-event", action="store_true", help="Override latest-event Best-Of protection")
+    p_praw.add_argument("--force-without-pressure", action="store_true", help="Allow purging even when Mac SSD has >= 120 GB free")
     p_praw.add_argument("--confirm", action="store_true", help="Confirm deletion of raw .MP4/.MOV camera rolls")
     p_praw.add_argument("--dry-run", action="store_true", help="Preview reclaimable GB without deleting files")
 
@@ -1863,6 +2433,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "status":
         res = audit_studio_storage_hygiene(root, year=args.year, project=args.project)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.command == "best-of":
+        res = analyze_event_youtube_performance(root, event_id=args.event, year=args.year)
+        if args.apply_unlisted:
+            res["unlist_actions"] = apply_advisory_youtube_unlisting(
+                res["advisory_unlist_candidates"],
+                confirm=args.confirm,
+                dry_run=args.dry_run,
+            )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
@@ -1955,6 +2535,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         cat_p,
                         tier_after_days=args.tier_after_days,
                         studio_root=root,
+                        allow_latest_event=args.allow_latest_event,
                         dry_run=args.dry_run,
                     )
                 )
@@ -1964,10 +2545,27 @@ def main(argv: Optional[list[str]] = None) -> int:
                         cat_p,
                         sunset_after_days=args.sunset_after_days,
                         studio_root=root,
+                        allow_latest_event=args.allow_latest_event,
+                        enforce_space_pressure=(not args.force_without_pressure),
                         confirm_sunset=args.confirm_sunset,
                         dry_run=args.dry_run,
                     )
                 )
+    elif args.command == "offload-event":
+        for cat_p in projects:
+            p_dt = parse_project_date(cat_p)
+            ev = resolve_project_event_id(cat_p, p_dt)
+            if args.event and ev != args.event and (not ev or not ev.endswith(args.event.strip("/"))):
+                continue
+            results.append(
+                stage_b_tier_hot_to_cold_ssd(
+                    cat_p,
+                    tier_after_days=0,
+                    studio_root=root,
+                    allow_latest_event=bool(args.include_latest_event or args.event),
+                    dry_run=args.dry_run,
+                )
+            )
     elif args.command == "purge-raw":
         for cat_p in projects:
             results.append(
@@ -1975,6 +2573,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     cat_p,
                     grace_days=args.grace_days,
                     studio_root=root,
+                    allow_latest_event=args.allow_latest_event,
+                    enforce_space_pressure=(not args.force_without_pressure),
                     confirm_purge=args.confirm,
                     dry_run=args.dry_run,
                 )
