@@ -40,8 +40,10 @@ from agvs_core.config import (
     get_cache_dir,
     get_gemini_api_key,
     get_hot_media_dir,
+    get_project_overlays_dir,
     get_studio_root,
     load_config,
+    resolve_project_scratch_file,
 )
 
 try:
@@ -232,7 +234,7 @@ def _resolve_project_paths(project_dir: Path | str) -> tuple[Path, Path, Path, P
             pass
     if not cand_raw.exists():
         cand_raw = proj_dir
-    overlays_dir = proj_dir / "overlays"
+    overlays_dir = get_project_overlays_dir(proj_dir)
     return proj_dir, cand_raw, overlays_dir, manifest_path
 
 
@@ -678,10 +680,10 @@ def render_qa_review_proxy(
             capture_output=True,
         )
 
-        audio_m4a = proj_dir / f"full_audio_{ed}.m4a"
-        audio_wav = proj_dir / f"full_audio_{ed}.wav"
-        fallback_m4a = proj_dir / "full_audio_en.m4a"
-        fallback_wav = proj_dir / "full_audio_en.wav"
+        audio_m4a = resolve_project_scratch_file(proj_dir, f"full_audio_{ed}.m4a")
+        audio_wav = resolve_project_scratch_file(proj_dir, f"full_audio_{ed}.wav")
+        fallback_m4a = resolve_project_scratch_file(proj_dir, "full_audio_en.m4a")
+        fallback_wav = resolve_project_scratch_file(proj_dir, "full_audio_en.wav")
         chosen_audio = next(
             (p for p in (audio_m4a, audio_wav, fallback_m4a, fallback_wav) if p.exists()),
             None,
@@ -1750,7 +1752,7 @@ def run_deterministic_qa_audit(
                 ))
 
     if run_media_probes:
-        cam_master = proj_dir / "camera_audio_master.wav"
+        cam_master = resolve_project_scratch_file(proj_dir, "camera_audio_master.wav")
         for cn_jump, ts_jump, db_jump in _measure_pcm_boundary_rms_jumps(cam_master, cuts_windows, bd_by_cut):
             defects.append(QADefect(
                 severity="P1",
@@ -3693,9 +3695,10 @@ def apply_qa_patches_to_timeline_spec(
                 if isinstance(bd, dict) and int(bd.get("cut_num", -1)) == target_cnum:
                     bd["dur"] = new_dur
                     bd.pop("filter", None)
-                    stem_p = proj_dir / str(bd.get("stem_file") or "")
+                    stem_p = resolve_project_scratch_file(proj_dir, str(bd.get("stem_file") or ""))
                     if stem_p.exists():
                         stem_p.unlink(missing_ok=True)
+                    (proj_dir / str(bd.get("stem_file") or "")).unlink(missing_ok=True)
             _shift_timeline_events_after(spec, pivot_s, round(new_dur - old_dur, 3))
             applied_actions.append(
                 f"extend_cut_to_silence_valley(cut_num={target_cnum}, old_dur={old_dur:.2f}s -> new_dur={new_dur:.2f}s)"
@@ -3985,9 +3988,10 @@ def apply_qa_patches_to_timeline_spec(
                 if "filter" in bd:
                     bd.pop("filter", None)
                     sanitized_cnt += 1
-                stem_p = proj_dir / str(bd.get("stem_file") or "")
+                stem_p = resolve_project_scratch_file(proj_dir, str(bd.get("stem_file") or ""))
                 if stem_p.exists():
                     stem_p.unlink(missing_ok=True)
+                (proj_dir / str(bd.get("stem_file") or "")).unlink(missing_ok=True)
             if sanitized_cnt or patch.cut_num is not None:
                 applied_actions.append(f"sanitize_wind_dsp(cut_num={patch.cut_num or 'all'})")
 
@@ -4090,6 +4094,7 @@ def apply_qa_patches_to_timeline_spec(
                     removed_bd = True
                     stem_f = str(bd.get("stem_file") or "").strip()
                     if stem_f:
+                        resolve_project_scratch_file(proj_dir, stem_f).unlink(missing_ok=True)
                         (proj_dir / stem_f).unlink(missing_ok=True)
                     continue
                 kept_bds.append(bd)
@@ -4395,7 +4400,7 @@ def _invoke_timeline_rebuild(proj_dir: Path, allow_used_music: bool) -> None:
                     for c in (sp_doc.get("vo_cues") or [])
                     if isinstance(c, dict)
                     and c.get("id") in ed_map
-                    and not (proj_dir / f"voiceover_{ed_lang}_{c['id']}.wav").exists()
+                    and not resolve_project_scratch_file(proj_dir, f"voiceover_{ed_lang}_{c['id']}.wav").exists()
                 ]
                 if missing_filters:
                     from agvs_core.voice_profile import generate_vo_cli_main
@@ -4450,8 +4455,8 @@ def run_autonomous_timeline_qa(
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
         ed = (edition or str(spec.get("primary_language") or "en")).strip().lower()
         fcproj_path = proj_dir / f"{proj_dir.name}.fcproj"
-        audio_m4a = proj_dir / f"full_audio_{ed}.m4a"
-        audio_wav = proj_dir / f"full_audio_{ed}.wav"
+        audio_m4a = resolve_project_scratch_file(proj_dir, f"full_audio_{ed}.m4a")
+        audio_wav = resolve_project_scratch_file(proj_dir, f"full_audio_{ed}.wav")
 
         if rebuild_before_first_audit or not fcproj_path.exists() or not (audio_m4a.exists() or audio_wav.exists()):
             _invoke_timeline_rebuild(proj_dir, allow_used_music=allow_used_music)

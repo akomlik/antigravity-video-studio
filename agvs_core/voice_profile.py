@@ -26,6 +26,7 @@ from agvs_core.config import (
     get_local_secret_voice_cache_file,
     get_studio_root,
     mask_secret,
+    resolve_project_scratch_file,
 )
 
 
@@ -566,11 +567,21 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
                 if only_set and f"{lang}:{seg_key}" not in only_set and lang not in only_set:
                     continue
                 seg_style = str(cue_styles_cfg.get(seg_key) or default_style)
-                tasks.append((seg_text, proj_dir / f"voiceover_{lang}_{seg_key}.wav", lang, seg_style))
+                tasks.append((
+                    seg_text,
+                    resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{seg_key}.wav", for_write=True),
+                    lang,
+                    seg_style,
+                ))
         elif isinstance(val, str):
             if only_set and lang not in only_set:
                 continue
-            tasks.append((val, proj_dir / f"voiceover_{lang}.wav", lang, default_style))
+            tasks.append((
+                val,
+                resolve_project_scratch_file(proj_dir, f"voiceover_{lang}.wav", for_write=True),
+                lang,
+                default_style,
+            ))
 
     for idx, (t_txt, t_wav, t_lang, t_style) in enumerate(tasks, 1):
         if args.skip_existing and t_wav.exists() and t_wav.stat().st_size > 10000:

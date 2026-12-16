@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import find_binary, get_studio_root
+from agvs_core.config import find_binary, get_studio_root, resolve_project_scratch_file
 
 DEFAULT_BGM_RIDING_DB = -17.2
 MAX_BGM_RIDING_LUFS = -15.5
@@ -778,8 +778,10 @@ def prepare_paced_voiceovers(
             cue_key = cue["id"]
             start_s = float(cue["start_s"])
             max_dur = float(cue.get("max_dur_s", 25.0))
-            raw_wav = proj_dir / f"voiceover_{lang}_{cue_key}.wav"
-            paced_wav = proj_dir / f"voiceover_{lang}_{cue_key}_paced.wav"
+            raw_wav = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{cue_key}.wav")
+            paced_wav = resolve_project_scratch_file(
+                proj_dir, f"voiceover_{lang}_{cue_key}_paced.wav", for_write=raw_wav.exists()
+            )
             if raw_wav.exists():
                 pace_and_normalize_vo_cue(raw_wav, paced_wav, max_dur_s=max_dur)
             if paced_wav.exists():
@@ -1756,7 +1758,7 @@ def prepare_boosted_dialog_stems(
         if bd.get("stem_only", False) or not bd.get("source"):
             continue
         src = raw_dir / bd["source"]
-        dst = proj_dir / bd["stem_file"]
+        dst = resolve_project_scratch_file(proj_dir, bd["stem_file"], for_write=True)
         dst.parent.mkdir(parents=True, exist_ok=True)
         src_in = float(bd.get("src_in", 0.0))
         requested_dur = float(bd.get("stem_dur", bd["dur"]))
@@ -1906,7 +1908,7 @@ def build_broadcast_audio_mixes(
         if cut_num in bd_by_cut:
             prev_ambient_post_gain_db = None
             bd = bd_by_cut[cut_num]
-            stem_p = proj_dir / bd["stem_file"]
+            stem_p = resolve_project_scratch_file(proj_dir, bd["stem_file"])
             gain_db = float(bd.get("mix_gain_db", 0.0))
             stem_in = float(bd.get("stem_in", 0.0))
             stem_avail = (
@@ -2012,7 +2014,7 @@ def build_broadcast_audio_mixes(
         curr_t += dur
 
     dur_arg = f"{eff_total_dur:.6f}"
-    cam_stem = proj_dir / "camera_audio_master.wav"
+    cam_stem = resolve_project_scratch_file(proj_dir, "camera_audio_master.wav", for_write=True)
     if input_idx > 0:
         cam_mix_inputs = "".join(cam_labels)
         cam_fc = (
@@ -2037,7 +2039,7 @@ def build_broadcast_audio_mixes(
             capture_output=True,
         )
 
-    sfx_stem = proj_dir / "sfx_master.wav"
+    sfx_stem = resolve_project_scratch_file(proj_dir, "sfx_master.wav", for_write=True)
     valid_sfx = [
         sc
         for sc in sfx_cues
@@ -2099,7 +2101,7 @@ def build_broadcast_audio_mixes(
     eq_prefix = f"{eq_filter}," if eq_filter else ""
 
     # Pre-render continuous (or multi-phase crossfaded) un-ducked BGM bed at riding_gain_db, strictly clamped to eff_total_dur
-    bgm_bed_stem = proj_dir / "bgm_bed_master.wav"
+    bgm_bed_stem = resolve_project_scratch_file(proj_dir, "bgm_bed_master.wav", for_write=True)
     clamped_bgm_specs: list[dict[str, Any]] = []
     if bgm_tracks_spec and len(bgm_tracks_spec) > 1:
         for b_item in bgm_tracks_spec:
@@ -2188,7 +2190,7 @@ def build_broadcast_audio_mixes(
     for lang in languages:
         avail_vo: list[tuple[float, float, Path]] = []
         for cue in vo_cues:
-            p = proj_dir / f"voiceover_{lang}_{cue['id']}_paced.wav"
+            p = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{cue['id']}_paced.wav")
             st_vo = float(cue["start_s"])
             if p.exists() and st_vo < eff_total_dur - 0.02:
                 vo_dur = min(get_audio_duration(p), max(0.02, eff_total_dur - st_vo))
@@ -2249,8 +2251,8 @@ def build_broadcast_audio_mixes(
                 f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
 
-        out_wav = proj_dir / f"full_audio_{lang}.wav"
-        out_m4a = proj_dir / f"full_audio_{lang}.m4a"
+        out_wav = resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.wav", for_write=True)
+        out_m4a = resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.m4a", for_write=True)
         subprocess.run(
             [
                 ffmpeg_bin, "-y",

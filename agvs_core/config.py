@@ -51,14 +51,36 @@ def load_config() -> dict:
 
     defaults = {
         "studio_name": "Antigravity Video Studio",
-        "version": "3.2.0",
+        "version": "3.3.0",
         "storage": {
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
             "cold_media_dir": "/Volumes/Crucial-4T/Movies",
             "archival_pulls_dir": "~/Movies/Archival_Pulls",
             "lightroom_catalog_dir": "~/Pictures/Lightroom",
+            "pictures_import_dir": "~/Pictures",
+            "lightroom_trip_folders": [
+                {
+                    "folder": "2026/2026-09-Mallorca",
+                    "start_date": "2026-09-24",
+                    "end_date": "2026-11-15",
+                    "keywords": ["Spain|Mallorca"],
+                },
+                {
+                    "folder": "2026/2026-12-Palm_Springs",
+                    "start_date": "2026-11-28",
+                    "end_date": "2027-01-15",
+                    "keywords": ["California|Palm Springs"],
+                },
+                {
+                    "folder": "2027/2027-04-Mallorca",
+                    "start_date": "2027-04-01",
+                    "end_date": "2027-06-19",
+                    "keywords": ["Spain|Mallorca"],
+                },
+            ],
             "cache_dir": "~/Movies/Cache_And_Previews",
+            "build_scratch_dir": "~/Movies/Cache_And_Previews/build",
             "exports_dir": "~/Movies/Exports",
             "archival_photos_dir": "/Volumes/Crucial-4T/Pictures",
             "personal_music_dir": "~/Music/iTunes/iTunes Media/Music",
@@ -122,6 +144,112 @@ def get_cache_dir() -> Path:
     p = Path(val).expanduser().resolve()
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def get_build_scratch_root() -> Path:
+    """Root directory outside Google Drive for regenerable build intermediates (`*.wav`, `full_audio_*.m4a`, `overlays/`)."""
+    override = os.environ.get("AGVS_BUILD_SCRATCH_DIR", "").strip()
+    val = override or _STORAGE.get("build_scratch_dir") or str(get_cache_dir() / "build")
+    p = Path(val).expanduser().resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def get_pictures_import_dir() -> Path:
+    """Root directory for importing keeper `.HEIC` / camera still originals into Lightroom Classic (`~/Pictures`)."""
+    override = os.environ.get("AGVS_PICTURES_IMPORT_DIR", "").strip()
+    val = override or _STORAGE.get("pictures_import_dir", "~/Pictures")
+    return Path(val).expanduser().resolve()
+
+
+def is_catalog_project_dir(proj_dir: Union[Path, str], studio_root: Optional[Path] = None) -> bool:
+    """Return True iff `proj_dir` sits inside `<studio_root>/04_Project_Catalog/` (or `AGVS_FORCE_SCRATCH_ROUTING=1`)."""
+    if os.environ.get("AGVS_FORCE_SCRATCH_ROUTING", "").strip() == "1":
+        return True
+    p = Path(proj_dir).expanduser().resolve()
+    root = (studio_root or get_studio_root()).resolve()
+    cat_rel = str(_CATALOGS.get("project_catalog_dir", "04_Project_Catalog")).strip("/")
+    cat_root = (root / cat_rel).resolve()
+    try:
+        p.relative_to(cat_root)
+        return True
+    except ValueError:
+        return False
+
+
+def get_project_build_scratch_dir(
+    proj_dir: Union[Path, str],
+    *,
+    create: bool = True,
+    studio_root: Optional[Path] = None,
+) -> Path:
+    """Return external build scratch directory (`~/Movies/Cache_And_Previews/build/<YEAR>/<project>`) for catalog projects.
+
+    For non-catalog directories (such as synthetic pytest `tmp_path` fixtures outside `04_Project_Catalog/`),
+    returns `proj_dir` unchanged so legacy relative-dir tests remain 100% compatible.
+    """
+    p = Path(proj_dir).expanduser().resolve()
+    if not is_catalog_project_dir(p, studio_root=studio_root):
+        return p
+    year_str = p.parent.name if re.match(r"^\d{4}$", p.parent.name) else "misc"
+    scratch = get_build_scratch_root() / year_str / p.name
+    if create:
+        scratch.mkdir(parents=True, exist_ok=True)
+    return scratch
+
+
+def get_project_overlays_dir(
+    proj_dir: Union[Path, str],
+    *,
+    create: bool = False,
+    studio_root: Optional[Path] = None,
+) -> Path:
+    """Resolve `overlays/` directory in external build scratch, falling back to legacy `proj_dir/overlays` on read if needed."""
+    p = Path(proj_dir).expanduser().resolve()
+    if not is_catalog_project_dir(p, studio_root=studio_root):
+        ov = p / "overlays"
+        if create:
+            ov.mkdir(parents=True, exist_ok=True)
+        return ov
+    scratch_ov = get_project_build_scratch_dir(p, create=create, studio_root=studio_root) / "overlays"
+    legacy_ov = p / "overlays"
+    if create:
+        scratch_ov.mkdir(parents=True, exist_ok=True)
+        return scratch_ov
+    if scratch_ov.exists() and any(scratch_ov.iterdir()):
+        return scratch_ov
+    if legacy_ov.exists():
+        return legacy_ov
+    return scratch_ov
+
+
+def resolve_project_scratch_file(
+    proj_dir: Union[Path, str],
+    rel_name: Union[Path, str],
+    *,
+    for_write: bool = False,
+    studio_root: Optional[Path] = None,
+) -> Path:
+    """Resolve a regenerable build intermediate (`voiceover_*.wav`, `dialog_cut*.wav`, `full_audio_*`, `*_master.wav`).
+
+    Writes strictly to external `build_scratch_dir` for catalog projects while seamlessly falling back to legacy
+    `proj_dir / rel_name` when reading pre-v3.3 projects prior to evacuation.
+    """
+    p = Path(proj_dir).expanduser().resolve()
+    rel = Path(rel_name)
+    if rel.is_absolute():
+        return rel
+    scratch_dir = get_project_build_scratch_dir(p, create=for_write, studio_root=studio_root)
+    cand = scratch_dir / rel
+    if for_write:
+        cand.parent.mkdir(parents=True, exist_ok=True)
+        return cand
+    if cand.exists():
+        return cand
+    legacy = p / rel
+    if legacy.exists():
+        return legacy
+    return cand
 
 
 def get_map_tile_cache_dir() -> Path:

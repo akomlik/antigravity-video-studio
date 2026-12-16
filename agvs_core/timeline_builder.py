@@ -1464,8 +1464,10 @@ def verify_and_align_vo_telemetry_peaks(
         cid = str(cue.get("id", ""))
         durs: list[float] = []
         if proj_dir is not None:
+            from agvs_core.config import resolve_project_scratch_file
+
             for lg in ("en", "ru", "ua", "es"):
-                pw = proj_dir / f"voiceover_{lg}_{cid}_paced.wav"
+                pw = resolve_project_scratch_file(proj_dir, f"voiceover_{lg}_{cid}_paced.wav")
                 if pw.exists() and pw.stat().st_size > 256:
                     try:
                         durs.append(float(get_audio_duration(pw)))
@@ -2084,18 +2086,20 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
                 entries.append((float(lsub["start_s"]), float(lsub["end_s"]), sanitize_caption_text(txt)))
 
         for cue in vo_cues:
+            from agvs_core.config import resolve_project_scratch_file
+
             cue_key = cue["id"]
             start_s = float(cue["start_s"])
             text = (scripts.get(lang) or {}).get(cue_key, "") if isinstance(scripts.get(lang), dict) else ""
-            paced_wav = proj_dir / f"voiceover_{lang}_{cue_key}_paced.wav"
+            paced_wav = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{cue_key}_paced.wav")
             if paced_wav.exists():
                 dur = get_audio_duration(paced_wav)
             else:
                 fb_wav = next(
                     (
-                        proj_dir / f"voiceover_{fb}_{cue_key}_paced.wav"
+                        resolve_project_scratch_file(proj_dir, f"voiceover_{fb}_{cue_key}_paced.wav")
                         for fb in ("en", "ru")
-                        if (proj_dir / f"voiceover_{fb}_{cue_key}_paced.wav").exists()
+                        if resolve_project_scratch_file(proj_dir, f"voiceover_{fb}_{cue_key}_paced.wav").exists()
                     ),
                     None,
                 )
@@ -2494,12 +2498,14 @@ def build_fcproj_document(
             float(bd.get("stem_in", 0.0)) + float(bd["dur"]),
         )
         stem_max_end[sfile] = max(stem_max_end.get(sfile, 0.0), req_end)
+    from agvs_core.config import resolve_project_scratch_file
+
     for bd in boosted_dialogs:
         cnum = int(bd["cut_num"])
         bd_by_cut[cnum] = bd
         sfile = str(bd["stem_file"])
         if sfile not in stem_media_ids:
-            stem_p = proj_dir / sfile
+            stem_p = resolve_project_scratch_file(proj_dir, sfile)
             sdur = dur_fn(stem_p) if stem_p.exists() else stem_max_end[sfile]
             stem_media_ids[sfile] = register_media(
                 stem_p,
@@ -2513,8 +2519,8 @@ def build_fcproj_document(
     vo_alt_ids: dict[str, tuple[int, float]] = {}
     for cue in vo_cues:
         ckey = cue["id"]
-        p_en = proj_dir / f"voiceover_en_{ckey}_paced.wav"
-        p_alt = proj_dir / f"voiceover_{alt_vo_lang}_{ckey}_paced.wav"
+        p_en = resolve_project_scratch_file(proj_dir, f"voiceover_en_{ckey}_paced.wav")
+        p_alt = resolve_project_scratch_file(proj_dir, f"voiceover_{alt_vo_lang}_{ckey}_paced.wav")
         if p_en.exists():
             d_en = dur_fn(p_en)
             vo_en_ids[ckey] = (register_media(p_en, "AudioOnly", dur_s=d_en), d_en)
@@ -2682,7 +2688,7 @@ def build_fcproj_document(
         if cnum in bd_by_cut:
             bd_cfg = bd_by_cut[cnum]
             if bd_cfg.get("duck_bgm", True):
-                stem_file_p = proj_dir / str(bd_cfg["stem_file"])
+                stem_file_p = resolve_project_scratch_file(proj_dir, str(bd_cfg["stem_file"]))
                 if "duck_start_offset_s" in bd_cfg or duration_lookup is not None or not stem_file_p.exists():
                     duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
                     if cut_start_s + duck_off < cut_start_s + dur:
@@ -3951,7 +3957,9 @@ def build_edition_export_plan(
             video_src = master_mp4
         final_out = exports_dir / f"{proj_name}{suffix}.mp4"
         temp_out = final_out.with_suffix(f".tmp_{lang_clean}.mp4") if final_out == video_src else final_out
-        audio_in = proj_dir / f"full_audio_{lang_clean}.m4a"
+        from agvs_core.config import resolve_project_scratch_file
+
+        audio_in = resolve_project_scratch_file(proj_dir, f"full_audio_{lang_clean}.m4a")
 
         cmd = [ffmpeg_bin, "-y", "-i", str(video_src), "-i", str(audio_in)]
         if has_srts:
@@ -4013,8 +4021,10 @@ def execute_edition_exports(
             )
         except Exception:
             pass
+    from agvs_core.config import resolve_project_scratch_file
+
     avail_langs = tuple(
-        lang for lang in ("en", "ua", "ru", "es") if (proj_dir / f"full_audio_{lang}.m4a").exists()
+        lang for lang in ("en", "ua", "ru", "es") if resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.m4a").exists()
     ) or ("en",)
     plan = build_edition_export_plan(
         proj_dir=proj_dir,
@@ -4340,7 +4350,9 @@ def build_project_timeline(
     orig_spec_serialized = json.dumps(spec, sort_keys=True, ensure_ascii=False)
     year_str = proj_dir.parent.name
     raw_dir = get_hot_media_dir() / year_str / proj_dir.name
-    overlays_dir = proj_dir / "overlays"
+    from agvs_core.config import get_project_overlays_dir, resolve_project_scratch_file
+
+    overlays_dir = get_project_overlays_dir(proj_dir, create=True)
     exports_dir = get_exports_dir() / year_str
     fcproj_path = proj_dir / f"{proj_dir.name}.fcproj"
     fcproj_ru_path = proj_dir / f"{proj_dir.name}_RU.fcproj"
@@ -4632,7 +4644,7 @@ def build_project_timeline(
     if not mux_audio_only:
         render_headless_qa_proof_frames(fcproj_path, overlays_spec, cuts_spec)
 
-    has_es_edition = (proj_dir / "full_audio_es.m4a").exists()
+    has_es_edition = resolve_project_scratch_file(proj_dir, "full_audio_es.m4a").exists()
     if has_es_edition:
         build_fcproj_from_spec(
             proj_dir, raw_dir, overlays_dir, fcproj_es_path, bgm_track, total_dur,
