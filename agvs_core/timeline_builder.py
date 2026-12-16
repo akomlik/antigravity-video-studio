@@ -3914,14 +3914,16 @@ _AUDIO_LANG_META: dict[str, tuple[str, str, str]] = {
 
 def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) -> str:
     """
-    Upgrade `localized_4k_render` -> `localized_flickr_1080p` automatically when `publishing_mode`
-    is `option_a` or `en_only` (where `_RU.mp4` is only uploaded to Flickr, which caps files at < 1 GB),
-    unless `force_ru_4k: true` is explicitly set in `timeline_spec.json`.
+    Resolve effective render mode:
+    - Default standard production (`Option A` / routine): Primary 4K (`en`) + Secondary Flickr 1080p (`_RU.mp4`, `< 980 MB`)
+      whenever `<project>_RU.fcproj` exists or `localized_4k_render` was requested without `Option B` 4K RU.
+    - `Option B` (`youtube_editions` includes `ru`, or `force_ru_4k: true`, or `primary_language == "ru"`): Dual 4K (`localized_4k_render`).
     """
     raw_mode = (spec.get("edition_visual_mode") or "universal_4k_remux").strip().lower()
     if raw_mode == "flickr_1080p":
         return "localized_flickr_1080p"
-    if raw_mode != "localized_4k_render" or spec.get("force_ru_4k") or str(spec.get("primary_language") or "").strip().lower() == "ru":
+    prim_lang = str(spec.get("primary_language") or "en").strip().lower()
+    if spec.get("force_ru_4k") or prim_lang == "ru":
         return raw_mode
 
     pub_mode = str(spec.get("publishing_mode") or "").strip().lower()
@@ -3937,9 +3939,14 @@ def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) 
             if m_yted:
                 yt_editions = [x.strip().strip("\"'").lower() for x in m_yted.group(1).split(",") if x.strip()]
 
-    if pub_mode in ("option_a", "en_only"):
-        return "localized_flickr_1080p"
-    if pub_mode == "option_b" and yt_editions and "ru" not in yt_editions:
+    is_option_b_ru_4k = pub_mode == "option_b" and (not yt_editions or "ru" in yt_editions)
+    ru_fcproj_exists = (proj_dir / f"{proj_dir.name}_RU.fcproj").exists()
+
+    if raw_mode == "universal_4k_remux" and ru_fcproj_exists:
+        return "localized_4k_render" if is_option_b_ru_4k else "localized_flickr_1080p"
+    if raw_mode != "localized_4k_render":
+        return raw_mode
+    if not is_option_b_ru_4k:
         return "localized_flickr_1080p"
     return raw_mode
 
@@ -3948,7 +3955,7 @@ def build_edition_export_plan(
     proj_dir: Path,
     exports_dir: Path,
     edition_visual_mode: str = "universal_4k_remux",
-    available_audio_langs: tuple[str, ...] = ("en", "ua", "ru"),
+    available_audio_langs: tuple[str, ...] = ("en", "ru"),
     seq_size: tuple[int, int] = (3840, 2160),
 ) -> dict[str, Any]:
     """
@@ -4077,17 +4084,28 @@ def execute_edition_exports(
 ) -> list[Path]:
     """Execute FilmCraft renders (4K Master + 4K or Flickr-1080p localized) and lossless 0.2s FFmpeg remuxes."""
     spec_p = proj_dir / "timeline_spec.json"
-    if edition_visual_mode == "localized_4k_render" and spec_p.exists():
+    spec_data: dict[str, Any] = {}
+    if spec_p.exists():
         try:
+            spec_data = json.loads(spec_p.read_text(encoding="utf-8"))
             edition_visual_mode = resolve_effective_edition_visual_mode(
-                proj_dir, json.loads(spec_p.read_text(encoding="utf-8"))
+                proj_dir, {**spec_data, "edition_visual_mode": spec_data.get("edition_visual_mode") or edition_visual_mode}
             )
         except Exception:
             pass
     from agvs_core.config import resolve_project_scratch_file
 
+    # Retired UA video/audio edition production by default: only export EN (Primary 4K) + RU (Flickr 1080p / Option B 4K),
+    # plus ES/UA strictly when explicitly opted in via `spec["editions"]` or `--render-es-only`.
+    explicit_editions = {str(x).strip().lower() for x in (spec_data.get("editions") or []) if str(x).strip()}
+    candidate_langs: list[str] = ["en", "ru"]
+    if render_es_only or "es" in explicit_editions:
+        candidate_langs.append("es")
+    if "ua" in explicit_editions:
+        candidate_langs.append("ua")
+
     avail_langs = tuple(
-        lang for lang in ("en", "ua", "ru", "es") if resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.m4a").exists()
+        lang for lang in candidate_langs if resolve_project_scratch_file(proj_dir, f"full_audio_{lang}.m4a").exists()
     ) or ("en",)
     plan = build_edition_export_plan(
         proj_dir=proj_dir,

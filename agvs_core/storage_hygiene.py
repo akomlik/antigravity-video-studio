@@ -2332,6 +2332,174 @@ def apply_advisory_youtube_unlisting(
     return out
 
 
+def scan_event_raw_corpus_for_best_of(
+    studio_root: Optional[Path] = None,
+    *,
+    event_id: Optional[str] = None,
+    year: Optional[str] = None,
+    hot_root: Optional[Path] = None,
+    cold_root: Optional[Path] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """
+    Scan 100% of raw `.MP4`/`.MOV` camera files across ALL folders of an event/season (both hot `~/Movies/`
+    and cold `/Volumes/Crucial-4T/Movies/`, including CrashPlan-restored folders) using the latest AGVS v3.3+
+    detectors—NOT merely recycling daily `Storyboard.md` / `timeline_spec.json` picks!
+
+    Surfaces:
+      - `unreleased_vault_gems`: Raw 4K clips, climbs, fast winding descents, high-power sprints, and
+        multi-camera overlaps that were 0% used (`never_in_daily_cut: True`) in the original daily movie
+        (e.g., scenes dropped for single-day runtime or filmed before newer AGVS capabilities existed).
+    """
+    from agvs_core.ingest_sync import detect_scenic_music_swell_opportunities
+
+    root = (studio_root or get_studio_root()).resolve()
+    h_root = (hot_root or get_hot_media_dir()).expanduser().resolve()
+    c_root = (cold_root or get_cold_media_dir()).expanduser().resolve()
+
+    vault_gems: list[dict[str, Any]] = []
+    project_summaries: list[dict[str, Any]] = []
+    total_raw_clips = 0
+    total_unreleased_clips = 0
+
+    for cat_dir in _iter_catalog_projects(root, year=year):
+        p_dt = parse_project_date(cat_dir)
+        ev = resolve_project_event_id(cat_dir, p_dt, trip_rules=trip_rules)
+        if event_id and ev != event_id and (not ev or not ev.endswith(event_id.strip("/"))):
+            continue
+
+        hot_p = h_root / cat_dir.parent.name / cat_dir.name
+        cold_p = c_root / cat_dir.parent.name / cat_dir.name
+        raw_dir = hot_p if (hot_p.exists() and not hot_p.is_symlink()) else (cold_p if cold_p.exists() else None)
+
+        used_by_file: dict[str, list[tuple[float, float]]] = {}
+        spec_p = cat_dir / "timeline_spec.json"
+        if spec_p.exists():
+            try:
+                sp = json.loads(spec_p.read_text(encoding="utf-8"))
+                for c in sp.get("cuts") or []:
+                    src_f = str(c.get("source") or "").strip()
+                    s_in = float(c.get("src_in", 0.0) or 0.0)
+                    dur = float(c.get("dur", 0.0) or 0.0)
+                    if src_f:
+                        used_by_file.setdefault(src_f, []).append((round(s_in, 2), round(s_in + dur, 2)))
+                for dc in sp.get("dual_cam_composites") or []:
+                    for k_src, k_in in (("source_a", "src_in_a"), ("source_b", "src_in_b")):
+                        sf = str(dc.get(k_src) or "").strip()
+                        si = float(dc.get(k_in, 0.0) or 0.0)
+                        du = float(dc.get("dur", 0.0) or 0.0)
+                        if sf:
+                            used_by_file.setdefault(sf, []).append((round(si, 2), round(si + du, 2)))
+            except Exception:
+                pass
+
+        man_items_by_name: dict[str, dict[str, Any]] = {}
+        man_swells: list[dict[str, Any]] = []
+        man_overlaps: list[dict[str, Any]] = []
+        man_p = cat_dir / "project_manifest.json"
+        if man_p.exists():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                for it in (man.get("media_inventory") or man.get("files") or []):
+                    if isinstance(it, dict) and it.get("filename"):
+                        man_items_by_name[str(it["filename"])] = it
+                man_swells = list(man.get("music_swell_opportunities") or [])
+                man_overlaps = list(man.get("multi_camera_overlaps") or [])
+            except Exception:
+                pass
+
+        if not man_swells and raw_dir is not None and man_items_by_name:
+            gpx_files = sorted(raw_dir.glob("*.gpx")) + sorted(raw_dir.glob("*.GPX"))
+            if gpx_files:
+                try:
+                    gpx_pts = parse_gpx_track(gpx_files[0])
+                    man_swells = detect_scenic_music_swell_opportunities(
+                        list(man_items_by_name.values()),
+                        gpx_pts,
+                        multi_camera_overlaps=man_overlaps,
+                        min_window_s=35.0,
+                        max_results=5,
+                    )
+                except Exception:
+                    pass
+
+        swell_by_clip = {str(sw.get("filename") or sw.get("clip") or ""): sw for sw in man_swells if isinstance(sw, dict)}
+        overlap_clips = {
+            str(ov.get(k) or "")
+            for ov in man_overlaps
+            if isinstance(ov, dict)
+            for k in ("clip_a", "clip_b", "source_a", "source_b")
+        }
+
+        disk_videos: list[Path] = []
+        if raw_dir is not None and raw_dir.exists():
+            disk_videos = [
+                f
+                for f in sorted(raw_dir.iterdir())
+                if f.is_file() and f.suffix.lower() in SUNSET_RAW_VIDEO_EXTS and not f.name.startswith(".")
+            ]
+
+        proj_unreleased = 0
+        for vf in disk_videos:
+            total_raw_clips += 1
+            fn = vf.name
+            used_spans = used_by_file.get(fn, [])
+            it = man_items_by_name.get(fn) or {}
+            ed_meta = it.get("editorial") if isinstance(it.get("editorial"), dict) else {}
+            dur_s = float(it.get("duration_s", ed_meta.get("duration_s", 0.0)) or 0.0)
+            max_mph = float(ed_meta.get("max_speed_mph", it.get("max_speed_mph", 0.0)) or 0.0)
+            max_w = float(ed_meta.get("max_power_w", it.get("max_power_w", 0.0)) or 0.0)
+            sw_hit = swell_by_clip.get(fn)
+            has_multicam = fn in overlap_clips
+
+            if not used_spans:
+                total_unreleased_clips += 1
+                proj_unreleased += 1
+                reasons: list[str] = []
+                if sw_hit:
+                    reasons.append(f"v3.3_scenic_swell:{sw_hit.get('kind', 'scenic')}")
+                if max_mph >= 25.0:
+                    reasons.append(f"fast_descent_or_sprint:{max_mph:.0f}mph")
+                if max_w >= 320.0:
+                    reasons.append(f"power_surge:{max_w:.0f}W")
+                if has_multicam:
+                    reasons.append("180deg_multicam_overlap")
+                if dur_s >= 45.0:
+                    reasons.append(f"continuous_roll:{dur_s:.0f}s")
+                if reasons or not man_items_by_name:
+                    vault_gems.append(
+                        {
+                            "project_name": cat_dir.name,
+                            "filename": fn,
+                            "raw_path": str(vf),
+                            "duration_s": round(dur_s, 1),
+                            "never_in_daily_cut": True,
+                            "max_speed_mph": round(max_mph, 1),
+                            "max_power_w": round(max_w, 0),
+                            "reasons": reasons or ["unreleased_raw_clip"],
+                        }
+                    )
+
+        project_summaries.append(
+            {
+                "project_name": cat_dir.name,
+                "raw_dir": str(raw_dir) if raw_dir else None,
+                "raw_video_count": len(disk_videos),
+                "unreleased_clip_count": proj_unreleased,
+                "retroactive_swell_count": len(man_swells),
+            }
+        )
+
+    return {
+        "event_filter": event_id,
+        "projects_scanned": len(project_summaries),
+        "total_raw_clips": total_raw_clips,
+        "total_unreleased_clips": total_unreleased_clips,
+        "unreleased_vault_gems": vault_gems,
+        "projects": project_summaries,
+    }
+
+
 def audit_studio_storage_hygiene(
     studio_root: Optional[Path] = None,
     *,
@@ -2412,9 +2580,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_off.add_argument("--include-latest-event", action="store_true", help="Also allow offloading the latest major event to external SSD")
     p_off.add_argument("--dry-run", action="store_true", help="Preview MB to offload without moving files")
 
-    p_bo = sub.add_parser("best-of", help="Rank an event/season's videos via YouTube stats for Best-Of compilations + advisory >=45d low-interest unlisting")
+    p_bo = sub.add_parser("best-of", help="Rank an event/season's videos via YouTube stats + re-mine full raw corpus for Best-Of compilations")
     p_bo.add_argument("--event", help="Event/season ID (e.g. '2026/2026-12-Palm_Springs' or '2026/2026-09-Mallorca')")
     p_bo.add_argument("--year", help="Filter by 4-digit year (e.g. 2026)")
+    p_bo.add_argument("--mine-raw", action="store_true", help="Re-scan 100% of raw .MP4/.MOV folders across the event to surface Unreleased Vault Gems excluded from daily cuts")
     p_bo.add_argument("--apply-unlisted", action="store_true", help="Flip >=45d advisory low-interest public videos to unlisted (requires --confirm)")
     p_bo.add_argument("--confirm", action="store_true", help="Confirm flipping advisory low-interest videos to unlisted")
     p_bo.add_argument("--dry-run", action="store_true", help="Preview unlisting without calling YouTube update")
@@ -2437,6 +2606,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     if args.command == "best-of":
         res = analyze_event_youtube_performance(root, event_id=args.event, year=args.year)
+        if args.mine_raw:
+            res["raw_corpus_vault"] = scan_event_raw_corpus_for_best_of(root, event_id=args.event, year=args.year)
         if args.apply_unlisted:
             res["unlist_actions"] = apply_advisory_youtube_unlisting(
                 res["advisory_unlist_candidates"],

@@ -879,7 +879,7 @@ def resolve_sfx_start_s(
 def prepare_paced_voiceovers(
     proj_dir: Path,
     vo_cues: list[dict[str, Any]],
-    languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
+    languages: tuple[str, ...] = ("en", "ru"),
 ) -> dict[str, list[tuple[str, float, float, Path]]]:
     """
     Normalize and trim synthesized voiceover stems for each available language without double-dereverb or atempo stretching,
@@ -1975,7 +1975,7 @@ def build_broadcast_audio_mixes(
     vo_cues: list[dict[str, Any]],
     bgm_tracks_spec: list[dict[str, Any]] | None = None,
     live_subtitles: list[dict[str, Any]] | None = None,
-    languages: tuple[str, ...] = ("en", "ua", "ru", "es"),
+    languages: tuple[str, ...] = ("en", "ru"),
     bgm_in_s: float = 0.0,
     bgm_duck_db: float | None = None,
     total_v1_dur_s: float | None = None,

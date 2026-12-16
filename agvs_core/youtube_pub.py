@@ -1858,7 +1858,7 @@ def upload_option_b_multilingual(
     cat_id = meta.get("category_id", "17")
     srt_files = meta.get("srt_files", {})
     locs = meta.get("localizations", {})
-    allowed_editions = {str(x).strip().lower() for x in (meta.get("youtube_editions") or ("ua", "ru", "es"))}
+    allowed_editions = {str(x).strip().lower() for x in (meta.get("youtube_editions") or ("ru",))}
 
     base_stem = re.sub(r"_(RU|UA|ES)$", "", primary_mp4.stem, flags=re.IGNORECASE)
     prim_lang = (meta.get("default_language") or meta.get("primary_language") or "en").strip().lower()

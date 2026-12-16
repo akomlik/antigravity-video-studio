@@ -755,3 +755,67 @@ def test_event_protected_best_of_retention_space_pressure_and_youtube_curation(t
     assert blocked_unlist[0]["status"] == "requires_confirm"
 
 
+def test_retired_ua_export_default_and_full_event_raw_vault_remining(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from agvs_core.storage_hygiene import scan_event_raw_corpus_for_best_of
+    from agvs_core.timeline_builder import build_edition_export_plan, resolve_effective_edition_visual_mode
+
+    env = _create_mock_studio(tmp_path)
+    proj_name = "2026-10-08_Mallorca_Formentor"
+    cat_d = env["studio_root"] / "04_Project_Catalog" / "2026" / proj_name
+    cold_d = env["cold_root"] / "2026" / proj_name
+    cat_d.mkdir(parents=True)
+    cold_d.mkdir(parents=True)
+
+    # 1. Even when `_RU.fcproj` exists and `edition_visual_mode` is default, routine Option A resolves to
+    #    Primary 4K + Secondary 1080p Flickr (`localized_flickr_1080p`), and default export plan excludes UA!
+    (cat_d / f"{proj_name}.fcproj").write_text("{}", encoding="utf-8")
+    (cat_d / f"{proj_name}_RU.fcproj").write_text("{}", encoding="utf-8")
+    (cat_d / "Storyboard.md").write_text("publishing_mode: option_a\n", encoding="utf-8")
+
+    eff_mode = resolve_effective_edition_visual_mode(cat_d, {"primary_language": "en"})
+    assert eff_mode == "localized_flickr_1080p"
+
+    plan = build_edition_export_plan(proj_dir=cat_d, exports_dir=env["exports_root"] / "2026", edition_visual_mode=eff_mode)
+    assert [r["edition"] for r in plan["filmcraft_renders"]] == ["en", "ru"]
+    assert plan["filmcraft_renders"][0]["resolution"] == (3840, 2160)
+    assert plan["filmcraft_renders"][1]["resolution"] == (1920, 1080)
+    assert [r["edition"] for r in plan["ffmpeg_remuxes"]] == ["en", "ru"]
+
+    # 2. Full-Event Raw Corpus Re-Mining finds raw clips excluded from daily `timeline_spec.json` (`unreleased_vault_gems`)
+    (cold_d / "DJI_USED.MP4").write_bytes(b"4K" * 100)
+    (cold_d / "DJI_DROPPED_DESCENT.MP4").write_bytes(b"4K" * 100)
+    (cat_d / "timeline_spec.json").write_text(
+        json.dumps({"cuts": [{"cut_num": 1, "source": "DJI_USED.MP4", "src_in": 4.0, "dur": 12.0}]}),
+        encoding="utf-8",
+    )
+    (cat_d / "project_manifest.json").write_text(
+        json.dumps(
+            {
+                "media_inventory": [
+                    {"filename": "DJI_USED.MP4", "duration_s": 60.0, "editorial": {"max_speed_mph": 18.0}},
+                    {"filename": "DJI_DROPPED_DESCENT.MP4", "duration_s": 95.0, "editorial": {"max_speed_mph": 34.5, "max_power_w": 410}},
+                ],
+                "music_swell_opportunities": [{"filename": "DJI_DROPPED_DESCENT.MP4", "kind": "dynamic_descent"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rules = [{"folder": "2026/2026-09-Mallorca", "start_date": "2026-09-24", "end_date": "2026-11-25"}]
+    vault = scan_event_raw_corpus_for_best_of(
+        env["studio_root"],
+        event_id="2026/2026-09-Mallorca",
+        hot_root=env["hot_root"],
+        cold_root=env["cold_root"],
+        trip_rules=rules,
+    )
+    assert vault["total_raw_clips"] == 2
+    assert vault["total_unreleased_clips"] == 1
+    assert len(vault["unreleased_vault_gems"]) == 1
+    gem = vault["unreleased_vault_gems"][0]
+    assert gem["filename"] == "DJI_DROPPED_DESCENT.MP4"
+    assert gem["never_in_daily_cut"] is True
+    assert "v3.3_scenic_swell:dynamic_descent" in gem["reasons"]
+
+
+

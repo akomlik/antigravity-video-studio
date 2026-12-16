@@ -1,6 +1,6 @@
 ---
 name: build-timeline
-description: Interactive & one-command 4K timeline builder (AGVS v3.2 / agvs_core). Presents an in-chat clickable alignment card (Primary Language, Music Selection with 10s audio preview, Publishing Mode), writes choices to Storyboard.md automatically, downloads linked YouTube flashbacks, renders GPX corner maps & telemetry HUD, generates standard Google Gemini TTS voice-over (EN/UA/RU), builds the 4-track broadcast audio mix & .fcproj, runs the Autonomous Closed-Loop Multimodal QA Critic (run_autonomous_timeline_qa up to 3 self-healing passes until P0=0 & P1=0 with qa_audit_report.md saved) BEFORE pausing for human review, exports clean 4K MP4, and generates composite thumbnail, metadata & facebook_promo.md.
+description: Interactive & one-command 4K timeline builder (AGVS v3.3 / agvs_core). Presents an in-chat clickable alignment card (Primary Language, Music Selection with 10s audio preview, Publishing Mode), writes choices to Storyboard.md automatically, downloads linked YouTube flashbacks, renders GPX corner maps & telemetry HUD, generates Google Gemini TTS voice-over (EN + RU only; UA voiced/video edition production is retired), builds the 4-track broadcast audio mix & .fcproj, runs the Autonomous Closed-Loop Multimodal QA Critic (run_autonomous_timeline_qa up to 3 self-healing passes until P0=0 & P1=0 with qa_audit_report.md saved) BEFORE pausing for human review, exports Primary 4K MP4 + Flickr 1080p _RU.mp4 (or Dual 4K for Option B), and generates composite thumbnail, metadata & facebook_promo.md.
 ---
 
 # Stage 1: Interactive & Unified Timeline Assembly (`/build-timeline`)
@@ -35,9 +35,9 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
    - Options:
      - `(Recommended) Match spoken in clips (<Detected Language>)`
      - `English (for US cycling channel / SJBC teammates)`
-     - `Ukrainian`
      - `Russian`
      - `No Voice-Over (Music + live ambient audio only)`
+     *(Note: Ukrainian `UA` voiced/video edition production is retired—synthesize only `EN` + `RU` TTS stems and export only Primary `4K` + Secondary `1080p` Flickr `_RU.mp4` for `Option A`, or Dual `4K` `EN` + `RU` for `Option B`.)*
 
 2. **Question 2: Background Music Selection (with Speaker Preview)**
    - Present the top 2 curated royalty-free tracks from `03_Audio_Library/01_Curated_BGM/` matching the project genre & BPM, plus direct access to Alexander's 2,736-track local Mac iMusic library (`personal_music/...`).
