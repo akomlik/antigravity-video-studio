@@ -1574,7 +1574,8 @@ def test_demote_a1_dialog_effort_mismatch_and_orphan_utterance_transmutation(tmp
     spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
 
     prompt_txt = _build_cold_eyes_critic_prompt(proj_dir.name, "en", [], spec)
-    assert "CHECK ALL 10 CATEGORIES" in prompt_txt
+    assert "CHECK ALL 11 CATEGORIES" in prompt_txt
+    assert "nonsensical_or_meta_card_copy" in prompt_txt
     assert "strained_or_windy_a1_effort_mismatch" in prompt_txt
     assert "orphan_out_of_context_utterance" in prompt_txt
     assert "demote_a1_dialog" in prompt_txt
@@ -1634,6 +1635,83 @@ def test_demote_a1_dialog_effort_mismatch_and_orphan_utterance_transmutation(tmp
     ns_doc = json.loads((proj_dir / "narration_scripts.json").read_text(encoding="utf-8"))
     assert "30 mph" in ns_doc["en"]["qa_vo_cut02"]
     assert "29.2" not in ns_doc["en"]["qa_vo_cut02"]
+
+
+def test_card_semantic_sanity_blocks_ultra_wide_descent_and_heals_cleanly(tmp_path: Path):
+    from agvs_core.qa_critic import sanitize_card_semantic_copy
+
+    # 1. Category-error camera modifiers on geography ("ULTRA-WIDE DESCENT") & rig jargon ("Natural Road-Bike Lean")
+    assert sanitize_card_semantic_copy("ANDREAS CANYON · ULTRA-WIDE DESCENT") == "ANDREAS CANYON · DESCENT"
+    assert (
+        sanitize_card_semantic_copy("Seven Sweeping Canyon Curves · Natural Road-Bike Lean")
+        == "Seven Sweeping Canyon Curves"
+    )
+    assert sanitize_card_semantic_copy("АНДРЕАС-КАНЬОН · УЛЬТРАШИРОКИЙ СПУСК") == "АНДРЕАС-КАНЬОН · СПУСК"
+    assert (
+        sanitize_card_semantic_copy("Five-Minute Granite Switchback Ascent · Pure Canyon Music")
+        == "Five-Minute Granite Switchback Ascent"
+    )
+
+    # 2. On `release_tier == "lab_exercise"`, explicit camera-mode cards ("ACTION 5 PRO · ULTRA-WIDE FOV") ARE allowed,
+    #    while category-error geography ("ULTRA-WIDE DESCENT") is STILL stripped!
+    assert (
+        sanitize_card_semantic_copy("ACTION 5 PRO · ULTRA-WIDE FOV", is_lab_exercise=True)
+        == "ACTION 5 PRO · ULTRA-WIDE FOV"
+    )
+    assert sanitize_card_semantic_copy("ULTRA-WIDE DESCENT", is_lab_exercise=True) == "DESCENT"
+
+    # 3. End-to-end deterministic audit (`P1` `nonsensical_or_meta_card_copy`) + `sanitize_card_semantics` self-heal
+    proj_dir = tmp_path / "2026-12-10_Semantic_Card_Audit"
+    overlays_dir = proj_dir / "overlays"
+    overlays_dir.mkdir(parents=True)
+    stale_png = overlays_dir / "badge_andreas_fast_descent.png"
+    stale_png.write_bytes(b"OLD_PNG")
+
+    spec_path = proj_dir / "timeline_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "project_name": proj_dir.name,
+                "release_tier": "main_feature",
+                "cuts": [{"cut_num": 1, "source": "DJI_001.MP4", "src_in": 2.0, "dur": 12.0}],
+                "overlays": [
+                    {
+                        "kind": "character_badge",
+                        "file": "badge_andreas_fast_descent.png",
+                        "start_s": 2.0,
+                        "dur_s": 5.0,
+                        "title": "ANDREAS CANYON · ULTRA-WIDE DESCENT",
+                        "subtitle": "Seven Sweeping Canyon Curves · Natural Road-Bike Lean",
+                        "title_ru": "АНДРЕАС-КАНЬОН · УЛЬТРАШИРОКИЙ СПУСК",
+                        "subtitle_ru": "Семь стремительных виражей каньона · Живой наклон шоссейника",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    defects = run_deterministic_qa_audit(proj_dir, run_media_probes=False)
+    sem_defects = [d for d in defects if d.defect_type == "nonsensical_or_meta_card_copy"]
+    assert len(sem_defects) == 1
+    assert sem_defects[0].severity == "P1"
+
+    heal_res = apply_qa_patches_to_timeline_spec(spec_path, sem_defects)
+    assert heal_res["spec_mutated"] is True
+    assert not stale_png.exists()
+
+    healed = json.loads(spec_path.read_text(encoding="utf-8"))
+    ov0 = healed["overlays"][0]
+    assert ov0["title"] == "ANDREAS CANYON · DESCENT"
+    assert ov0["subtitle"] == "Seven Sweeping Canyon Curves"
+    assert ov0["title_ru"] == "АНДРЕАС-КАНЬОН · СПУСК"
+    assert ov0["subtitle_ru"] == "Семь стремительных виражей каньона"
+
+    post_defects = [
+        d for d in run_deterministic_qa_audit(proj_dir, run_media_probes=False) if d.defect_type == "nonsensical_or_meta_card_copy"
+    ]
+    assert post_defects == []
+
 
 
 

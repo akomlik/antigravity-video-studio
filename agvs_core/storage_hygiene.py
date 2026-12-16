@@ -1243,7 +1243,107 @@ def discover_keeper_stills(
     }
 
 
-def _query_lrcat_existing_filenames(lrcat_path: Optional[Path]) -> set[str]:
+LIGHTROOM_IMPORTED_STILLS_LEDGER_REL = Path("00_Archive_Indexes") / "lightroom_imported_stills_ledger.json"
+
+
+def _resolve_ledger_studio_root_for_cat(cat_dir: Path, explicit_studio_root: Optional[Path] = None) -> Optional[Path]:
+    """Resolve `studio_root` for `cat_dir` only when `cat_dir` actually lives inside an AGVS studio tree."""
+    if explicit_studio_root is not None:
+        return Path(explicit_studio_root).expanduser().resolve()
+    # Walk upward from `cat_dir` looking for `04_Project_Catalog` so `tmp_path` unit tests stay isolated from real studio ledgers
+    cur = cat_dir.expanduser().resolve()
+    for anc in (cur, *cur.parents):
+        if anc.name == "04_Project_Catalog":
+            return anc.parent
+    return None
+
+
+def build_still_tombstone_keys(
+    project_name: str,
+    dest_dir: Optional[Path],
+    filename: str,
+    size_bytes: Optional[int] = None,
+) -> list[str]:
+    """Build collision-safe tombstone keys so culled `.HEIC`s never resurrect while future-year iPhone counter wraparounds still import."""
+    fn_low = filename.strip().lower()
+    keys = [f"proj:{project_name.strip().lower()}/{fn_low}"]
+    if dest_dir is not None:
+        keys.append(f"dest:{dest_dir.parent.name.lower()}/{dest_dir.name.lower()}/{fn_low}")
+    if size_bytes is not None and int(size_bytes) > 0:
+        keys.append(f"sig:{fn_low}:{int(size_bytes)}")
+    return keys
+
+
+def load_lightroom_imported_stills_ledger(studio_root: Optional[Path] = None) -> set[str]:
+    """Load permanent tombstone keys of stills previously imported/reviewed in Lightroom Classic."""
+    if studio_root is None:
+        return set()
+    p = Path(studio_root).expanduser().resolve() / LIGHTROOM_IMPORTED_STILLS_LEDGER_REL
+    if not p.exists():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {str(k) for k in (data.get("tombstone_keys") or []) if str(k)}
+    except Exception:
+        return set()
+
+
+def record_lightroom_imported_stills_ledger(
+    new_keys: set[str] | list[str],
+    *,
+    studio_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Persistently record imported/offered still keys so user-rejected & deleted stills are never re-imported."""
+    if studio_root is None or not new_keys:
+        return None
+    root_p = Path(studio_root).expanduser().resolve()
+    ledger_p = root_p / LIGHTROOM_IMPORTED_STILLS_LEDGER_REL
+    from agvs_core.concurrency import acquire_resource
+
+    with acquire_resource("archive_ledger", operation="record-lr-stills-tombstone"):
+        ledger_p.parent.mkdir(parents=True, exist_ok=True)
+        existing_data: dict[str, Any] = {}
+        if ledger_p.exists():
+            try:
+                existing_data = json.loads(ledger_p.read_text(encoding="utf-8"))
+            except Exception:
+                existing_data = {}
+        merged = set(str(k) for k in (existing_data.get("tombstone_keys") or []) if str(k))
+        merged.update(str(k) for k in new_keys if str(k))
+        payload = {
+            "schema_version": "v3.3",
+            "updated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "total_keys": len(merged),
+            "tombstone_keys": sorted(merged),
+        }
+        ledger_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return ledger_p
+
+
+def _load_project_receipt_reviewed_filenames(cat_dir: Path) -> set[str]:
+    """Return lowercased filenames & stems previously recorded in `cat_dir / lightroom_stills_imported.json`."""
+    rec_p = cat_dir / "lightroom_stills_imported.json"
+    if not rec_p.exists():
+        return set()
+    seen: set[str] = set()
+    try:
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        for field in ("imported_files", "already_in_catalog", "previously_reviewed_or_culled"):
+            for fn in rec.get(field) or []:
+                s = str(fn).strip().lower()
+                if s:
+                    seen.add(s)
+                    seen.add(Path(s).stem.lower())
+    except Exception:
+        pass
+    return seen
+
+
+def _query_lrcat_existing_filenames(
+    lrcat_path: Optional[Path],
+    *,
+    year_filter: Optional[str] = None,
+) -> set[str]:
     """Read-only SQLite lookup of lowercased `(baseName + '.' + extension)` and `baseName` stems already cataloged in `.lrcat`."""
     existing: set[str] = set()
     if not lrcat_path or not lrcat_path.exists():
@@ -1252,7 +1352,22 @@ def _query_lrcat_existing_filenames(lrcat_path: Optional[Path]) -> set[str]:
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=3.0)
         try:
-            rows = conn.execute("SELECT baseName, extension FROM AgLibraryFile").fetchall()
+            rows: list[Any] = []
+            if year_filter:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT fi.baseName, fi.extension
+                        FROM AgLibraryFile fi
+                        JOIN AgLibraryFolder f ON fi.folder = f.id_local
+                        WHERE f.pathFromRoot LIKE ?
+                        """,
+                        (f"%{year_filter}/%",),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = conn.execute("SELECT baseName, extension FROM AgLibraryFile").fetchall()
+            else:
+                rows = conn.execute("SELECT baseName, extension FROM AgLibraryFile").fetchall()
             for base, ext in rows:
                 if base:
                     b_low = str(base).lower()
@@ -1625,6 +1740,8 @@ def import_project_keeper_stills_to_lightroom(
     movie_used_color_label: Optional[str] = "green",
     flag_featured_picks: bool = False,
     open_lightroom_for_review: bool = False,
+    force_reimport: bool = False,
+    studio_root: Optional[Path] = None,
     burst_window_s: float = 2.5,
     keywords: Optional[list[str]] = None,
     mcp_caller: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
@@ -1699,18 +1816,32 @@ def import_project_keeper_stills_to_lightroom(
     existing_in_lr = (
         existing_catalog_names
         if existing_catalog_names is not None
-        else _query_lrcat_existing_filenames(eff_lrcat)
+        else _query_lrcat_existing_filenames(eff_lrcat, year_filter=f"{proj_date.year:04d}")
     )
+    eff_studio_root = _resolve_ledger_studio_root_for_cat(cat_p, studio_root)
+    tombstone_keys = set() if force_reimport else load_lightroom_imported_stills_ledger(eff_studio_root)
+    prior_receipt_seen = set() if force_reimport else _load_project_receipt_reviewed_filenames(cat_p)
 
     to_import: list[dict[str, Any]] = []
     already_cataloged: list[str] = []
+    previously_reviewed_or_culled: list[str] = []
+    new_tombstone_keys: set[str] = set()
     for k in keepers:
-        if k["filename"].lower() in existing_in_lr or k["stem"] in existing_in_lr:
+        fn_low = k["filename"].lower()
+        k_tkeys = build_still_tombstone_keys(cat_p.name, dest_dir, k["filename"], k.get("size_bytes"))
+        new_tombstone_keys.update(k_tkeys)
+        if fn_low in existing_in_lr or k["stem"] in existing_in_lr:
             already_cataloged.append(k["filename"])
+        elif (not force_reimport) and (
+            fn_low in prior_receipt_seen
+            or k["stem"] in prior_receipt_seen
+            or any(tk in tombstone_keys for tk in k_tkeys)
+        ):
+            previously_reviewed_or_culled.append(k["filename"])
         else:
             to_import.append(k)
             if existing_catalog_names is not None and not dry_run:
-                existing_catalog_names.add(k["filename"].lower())
+                existing_catalog_names.add(fn_low)
                 existing_catalog_names.add(k["stem"])
 
     has_gpx = any(eff_raw.glob("*.gpx"))
@@ -1861,6 +1992,7 @@ def import_project_keeper_stills_to_lightroom(
         "color_labeled_movie_files": color_labeled_movie_files,
         "flagged_pick_files": flagged_pick_files,
         "already_in_catalog": already_cataloged,
+        "previously_reviewed_or_culled": previously_reviewed_or_culled,
         "geotagged_files": geotagged_files if not dry_run else [k["filename"] for k in to_import if k["lat"] is not None],
         "keywords_applied": eff_keywords,
         "skipped_rover": disc["skipped_rover"],
@@ -1870,13 +2002,15 @@ def import_project_keeper_stills_to_lightroom(
         "skipped_bursts": disc["skipped_bursts"],
         "review_prompt": (
             f"Ready for review in Lightroom Classic -> '{review_collection_used or 'Previous Import'}' "
-            f"({dest_dir.name}): drop rejects (X), apply 16:9 crops (R), and adjust individual images."
+            f"({dest_dir.name}): press Cmd+Opt+Shift+Delete to delete junk directly from Catalog & Disk without leaving the collection, "
+            f"apply 16:9 crops (R), and adjust individual images (culled stills are tombstoned and never re-imported)."
         ),
     }
     if not dry_run and cat_p.exists():
         (cat_p / "lightroom_stills_imported.json").write_text(
             json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
+        record_lightroom_imported_stills_ledger(new_tombstone_keys, studio_root=eff_studio_root)
 
     return {
         "status": "imported" if (not dry_run and imported_files) else ("already_imported" if not to_import else "dry_run_ready"),
@@ -2148,10 +2282,20 @@ def _verify_keeper_stills_archived_in_lr(
     if receipt_p.exists():
         try:
             rec = json.loads(receipt_p.read_text(encoding="utf-8"))
-            for fn in (rec.get("imported_files") or []) + (rec.get("already_in_catalog") or []):
+            for fn in (
+                (rec.get("imported_files") or [])
+                + (rec.get("already_in_catalog") or [])
+                + (rec.get("previously_reviewed_or_culled") or [])
+            ):
                 archived_names.add(str(fn).lower())
         except Exception:
             pass
+
+    eff_studio_root = _resolve_ledger_studio_root_for_cat(cat_dir)
+    tombstones = load_lightroom_imported_stills_ledger(eff_studio_root)
+    for k in keepers:
+        if any(tk in tombstones for tk in build_still_tombstone_keys(cat_dir.name, None, k["filename"], k.get("size_bytes"))):
+            archived_names.add(k["filename"].lower())
 
     eff_lrcat = Path(lrcat_path).expanduser().resolve() if lrcat_path else None
     if eff_lrcat is None:
@@ -2927,6 +3071,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_imp.add_argument("--event-folder", help="Explicit event/trip subfolder (e.g. '2026/2026-12-Palm_Springs')")
     p_imp.add_argument("--collection", help="Optional additional Lightroom collection name")
     p_imp.add_argument("--open-lr", action="store_true", help="Bring Adobe Lightroom Classic to the foreground for manual cull & 16:9 crop review")
+    p_imp.add_argument("--force-reimport", action="store_true", help="Bypass tombstone ledger to re-import stills previously culled/deleted from Lightroom")
     p_imp.add_argument("--burst-window-s", type=float, default=2.5, help="Burst deduplication window in seconds (default: 2.5)")
     p_imp.add_argument("--dry-run", action="store_true", help="Preview keeper selection & GPX geotags without importing")
 
@@ -3008,7 +3153,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif args.command == "import-stills":
         active_lr = find_active_lightroom_catalog()
         eff_lrcat = active_lr[0] if active_lr else None
-        shared_existing = _query_lrcat_existing_filenames(eff_lrcat)
+        shared_existing = _query_lrcat_existing_filenames(eff_lrcat, year_filter=args.year)
+        batch_tombstones = set() if args.force_reimport else load_lightroom_imported_stills_ledger(root)
         if not args.dry_run and projects:
             # Pre-stage copies into target event/trip folders so each folder-level `import_photos` sees the complete batch
             pre_existing = set(shared_existing)
@@ -3022,11 +3168,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     continue
                 p_date = parse_project_date(cat_p) or keepers[0]["creation_utc"].date()
                 dest_dir, _ = resolve_lightroom_event_folder(cat_p, p_date, event_folder=args.event_folder)
-                new_k = [
-                    k
-                    for k in keepers
-                    if k["filename"].lower() not in pre_existing and k["stem"] not in pre_existing
-                ]
+                rec_seen = set() if args.force_reimport else _load_project_receipt_reviewed_filenames(cat_p)
+                new_k = []
+                for k in keepers:
+                    fn_low = k["filename"].lower()
+                    k_tkeys = build_still_tombstone_keys(cat_p.name, dest_dir, k["filename"], k.get("size_bytes"))
+                    if fn_low in pre_existing or k["stem"] in pre_existing:
+                        continue
+                    if not args.force_reimport and (
+                        fn_low in rec_seen or k["stem"] in rec_seen or any(tk in batch_tombstones for tk in k_tkeys)
+                    ):
+                        continue
+                    new_k.append(k)
                 if new_k:
                     dest_dir.mkdir(parents=True, exist_ok=True)
                     for k in new_k:
@@ -3046,6 +3199,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         collection_name=args.collection,
                         reset_review_collection=(not reset_done),
                         open_lightroom_for_review=False,
+                        force_reimport=args.force_reimport,
+                        studio_root=root,
                         burst_window_s=args.burst_window_s,
                         mcp_caller=lr_sess.call,
                         dry_run=False,
@@ -3065,6 +3220,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         collection_name=args.collection,
                         reset_review_collection=(idx == 0),
                         open_lightroom_for_review=(args.open_lr and idx == len(projects) - 1),
+                        force_reimport=args.force_reimport,
+                        studio_root=root,
                         burst_window_s=args.burst_window_s,
                         dry_run=args.dry_run,
                     )

@@ -91,6 +91,7 @@ PatchAction = Literal[
     "clamp_audio_to_v1",
     "sanitize_wind_dsp",
     "sanitize_card_and_bookend_telemetry",
+    "sanitize_card_semantics",
     "demote_a1_dialog",
     "enforce_vertical_pip_blur",
     "none",
@@ -107,8 +108,8 @@ class QASpecPatch(BaseModel):
             "extend_cut_to_silence_valley, shift_vo_cue, deduplicate_cut, "
             "add_v3_bilingual_card, force_v3_png_cards, add_split_screen_labels, "
             "rebuild_overlay, trim_credits, extend_outro_hold, clamp_audio_to_v1, "
-            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, demote_a1_dialog, "
-            "enforce_vertical_pip_blur, or none."
+            "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, sanitize_card_semantics, "
+            "demote_a1_dialog, enforce_vertical_pip_blur, or none."
         ),
     )
     cut_num: Optional[int] = Field(default=None, description="1-based target cut_num in cuts[]")
@@ -135,6 +136,10 @@ class QASpecPatch(BaseModel):
             "to transmute a demoted strained/windy or orphan solo A1 monologue."
         ),
     )
+    new_card_title: Optional[str] = Field(default=None, description="Clean human-logical replacement title for a nonsensical/jargon V2 card")
+    new_card_subtitle: Optional[str] = Field(default=None, description="Clean human-logical replacement subtitle/caption for a nonsensical/jargon V2 card")
+    new_card_title_ru: Optional[str] = Field(default=None, description="Clean Russian replacement title for a nonsensical/jargon V2 card")
+    new_card_subtitle_ru: Optional[str] = Field(default=None, description="Clean Russian replacement subtitle/caption for a nonsensical/jargon V2 card")
     reason: Optional[str] = Field(default=None, description="Concise rationale for applying this patch")
 
 
@@ -1025,6 +1030,120 @@ def _collect_spec_card_and_bookend_telemetry_violations(spec: dict[str, Any]) ->
                 if cleaned != val.strip():
                     violations.append(f"overlays[{ov_idx}]({ov.get('file') or ov.get('kind')}).{k}: {val!r} -> {cleaned!r}")
     return violations
+
+
+# Camera-mode adjectives absurdly attached to real-world geography/motion ("Ultra-Wide Descent", "Dewarp Walk", "Ультраширокий спуск")
+_CATEGORY_ERROR_CAMERA_TERRAIN_EN_RE = re.compile(
+    r"(?i)\b(?:ultra[-\s]?wide|wide[-\s]?angle|superview|linear|dewarp(?:ed)?|rocksteady|"
+    r"horizon[-\s]?balanc(?:ed|ing)|4k(?:\d+)?|10[-\s]?bit|d[-\s]?log)\s+"
+    r"(descent|descents|climb|climbs|ascent|canyon|canyons|hill|mountain|road|roads|trail|trails|"
+    r"curve|curves|corner|corners|bend|bends|sprint|ride|walk|oasis|gorge|valley|pass|switchbacks?)\b"
+)
+_CATEGORY_ERROR_CAMERA_TERRAIN_RU_RE = re.compile(
+    r"(?i)\b(?:ультраширок[а-яё-]*|широкоугольн[а-яё-]*|сверхширок[а-яё-]*|деварп[а-яё-]*|"
+    r"стабилизированн[а-яё-]*)\s+"
+    r"(спуск[а-яё]*|подъ[её]м[а-яё]*|каньон[а-яё]*|холм[а-яё]*|гор[а-яё]*|дорог[а-яё]*|"
+    r"троп[а-яё]*|вираж[а-яё]*|поворот[а-яё]*|серпантин[а-яё]*|спринт[а-яё]*|заезд[а-яё]*|"
+    r"прогулк[а-яё]*|оазис[а-яё]*|ущель[а-яё]*)\b"
+)
+# Self-referential NLE / soundtrack meta-speak on story cards ("Pure Canyon Music", "Music Swell", "VO-Free", "B-Roll")
+_META_EDITING_CARD_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:pure\s+(?:[a-z-]+\s+){0,2}music|music\s+swell|musical\s+swell|vo[-\s]?free|"
+    r"no\s+voice[-\s]?over|b[-\s]?roll|cutaway|l[-\s]?cut|j[-\s]?cut|ken\s+burns|"
+    r"чистая\s+(?:[а-яё-]+\s+){0,2}музыка|музыкальн[а-яё]+\s+свелл|без\s+закадров[а-яё]+)\b"
+)
+# Camera / rig / stabilization jargon banned from V2 story cards on `main_feature` scenic/narrative films
+_MAIN_FEATURE_CAMERA_JARGON_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:ultra[-\s]?wide|superview|dewarp(?:ed)?|rocksteady|horizon\s*balancing|horizonbalancing|"
+    r"(?:natural\s+)?road[-\s]?bike\s+lean|camera\s+lean|fov\b|d[-\s]?log|10[-\s]?bit|hevc|hvc1|"
+    r"videotoolbox|rover\s+pov|chin[-\s]?mic|mic\s+mini|noise\s+cancell(?:ing|ation)|"
+    r"under[-\s]?garmin|rear[-\s]?saddle\s+mount|flex(?:ible)?\s+mount|"
+    r"ультраширок[а-яё]*|широкоугольн[а-яё]*|(?:живой|естественный)\s+наклон(?:\s+шоссейника|\s+велосипеда)?|"
+    r"шумоподавлен[а-яё]*|креплени[а-яё]+\s+под\s+се[дд]л[а-яё]*)\b"
+)
+
+_V2_SEMANTIC_CARD_KINDS = (
+    "character_badge",
+    "landmark_badge",
+    "flashback_badge",
+    "polaroid_popin",
+    "animated_climb_profile",
+    "animated_lower_third",
+    "corner_map",
+)
+_V2_SEMANTIC_CARD_KEYS = (
+    "title",
+    "title_ru",
+    "title_ua",
+    "title_es",
+    "subtitle",
+    "subtitle_ru",
+    "subtitle_ua",
+    "subtitle_es",
+    "detail",
+    "detail_ru",
+    "caption",
+    "caption_ru",
+    "scene_label",
+    "scene_label_ru",
+)
+
+
+def _match_case(template: str, replacement_word: str) -> str:
+    if template.isupper():
+        return replacement_word.upper()
+    if template[:1].isupper():
+        return replacement_word[:1].upper() + replacement_word[1:]
+    return replacement_word
+
+
+def sanitize_card_semantic_copy(text: str, *, is_lab_exercise: bool = False) -> str:
+    """Strip category-error camera modifiers ('ULTRA-WIDE DESCENT' -> 'DESCENT'), soundtrack/NLE meta-clauses ('Pure Canyon Music'), and camera jargon on `main_feature` story cards."""
+    if not text or not isinstance(text, str):
+        return text
+    s = text.strip()
+    if not s:
+        return s
+
+    # 1. Always fix category-error camera adjectives attached to physical geography/motion (even in lab_exercise!)
+    s = _CATEGORY_ERROR_CAMERA_TERRAIN_EN_RE.sub(lambda m: _match_case(m.group(0), m.group(1)), s)
+    s = _CATEGORY_ERROR_CAMERA_TERRAIN_RU_RE.sub(lambda m: _match_case(m.group(0), m.group(1)), s)
+
+    # 2. Split on `·` / `•` / `|` and drop meta-editing clauses (always) and camera/rig jargon clauses (on non-lab films)
+    raw_clauses = [cl.strip() for cl in re.split(r"\s*[·•|]\s*", s) if cl.strip()]
+    kept: list[str] = []
+    for cl in raw_clauses:
+        if _META_EDITING_CARD_CLAUSE_RE.search(cl):
+            continue
+        if (not is_lab_exercise) and _MAIN_FEATURE_CAMERA_JARGON_CLAUSE_RE.search(cl):
+            continue
+        kept.append(cl)
+
+    if kept:
+        s = " · ".join(kept)
+    elif not is_lab_exercise:
+        # Single-clause card infected with camera/meta jargon: scrub the jargon phrase inline
+        s = _META_EDITING_CARD_CLAUSE_RE.sub("", s)
+        s = _MAIN_FEATURE_CAMERA_JARGON_CLAUSE_RE.sub("", s)
+
+    s = re.sub(r"\s{2,}", " ", s).strip(" ·•|,-")
+    return s
+
+
+def _collect_spec_card_semantic_violations(spec: dict[str, Any]) -> list[tuple[int, dict[str, Any], str, str, str]]:
+    """Return `(ov_idx, ov_dict, key, bad_val, cleaned_val)` for nonsensical/camera-jargon/meta-editing V2 cards."""
+    is_lab = str(spec.get("release_tier") or "main_feature").strip().lower() == "lab_exercise"
+    out: list[tuple[int, dict[str, Any], str, str, str]] = []
+    for ov_idx, ov in enumerate(spec.get("overlays") or []):
+        if not isinstance(ov, dict) or str(ov.get("kind") or "") not in _V2_SEMANTIC_CARD_KINDS:
+            continue
+        for k in _V2_SEMANTIC_CARD_KEYS:
+            val = ov.get(k)
+            if isinstance(val, str) and val.strip():
+                cleaned = sanitize_card_semantic_copy(val, is_lab_exercise=is_lab)
+                if cleaned != val.strip():
+                    out.append((ov_idx, ov, k, val.strip(), cleaned))
+    return out
 
 
 def _count_spec_outro_bullets(bookends_cfg: dict[str, Any], edition: str = "en") -> tuple[int, list[str]]:
@@ -2339,6 +2458,29 @@ def run_deterministic_qa_audit(
             ),
         ))
 
+    # e6b. Nonsensical camera-modifier geography ("ULTRA-WIDE DESCENT"), camera/rig jargon on scenic films ("Natural Road-Bike Lean"), or meta-editing clauses ("Pure Canyon Music")
+    sem_violations = _collect_spec_card_semantic_violations(spec)
+    if sem_violations:
+        first_idx, first_ov, first_k, first_bad, first_clean = sem_violations[0]
+        ov_st = float(first_ov.get("start_s") or 0.0)
+        ov_du = float(first_ov.get("dur_s") or 4.0)
+        defects.append(QADefect(
+            severity="P1",
+            start_s=ov_st,
+            end_s=ov_st + ov_du,
+            defect_type="nonsensical_or_meta_card_copy",
+            description=(
+                f"Found {len(sem_violations)} illogical camera-jargon / category-error / meta-editing V2 card field(s) "
+                f"(e.g. overlays[{first_idx}].{first_k}: {first_bad!r} -> {first_clean!r})."
+            ),
+            recommended_spec_patch=QASpecPatch(
+                action="sanitize_card_semantics",
+                overlay_idx=first_idx,
+                overlay_file=str(first_ov.get("file") or ""),
+                reason="Strip misplaced camera/FOV modifiers on geography, rig/stabilization jargon on main_feature films, and soundtrack/NLE meta-clauses from V2 story cards",
+            ),
+        ))
+
     # e7. Post-ride / off-bike epilogue chronology reversal (cutting backward from village/dinner wrap-up to daytime highway hammering)
     from agvs_core.timeline_builder import _parse_iso_utc as _qa_parse_utc
 
@@ -2445,13 +2587,21 @@ def _build_cold_eyes_critic_prompt(
         for v in (spec.get("vo_cues") or [])
         if isinstance(v, dict)
     ]
+    rel_tier = str(spec.get("release_tier") or "main_feature").strip().lower()
+    ov_rows = [
+        f"  Overlay[{idx}] ({ov.get('kind')} file={ov.get('file')!r} @ {ov.get('start_s')}s): "
+        f"title={ov.get('title') or ov.get('caption') or ov.get('scene_label')!r} | "
+        f"subtitle={ov.get('subtitle') or ov.get('detail') or ''!r}"
+        for idx, ov in enumerate(spec.get("overlays") or [])
+        if isinstance(ov, dict) and str(ov.get("kind") or "") != "translation_subtitle"
+    ]
 
     return (
         f"You are an adversarial, cold-eyes Broadcast Quality-Control & Continuity Critic auditing "
-        f"the rendered {edition.upper()}-edition review proxy of '{project_name}'.\n"
+        f"the rendered {edition.upper()}-edition review proxy of '{project_name}' (release_tier='{rel_tier}').\n"
         "You did NOT edit this video. Have ZERO mercy or confirmation bias. Watch and listen to EVERY "
         "SECOND of video and audio from 0.0s to EOF and report every visual, audio, graphic, or pacing defect.\n\n"
-        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 10 CATEGORIES):\n"
+        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 11 CATEGORIES):\n"
         "1. **Camera Orientation (`P0`)**: Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
         "   -> If the cut is `[A1_DIALOG]`, recommend `action='cover_cut_video'` (so spoken A1 dialogue stays intact while replacing V1 video with an upright subclip); if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
@@ -2498,10 +2648,21 @@ def _build_cold_eyes_critic_prompt(
         "where visible physical strain IS the story, 2-person banter with companions, or selfie/3rd-person shots with visible lips!)\n"
         "   - `orphan_out_of_context_utterance`: An isolated `[A1_DIALOG]` phrase dropped mid-thought with no setup or payoff so a "
         "first-time viewer asks 'Wait—why is he saying this?' (violating the 4-Beat Thought Arc: Surprise -> Rationalization -> Conclusion -> Acceptance).\n"
-        "   -> Recommend `demote_a1_dialog` with `cut_num` (plus optional concise first-person `replacement_vo_text` completing the 4-beat thought if no VO cue already covers it).\n\n"
-        "READ-ONLY CUT & VO INDEX (map timestamps to exact `cut_num` / `cue_id`):\n"
+        "   -> Recommend `demote_a1_dialog` with `cut_num` (plus optional concise first-person `replacement_vo_text` completing the 4-beat thought if no VO cue already covers it).\n"
+        "11. **Card & Title Semantic Logic & Anti-Camera-Jargon Guard (`P1` — `nonsensical_or_meta_card_copy`)**:\n"
+        "   - Read every on-screen `V2` badge, Polaroid caption, climb card, and bookend title with a skeptical human viewer's common sense: "
+        "does every adjective logically modify its noun in the physical world, and does the card make sense to a human watching the story?\n"
+        "   - Flag `P1` `nonsensical_or_meta_card_copy` whenever a card: (a) attaches camera/FOV/stabilization settings to physical terrain or activities "
+        "(e.g., 'ULTRA-WIDE DESCENT' — a road isn't ultra-wide, the camera lens was! — or 'Dewarp Walk', 'RockSteady Climb'); "
+        "(b) leaks behind-the-scenes camera/stabilization/mount jargon ('Natural Road-Bike Lean', 'RockSteady', 'Dewarp', 'Rover POV', 'Mic Mini') onto a "
+        "`release_tier='main_feature'` scenic/story film (camera mode labels are ONLY allowed when `release_tier='lab_exercise'` AND must label the camera/lens, never geography); "
+        "(c) prints self-referential NLE/soundtrack meta-notes ('Pure Canyon Music', 'Music Swell', 'VO-Free', 'B-Roll') instead of describing the real place/moment; "
+        "or (d) contains logically absurd, tautological, or visually contradicted claims.\n"
+        "   -> Recommend `sanitize_card_semantics` with `overlay_idx`, `overlay_file`, and concise real-world human replacements in `new_card_title` / `new_card_subtitle` (and `new_card_title_ru` / `new_card_subtitle_ru` if applicable).\n\n"
+        "READ-ONLY CUT, VO & V2 CARD INDEX (map timestamps to exact `cut_num` / `cue_id` / `overlay_idx`):\n"
         + "\n".join(cut_rows)
         + ("\nVO CUES:\n" + "\n".join(vo_rows) if vo_rows else "")
+        + ("\nV2 OVERLAY CARDS:\n" + "\n".join(ov_rows) if ov_rows else "")
         + "\n\nReturn a strict JSON `QAReport`. Set `passed=true` ONLY if `p0_count == 0` and `p1_count == 0`."
     )
 
@@ -3557,6 +3718,8 @@ def apply_qa_patches_to_timeline_spec(
                 act = "sanitize_wind_dsp"
             elif "redundant_telemetry" in dtype:
                 act = "sanitize_card_and_bookend_telemetry"
+            elif any(k in dtype for k in ("nonsensical", "meta_card", "card_copy", "camera_jargon", "illogical_card")):
+                act = "sanitize_card_semantics"
 
         lookup_ts = (
             (float(defect.start_s) + float(defect.end_s)) / 2.0
@@ -4167,6 +4330,66 @@ def apply_qa_patches_to_timeline_spec(
                 applied_actions.append(
                     f"sanitize_card_and_bookend_telemetry(bookends={bk_mutated}, v2_badges={len(badge_files_mutated)})"
                 )
+
+        # 15b. `sanitize_card_semantics`
+        elif act == "sanitize_card_semantics":
+            is_lab_tier = str(spec.get("release_tier") or "main_feature").strip().lower() == "lab_exercise"
+            sem_files_mutated: set[str] = set()
+            ov_list = spec.get("overlays") or []
+
+            target_ov: dict[str, Any] | None = None
+            if patch.overlay_idx is not None and 0 <= int(patch.overlay_idx) < len(ov_list):
+                cand_ov = ov_list[int(patch.overlay_idx)]
+                if isinstance(cand_ov, dict):
+                    target_ov = cand_ov
+            if target_ov is None and patch.overlay_file:
+                for cand_ov in ov_list:
+                    if isinstance(cand_ov, dict) and str(cand_ov.get("file") or "") == str(patch.overlay_file):
+                        target_ov = cand_ov
+                        break
+
+            if target_ov is not None:
+                t_changed = False
+                title_key = "caption" if "caption" in target_ov and "title" not in target_ov else ("scene_label" if "scene_label" in target_ov and "title" not in target_ov else "title")
+                title_ru_key = f"{title_key}_ru"
+                if patch.new_card_title and str(patch.new_card_title).strip():
+                    target_ov[title_key] = str(patch.new_card_title).strip()
+                    t_changed = True
+                if patch.new_card_subtitle is not None and str(patch.new_card_subtitle).strip() and "subtitle" in target_ov:
+                    target_ov["subtitle"] = str(patch.new_card_subtitle).strip()
+                    t_changed = True
+                if patch.new_card_title_ru and str(patch.new_card_title_ru).strip() and title_ru_key in target_ov:
+                    target_ov[title_ru_key] = str(patch.new_card_title_ru).strip()
+                    t_changed = True
+                if patch.new_card_subtitle_ru is not None and str(patch.new_card_subtitle_ru).strip() and "subtitle_ru" in target_ov:
+                    target_ov["subtitle_ru"] = str(patch.new_card_subtitle_ru).strip()
+                    t_changed = True
+                if t_changed and target_ov.get("file"):
+                    sem_files_mutated.add(str(target_ov["file"]))
+
+            for ov in ov_list:
+                if not isinstance(ov, dict) or str(ov.get("kind") or "") not in _V2_SEMANTIC_CARD_KINDS:
+                    continue
+                ov_changed = False
+                for k in _V2_SEMANTIC_CARD_KEYS:
+                    val = ov.get(k)
+                    if isinstance(val, str) and val.strip():
+                        cleaned = sanitize_card_semantic_copy(val, is_lab_exercise=is_lab_tier)
+                        if cleaned and cleaned != val:
+                            ov[k] = cleaned
+                            ov_changed = True
+                if (ov_changed or str(ov.get("file") or "") in sem_files_mutated) and ov.get("file"):
+                    stem = Path(str(ov["file"])).stem
+                    sem_files_mutated.add(str(ov["file"]))
+                    for stale_p in overlays_dir.glob(f"{stem}*.png"):
+                        stale_p.unlink(missing_ok=True)
+                    vec_cache = get_cache_dir() / "qa_proxy_overlays" / proj_dir.name
+                    if vec_cache.exists():
+                        for stale_vp in vec_cache.glob(f"{stem}*.png"):
+                            stale_vp.unlink(missing_ok=True)
+
+            if sem_files_mutated:
+                applied_actions.append(f"sanitize_card_semantics(v2_badges={sorted(sem_files_mutated)})")
 
         # 16. `demote_a1_dialog` (Field-Note Transmutation & Orphan A1 Removal — Article II)
         elif act == "demote_a1_dialog" and target_cut is not None:

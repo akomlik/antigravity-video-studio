@@ -24,6 +24,7 @@ from agvs_core.storage_hygiene import (
     evacuate_catalog_transient_files,
     find_heic_or_raw_duplicate_jpegs,
     import_project_keeper_stills_to_lightroom,
+    load_lightroom_imported_stills_ledger,
     purge_published_raw_video,
     resolve_cataloged_movie_still_photo_ids,
     resolve_lightroom_event_folder,
@@ -902,6 +903,98 @@ def test_resolve_cataloged_movie_still_photo_ids_excludes_unused_inventory_and_c
 
     ids = resolve_cataloged_movie_still_photo_ids(proj_d, lrcat_path=lrcat_p)
     assert ids == [101, 201, 302]
+
+
+def test_culled_and_deleted_still_is_tombstoned_and_never_reimported(tmp_path: Path):
+    env = _create_mock_studio(tmp_path)
+    cat_d = env["studio_root"] / "04_Project_Catalog" / "2026" / "2026-12-10_Cull_Test"
+    raw_d = env["hot_root"] / "2026" / cat_d.name
+    cat_d.mkdir(parents=True)
+    raw_d.mkdir(parents=True)
+
+    # Create 2 keeper stills spaced >2.5s apart (1 movie-used, 1 non-movie)
+    (raw_d / "IMG_9816.HEIC").write_bytes(b"KEEP_ME_IN_LR" * 100)
+    (raw_d / "IMG_9817.HEIC").write_bytes(b"MOVIE_ONLY_CULL_FROM_LR" * 100)
+    now_t = time.time()
+    os.utime(raw_d / "IMG_9816.HEIC", (now_t - 60.0, now_t - 60.0))
+    os.utime(raw_d / "IMG_9817.HEIC", (now_t, now_t))
+    (cat_d / "timeline_spec.json").write_text(
+        json.dumps({"cuts": [{"cut_num": 1, "source": "IMG_9817.HEIC", "is_still": True}], "overlays": []}),
+        encoding="utf-8",
+    )
+
+    lrcat_p = tmp_path / "cull.lrcat"
+    conn = sqlite3.connect(lrcat_p)
+    conn.executescript(
+        """
+        CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, pathFromRoot TEXT);
+        CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder INTEGER, baseName TEXT, extension TEXT);
+        INSERT INTO AgLibraryFolder VALUES (1, 'Pictures/2026/2026-12-Palm_Springs/');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    mcp_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_mcp(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        mcp_calls.append((tool, args))
+        return {"success": True}
+
+    # Run 1: Both stills imported and tombstoned in `00_Archive_Indexes/lightroom_imported_stills_ledger.json`
+    r1 = import_project_keeper_stills_to_lightroom(
+        cat_d,
+        raw_media_dir=raw_d,
+        pictures_root=env["pictures_root"],
+        event_folder="2026/2026-12-Palm_Springs",
+        lrcat_path=lrcat_p,
+        studio_root=env["studio_root"],
+        mcp_caller=fake_mcp,
+    )
+    assert sorted(r1["imported_files"]) == ["IMG_9816.HEIC", "IMG_9817.HEIC"]
+    tombstones = load_lightroom_imported_stills_ledger(env["studio_root"])
+    assert any("img_9817.heic" in k for k in tombstones)
+
+    # Simulate user keeping IMG_9816 in LR, but rejecting & deleting IMG_9817 from BOTH LR catalog AND ~/Pictures disk!
+    dest_dir = Path(r1["dest_dir"])
+    (dest_dir / "IMG_9817.HEIC").unlink()
+    conn = sqlite3.connect(lrcat_p)
+    conn.execute("INSERT INTO AgLibraryFile VALUES (10, 1, 'IMG_9816', 'HEIC')")
+    conn.commit()
+    conn.close()
+
+    # Even if per-project receipt were deleted, global tombstone ledger still prevents resurrecting IMG_9817!
+    (cat_d / "lightroom_stills_imported.json").unlink()
+    mcp_calls.clear()
+
+    r2 = import_project_keeper_stills_to_lightroom(
+        cat_d,
+        raw_media_dir=raw_d,
+        pictures_root=env["pictures_root"],
+        event_folder="2026/2026-12-Palm_Springs",
+        lrcat_path=lrcat_p,
+        studio_root=env["studio_root"],
+        mcp_caller=fake_mcp,
+    )
+    assert r2["imported_files"] == []
+    assert r2["already_in_catalog"] == ["IMG_9816.HEIC"]
+    assert r2["previously_reviewed_or_culled"] == ["IMG_9817.HEIC"]
+    assert not (dest_dir / "IMG_9817.HEIC").exists()
+    assert not any(t == "import_photos" for t, _ in mcp_calls)
+
+    # `--force-reimport` explicitly overrides tombstone when requested
+    r3 = import_project_keeper_stills_to_lightroom(
+        cat_d,
+        raw_media_dir=raw_d,
+        pictures_root=env["pictures_root"],
+        event_folder="2026/2026-12-Palm_Springs",
+        lrcat_path=lrcat_p,
+        studio_root=env["studio_root"],
+        force_reimport=True,
+        mcp_caller=fake_mcp,
+    )
+    assert r3["imported_files"] == ["IMG_9817.HEIC"]
+
 
 
 
