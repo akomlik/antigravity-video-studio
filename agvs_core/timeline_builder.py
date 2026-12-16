@@ -3916,29 +3916,85 @@ _AUDIO_LANG_META: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _resolve_publishing_and_flickr_policy(proj_dir: Path, spec: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(publishing_mode, flickr_publishing, release_tier)` across `spec`, `Storyboard.md`, and `youtube_metadata.json`."""
+    pub_mode = str(spec.get("publishing_mode") or "").strip().lower()
+    fl_choice = str(spec.get("flickr_publishing") or spec.get("flickr_mode") or "").strip().lower()
+    rel_tier = str(spec.get("release_tier") or "").strip().lower()
+
+    meta_p = proj_dir / "youtube_metadata.json"
+    if meta_p.exists() and not (pub_mode and fl_choice and rel_tier):
+        try:
+            ym = json.loads(meta_p.read_text(encoding="utf-8"))
+            if not pub_mode:
+                pub_mode = str(ym.get("publishing_mode") or "").strip().lower()
+            if not fl_choice:
+                fl_choice = str(ym.get("flickr_publishing") or ym.get("flickr_mode") or "").strip().lower()
+            if not rel_tier:
+                rel_tier = str(ym.get("release_tier") or "").strip().lower()
+        except Exception:
+            pass
+
+    sb_path = proj_dir / "Storyboard.md"
+    if sb_path.exists() and not (pub_mode and fl_choice and rel_tier):
+        sb_txt = sb_path.read_text(encoding="utf-8", errors="replace")
+        if not pub_mode:
+            m_pub = re.search(r'publishing_mode:\s*["\']?([A-Za-z0-9_-]+)["\']?', sb_txt, re.IGNORECASE)
+            if m_pub:
+                pub_mode = m_pub.group(1).strip().lower()
+        if not fl_choice:
+            m_fl = re.search(r'flickr_publishing:\s*["\']?([A-Za-z0-9_-]+)["\']?', sb_txt, re.IGNORECASE)
+            if m_fl:
+                fl_choice = m_fl.group(1).strip().lower()
+        if not rel_tier:
+            m_rt = re.search(r'release_tier:\s*["\']?([A-Za-z0-9_-]+)["\']?', sb_txt, re.IGNORECASE)
+            if m_rt:
+                rel_tier = m_rt.group(1).strip().lower()
+
+    return pub_mode, fl_choice, rel_tier or "main_feature"
+
+
+def should_render_secondary_ru_edition(proj_dir: Path, spec: dict[str, Any]) -> bool:
+    """Return True iff secondary `_RU.mp4` should be rendered:
+    - `en_only` / `lab_exercise` / `flickr_publishing: skip`: False (render ONLY Primary 4K!).
+    - `option_b` (Special/Director's Cut Dual YouTube, where Flickr is dropped): True (4K RU for YouTube).
+    - Default `option_a` (with Flickr RU confirmed / not skipped): True (1080p `< 980 MB` Flickr RU ONLY).
+    """
+    explicit_eds = {str(x).strip().lower() for x in (spec.get("editions") or []) if str(x).strip()}
+    if "ru" in explicit_eds:
+        return True
+    pub_mode, fl_choice, rel_tier = _resolve_publishing_and_flickr_policy(proj_dir, spec)
+    if pub_mode == "option_b":
+        return True
+    if pub_mode in {"en_only", "single_en"} or rel_tier == "lab_exercise":
+        return False
+    if fl_choice in {"skip", "none", "false", "disabled", "no", "en_only", "en"}:
+        return False
+    return True
+
+
 def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) -> str:
     """
     Resolve effective render mode:
     - Default standard production (`Option A` / routine): Primary 4K (`en`) + Secondary Flickr 1080p (`_RU.mp4`, `< 980 MB`)
-      whenever `<project>_RU.fcproj` exists or `localized_4k_render` was requested without `Option B` 4K RU.
-    - `Option B` (`youtube_editions` includes `ru`, or `force_ru_4k: true`, or `primary_language == "ru"`): Dual 4K (`localized_4k_render`).
+      whenever secondary RU is active without `Option B` 4K YouTube RU (NEVER rendering an unnecessary 4K `_RU.mp4`!).
+    - `Option B` (`publishing_mode == "option_b"`, `force_ru_4k: true`, or `primary_language == "ru"`): Dual 4K (`localized_4k_render`, Flickr dropped).
     """
     raw_mode = (spec.get("edition_visual_mode") or "universal_4k_remux").strip().lower()
     if raw_mode == "flickr_1080p":
         return "localized_flickr_1080p"
+    if raw_mode == "localized_4k":
+        raw_mode = "localized_4k_render"
     prim_lang = str(spec.get("primary_language") or "en").strip().lower()
     if spec.get("force_ru_4k") or prim_lang == "ru":
         return raw_mode
 
-    pub_mode = str(spec.get("publishing_mode") or "").strip().lower()
+    pub_mode, _, _ = _resolve_publishing_and_flickr_policy(proj_dir, spec)
     yt_editions = [str(x).strip().lower() for x in (spec.get("youtube_editions") or [])]
-    if not pub_mode:
+    if not yt_editions:
         sb_path = proj_dir / "Storyboard.md"
         if sb_path.exists():
-            sb_txt = sb_path.read_text(encoding="utf-8")
-            m_pub = re.search(r'publishing_mode:\s*["\']?([A-Za-z0-9_-]+)["\']?', sb_txt)
-            if m_pub:
-                pub_mode = m_pub.group(1).strip().lower()
+            sb_txt = sb_path.read_text(encoding="utf-8", errors="replace")
             m_yted = re.search(r"youtube_editions:\s*\[([^\]]*)\]", sb_txt)
             if m_yted:
                 yt_editions = [x.strip().strip("\"'").lower() for x in m_yted.group(1).split(",") if x.strip()]
@@ -3976,6 +4032,8 @@ def build_edition_export_plan(
     mode = (edition_visual_mode or "universal_4k_remux").strip().lower()
     if mode == "flickr_1080p":
         mode = "localized_flickr_1080p"
+    elif mode == "localized_4k":
+        mode = "localized_4k_render"
     if mode not in ("universal_4k_remux", "localized_4k_render", "localized_flickr_1080p"):
         raise ValueError(f"Unsupported edition_visual_mode: {edition_visual_mode!r}")
 
@@ -4087,22 +4145,29 @@ def execute_edition_exports(
     seq_size: tuple[int, int] = (3840, 2160),
 ) -> list[Path]:
     """Execute FilmCraft renders (4K Master + 4K or Flickr-1080p localized) and lossless 0.2s FFmpeg remuxes."""
+    caller_explicit_mode = edition_visual_mode if edition_visual_mode != "universal_4k_remux" else None
     spec_p = proj_dir / "timeline_spec.json"
     spec_data: dict[str, Any] = {}
     if spec_p.exists():
         try:
             spec_data = json.loads(spec_p.read_text(encoding="utf-8"))
-            edition_visual_mode = resolve_effective_edition_visual_mode(
-                proj_dir, {**spec_data, "edition_visual_mode": spec_data.get("edition_visual_mode") or edition_visual_mode}
+            merged_mode = caller_explicit_mode or spec_data.get("edition_visual_mode") or edition_visual_mode
+            edition_visual_mode = (
+                "localized_flickr_1080p"
+                if caller_explicit_mode in ("localized_flickr_1080p", "flickr_1080p")
+                else resolve_effective_edition_visual_mode(proj_dir, {**spec_data, "edition_visual_mode": merged_mode})
             )
         except Exception:
             pass
     from agvs_core.config import resolve_project_scratch_file
 
-    # Retired UA video/audio edition production by default: only export EN (Primary 4K) + RU (Flickr 1080p / Option B 4K),
-    # plus ES/UA strictly when explicitly opted in via `spec["editions"]` or `--render-es-only`.
+    # Retired UA video/audio edition production by default.
+    # Only include secondary `ru` when confirmed (`option_a` 1080p Flickr RU, `option_b` 4K YouTube RU, or `--render-ru-only`),
+    # strictly omitting `ru` on `en_only` / `lab_exercise` / `flickr_publishing: skip` so zero unnecessary secondary renders run!
     explicit_editions = {str(x).strip().lower() for x in (spec_data.get("editions") or []) if str(x).strip()}
-    candidate_langs: list[str] = ["en", "ru"]
+    candidate_langs: list[str] = ["en"]
+    if render_ru_only or (not render_en_only and should_render_secondary_ru_edition(proj_dir, spec_data)):
+        candidate_langs.append("ru")
     if render_es_only or "es" in explicit_editions:
         candidate_langs.append("es")
     if "ua" in explicit_editions:

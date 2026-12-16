@@ -45,10 +45,40 @@ def _is_flickr_explicitly_skipped(cat_dir: Path, meta: dict[str, Any]) -> bool:
     fl_choice = str(meta.get("flickr_publishing") or meta.get("flickr_mode") or "").strip().lower()
     if fl_choice in {"skip", "none", "false", "disabled", "no"}:
         return True
+
+    # Mutually-exclusive secondary RU rule:
+    # - `option_b` uploads Primary + Secondary (`EN` + `RU`) directly to YouTube -> Flickr is dropped entirely!
+    # - `en_only` / `lab_exercise` has no Flickr secondary upload either.
+    pub_mode = str(meta.get("publishing_mode") or "").strip().lower()
+    rel_tier = str(meta.get("release_tier") or "").strip().lower()
+    pub_eds = meta.get("published_editions")
+    if pub_mode in {"option_b", "en_only", "single_en"} or rel_tier == "lab_exercise":
+        return True
+    if isinstance(pub_eds, dict) and pub_eds.get("ru"):
+        return True
+
+    spec_p = cat_dir / "timeline_spec.json"
+    if spec_p.exists():
+        try:
+            sp = json.loads(spec_p.read_text(encoding="utf-8"))
+            sp_pub = str(sp.get("publishing_mode") or "").strip().lower()
+            sp_fl = str(sp.get("flickr_publishing") or sp.get("flickr_mode") or "").strip().lower()
+            sp_rt = str(sp.get("release_tier") or "").strip().lower()
+            if sp_fl in {"skip", "none", "false", "disabled", "no"}:
+                return True
+            if sp_pub in {"option_b", "en_only", "single_en"} or sp_rt == "lab_exercise":
+                return True
+        except Exception:
+            pass
+
     sb_path = cat_dir / "Storyboard.md"
     if sb_path.exists():
         sb_text = sb_path.read_text(encoding="utf-8", errors="replace")
         if re.search(r"flickr_publishing\s*:\s*[\"']?(?:skip|none|false)[\"']?", sb_text, re.IGNORECASE):
+            return True
+        if re.search(r"publishing_mode\s*:\s*[\"']?(?:option_b|en_only|single_en)[\"']?", sb_text, re.IGNORECASE):
+            return True
+        if re.search(r"release_tier\s*:\s*[\"']?lab_exercise[\"']?", sb_text, re.IGNORECASE):
             return True
     return False
 

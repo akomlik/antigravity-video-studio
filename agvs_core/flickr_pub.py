@@ -591,13 +591,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--geo")
     p.add_argument("--privacy", choices=["public", "family", "private"], default="public")
     p.add_argument("--auth", action="store_true")
+    p.add_argument("--force", action="store_true", help="Override Option B / flickr_publishing=skip guard")
     args = p.parse_args(argv)
 
     session, token_info = get_oauth_session()
     if args.auth:
         return 0
 
-    meta = extract_project_metadata(Path(args.project_dir), edition=args.edition)
+    proj_p = Path(args.project_dir).expanduser().resolve()
+    if not args.force:
+        from agvs_core.export_cleanup import _is_flickr_explicitly_skipped
+
+        ym_p = proj_p / "youtube_metadata.json"
+        ym_d = json.loads(ym_p.read_text(encoding="utf-8")) if ym_p.exists() else {}
+        if _is_flickr_explicitly_skipped(proj_p, ym_d):
+            print(
+                f"[Flickr Skip] {proj_p.name}: Flickr is disabled for this project "
+                "(Option B Dual-YouTube drops Flickr entirely, or flickr_publishing=skip). Pass --force to override."
+            )
+            return 0
+
+    meta = extract_project_metadata(proj_p, edition=args.edition)
     video_file = Path(args.video_file).expanduser().resolve() if args.video_file else meta["video_file"]
     if not video_file or not video_file.exists():
         sys.exit(f"Error: Video file not found: {video_file}")

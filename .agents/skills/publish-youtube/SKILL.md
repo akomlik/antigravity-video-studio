@@ -56,8 +56,8 @@ Run `generate_youtube_metadata.py`:
   - `frame`: Extracts a clean 1920×1080 frame at `--thumb-sec` (use only as a fallback or backdrop input, not as a tiny wide-shot final thumbnail).
 
 ## Step 2: Upload to YouTube (`en_only`, `option_a`, or `option_b` — Default `unlisted`)
-### Mode 1: Routine Rides & Workouts (`option_a` or `en_only` — Everyday Default)
-1 clean 4K EN Master on YouTube (`unlisted` default, localized `EN`/`UA`/`RU` Titles & Descriptions, SHA-256 hash-cached `captions.en.srt`, `captions.ua.srt`, `captions.ru.srt`, and `thumbnail.jpg`) + `_RU.mp4` on Flickr (auto-rendering `_RU_1080p.mp4` via `PRESET_FLICKR_1080P_LANDSCAPE` whenever the 4K `_RU.mp4` exceeds Flickr's `< 980 MB` / `1 GB` upload cap):
+### Mode 1: Everyday Default (`option_a` or `en_only`)
+1 clean 4K `EN` Master on YouTube (`unlisted` default, localized Titles/Descriptions, hash-cached `.srt` tracks, and `thumbnail.jpg`) + **when `option_a` is confirmed**, a fast **`1080p` `< 980 MB` Flickr-friendly `_RU.mp4`** (`PRESET_FLICKR_1080P_LANDSCAPE`, never rendering an unnecessary 4K `_RU.mp4`; if `en_only`, zero `_RU` render and zero Flickr upload):
 ```bash
 ./.venv/bin/python ./.agents/skills/publish-youtube/scripts/upload_youtube_api.py \
   --metadata "./04_Project_Catalog/YEAR/<project_name>/youtube_metadata.json" \
@@ -65,8 +65,8 @@ Run `generate_youtube_metadata.py`:
 ```
 *(Idempotent on partial resume; to update metadata/captions/thumbnail on an already-uploaded video without re-uploading the MP4, add `--update-video-id <VIDEO_ID>`).*
 
-### Mode 2: Epic / Signature Cycling Rides, Couples/Anniversary Films, Travelogues & Architecture (`option_b` — Staggered Dual 4K UHD)
-Uploads the 4K **🌐 Russian-Language Edition** (`_RU.mp4`, with `thumbnail_ru.jpg` and all `.srt` `[CC]` tracks) and optional **🇺🇦 Ukrainian Edition** (`_UA.mp4`, with `thumbnail_ua.jpg`) initially as **Unlisted**, then uploads/updates the 4K **🇺🇸 English Master** (`thumbnail.jpg`) with clickable cross-links and a pinned language-switcher comment (plus Flickr `< 980 MB` `_RU` upload):
+### Mode 2: Special Movies Only — e.g. Director's Cuts & Milestone Films (`option_b` — Dual 4K YouTube, Flickr Dropped Entirely!)
+Uploads the 4K **🌐 Russian-Language Edition** (`_RU.mp4`, with `thumbnail_ru.jpg`) and 4K **🇺🇸 English Master** (`thumbnail.jpg`) directly to **YouTube** (initially `unlisted`, with clickable cross-links and pinned language-switcher comment), and **drops Flickr entirely (`flickr_publishing: "skip"`)** so zero redundant Flickr transcodes or uploads run:
 ```bash
 ./.venv/bin/python ./.agents/skills/publish-youtube/scripts/upload_youtube_api.py \
   --metadata "./04_Project_Catalog/YEAR/<project_name>/youtube_metadata.json" \
