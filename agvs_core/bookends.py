@@ -43,7 +43,7 @@ COLOR_MAP_WATER = (202, 216, 216, 255)         # #CAD8D8
 OUTRO_CREDITS_SUBLINE_EN = "0% GRAVITY GUARANTEED ON DESCENTS ONLY   •   CRAFTED IN 4K · ZERO SCRIPTS HARMED"
 OUTRO_CREDITS_SUBLINE_RU = "0% ГРАВИТАЦИИ ТОЛЬКО НА СПУСКАХ   •   СНЯТО И СОБРАНО В 4K · БЕЗ РУЧНЫХ СКРИПТОВ"
 
-BOOKENDS_CACHE_VERSION = "v3.2.4_no_decimal_speed_telemetry"
+BOOKENDS_CACHE_VERSION = "v3.2.5_human_5unit_speed_rounding"
 DEFAULT_INTRO_DURATION_S = 3.5
 DEFAULT_OUTRO_DURATION_S = 5.5  # >= 4.5s 100% readable credit hold even before 0.8s dip_to_black
 MAX_OUTRO_CREDIT_BULLETS = 6
@@ -954,7 +954,7 @@ _PAREN_SPEED_WATT_TAG_RE = re.compile(
     r"(?i)\s*\(\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b)(?:\s*[/·•,|—–\-]\s*[^()]*?)?\s*\)"
 )
 _INLINE_DECIMAL_SPEED_RE = re.compile(
-    r"(?i)\b(\d+)[.,](\d+)\s*(mph|km/h|kph|км/ч)(?=\b|\s|$|[.,!?;:)\]])"
+    r"(?i)\b(\d+)(?:[.,](\d+))?\s*(mph|km/h|kph|км/ч|км/год)(?=\b|\s|$|[.,!?;:)\]])"
 )
 _REDUNDANT_CREDIT_TELEMETRY_CLAUSE_RE = re.compile(
     r"(?i)(?:"
@@ -973,12 +973,13 @@ _TRAILING_CREDIT_SPEED_WATT_TAIL_RE = re.compile(
 
 
 def round_inline_decimal_speeds(text: str) -> str:
-    """Round silly fractional prose speeds (`29.2 MPH` -> `29 MPH`, `47,0 КМ/Ч` -> `47 КМ/Ч`)."""
+    """Round prose speeds to natural conversational 5-unit milestones (`29.2 MPH` / `29 MPH` -> `30 MPH`, `47,0 КМ/Ч` -> `45 КМ/Ч`)."""
     if not text:
         return ""
 
     def _repl(m: re.Match[str]) -> str:
-        rounded = int(round(float(f"{m.group(1)}.{m.group(2)}")))
+        val = float(f"{m.group(1)}.{m.group(2)}") if m.group(2) is not None else float(m.group(1))
+        rounded = int(5 * round(val / 5.0)) if val >= 10.0 else int(round(val))
         return f"{rounded} {m.group(3)}"
 
     return _INLINE_DECIMAL_SPEED_RE.sub(_repl, text)

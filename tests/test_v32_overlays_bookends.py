@@ -366,15 +366,19 @@ def test_mobile_outro_credits_cap_6_bullets_44_50pt_and_hold_duration(tmp_path: 
 
     h1 = compute_bookends_cache_hash({"place_name": "PALM SPRINGS"})
     assert len(h1) == 16
-    assert BOOKENDS_CACHE_VERSION == "v3.2.4_no_decimal_speed_telemetry"
+    assert BOOKENDS_CACHE_VERSION == "v3.2.5_human_5unit_speed_rounding"
 
-    # Regression guard (#56): Ban silly decimal speeds (`29.2 MPH`, `47,0 КМ/Ч`) & redundant HUD telemetry dumps
+    # Regression guard (#56): Ban silly decimal/scientific speeds (`29.2 MPH`, `29 MPH`, `47,0 КМ/Ч`) & redundant HUD telemetry dumps
     # on bookends & V2 badges while leaving total route `distance_mi` and V3 spoken dialogue untouched!
     assert sanitize_bookend_display_text("RAVEN SPRINT & CV LINK LOOP (29.2 MPH)") == "RAVEN SPRINT & CV LINK LOOP"
     assert sanitize_bookend_display_text("ГОНКА С ВОРОНАМИ НА CV LINK (47 КМ/Ч)") == "ГОНКА С ВОРОНАМИ НА CV LINK"
     assert (
         sanitize_bookend_display_text("RACING RAVENS AT 29.2 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K")
-        == "RACING RAVENS AT 29 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K"
+        == "RACING RAVENS AT 30 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K"
+    )
+    assert (
+        sanitize_bookend_display_text("RACING RAVENS AT 29 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K")
+        == "RACING RAVENS AT 30 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K"
     )
     assert (
         sanitize_bookend_display_text("НАПЕРЕГОНКИ С ВОРОНАМИ (47,0 КМ/Ч) — ВЕЛО-ПРОЕЗДКА-БОЛТАЛКА 4K")

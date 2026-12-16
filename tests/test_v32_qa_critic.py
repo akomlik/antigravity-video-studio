@@ -1498,9 +1498,9 @@ def test_ban_decimal_speeds_and_redundant_watt_dumps_in_bookends_and_v2_badges(t
     assert bk["elevation_ft"] == 630
     assert bk["turnaround_label"] == "RAVEN SPRINT & CV LINK LOOP"
     assert bk["turnaround_label_ru"] == "ГОНКА С ВОРОНАМИ НА CV LINK"
-    assert bk["short_title"] == "RACING RAVENS AT 29 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K"
+    assert bk["short_title"] == "RACING RAVENS AT 30 MPH ON CV LINK — MY RIDE-AND-RAMBLE 4K"
     assert bk["short_title_ru"] == "НАПЕРЕГОНКИ С ВОРОНАМИ — ВЕЛО-ПРОЕЗДКА-БОЛТАЛКА 4K"
-    assert bk["studio_motto"] == "Turning a Camera Test Into a 29 MPH Race Against Desert Ravens"
+    assert bk["studio_motto"] == "Turning a Camera Test Into a 30 MPH Race Against Desert Ravens"
     assert bk["cast_credits"][1] == "The Whitewater Levee Raven Colony — 6 Pacesetters"
     assert bk["cast_credits_ru"][1] == "Стая воронов на дамбе Уайтуотер — 6 крылатых соперников"
     assert bk["steed_credit"] == "2021 Trek Émonda SLR 9 Di2 (Shimano FC-R9100-P)"

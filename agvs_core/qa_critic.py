@@ -870,7 +870,7 @@ _TRAILING_SPEED_PHRASE_RE = re.compile(
     r"|на\s+скорости\s+\d+(?:[.,]\d+)?(?:\s*(?:км/ч|км/год)(?!\w)|\s*(?:\.{2,}|…))?)\s*$"
 )
 _DECIMAL_SPEED_INLINE_RE = re.compile(
-    r"(?i)(?<!\w)(\d+)[.,](\d+)(\s*(?:mph|km/?h|kph|км/ч|км/год))(?!\w)"
+    r"(?i)(?<!\w)(\d+)(?:[.,](\d+))?(\s*(?:mph|km/?h|kph|км/ч|км/год))(?!\w)"
 )
 
 _BOOKEND_LABEL_TELEMETRY_KEYS = (
@@ -962,10 +962,11 @@ def sanitize_display_telemetry_text(text: str, *, field_role: str = "badge") -> 
     if field_role in ("badge", "bookend_credit"):
         s = _TRAILING_SPEED_PHRASE_RE.sub("", s)
 
-    # 3. Round any remaining inline fractional decimal speed in prose (`29.2 MPH` -> `29 MPH`, `47,0 КМ/Ч` -> `47 КМ/Ч`)
+    # 3. Round any remaining inline speed in prose to natural conversational 5-unit milestones (`29.2 MPH` / `29 MPH` -> `30 MPH`, `47,0 КМ/Ч` -> `45 КМ/Ч`)
     def _round_decimal_speed(m: re.Match[str]) -> str:
-        val = float(f"{m.group(1)}.{m.group(2)}")
-        return f"{int(round(val))}{m.group(3)}"
+        val = float(f"{m.group(1)}.{m.group(2)}") if m.group(2) is not None else float(m.group(1))
+        rounded = int(5 * round(val / 5.0)) if val >= 10.0 else int(round(val))
+        return f"{rounded}{m.group(3)}"
 
     s = _DECIMAL_SPEED_INLINE_RE.sub(_round_decimal_speed, s)
     s = re.sub(r"\(\s*\)", "", s)

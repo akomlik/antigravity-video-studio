@@ -1425,7 +1425,7 @@ _V2_PAREN_SPEED_WATT_RE = re.compile(
     r"(?i)\s*\(\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b)(?:\s*[/·•,|—–\-]\s*[^()]*?)?\s*\)"
 )
 _V2_INLINE_DECIMAL_SPEED_RE = re.compile(
-    r"(?i)\b(\d+)[.,](\d+)\s*(mph|km/h|kph|км/ч)(?=\b|\s|$|[.,!?;:)\]])"
+    r"(?i)\b(\d+)(?:[.,](\d+))?\s*(mph|km/h|kph|км/ч|км/год)(?=\b|\s|$|[.,!?;:)\]])"
 )
 _V2_TELEMETRY_DUMP_CLAUSE_RE = re.compile(
     r"(?i)(?:"
@@ -1472,7 +1472,8 @@ def sanitize_v2_badge_text(raw_text: str) -> str:
     )
 
     def _round_spd(m: re.Match[str]) -> str:
-        val = int(round(float(f"{m.group(1)}.{m.group(2)}")))
+        raw_val = float(f"{m.group(1)}.{m.group(2)}") if m.group(2) is not None else float(m.group(1))
+        val = int(5 * round(raw_val / 5.0)) if raw_val >= 10.0 else int(round(raw_val))
         return f"{val} {m.group(3)}"
 
     s = _V2_INLINE_DECIMAL_SPEED_RE.sub(_round_spd, s)
