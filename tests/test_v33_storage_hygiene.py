@@ -25,6 +25,7 @@ from agvs_core.storage_hygiene import (
     find_heic_or_raw_duplicate_jpegs,
     import_project_keeper_stills_to_lightroom,
     purge_published_raw_video,
+    resolve_cataloged_movie_still_photo_ids,
     resolve_lightroom_event_folder,
     stage_a_purge_published_transients,
     stage_b_tier_hot_to_cold_ssd,
@@ -416,7 +417,10 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     color_calls = [args for name, args in mcp_calls if name == "set_color_label"]
     assert color_calls == [{"photo_ids": [str(mx_dest / "IMG_9802.HEIC")], "label": "green"}]
     kw_calls = [args for name, args in mcp_calls if name == "set_keywords"]
-    assert any(c.get("add_keywords") == ["AGVS|Used in Movie"] and c["photo_ids"] == [str(mx_dest / "IMG_9802.HEIC")] for c in kw_calls)
+    assert any(
+        c.get("add_keywords") == [f"AGVS|Movies|{mx_cat.name}"] and c["photo_ids"] == [str(mx_dest / "IMG_9802.HEIC")]
+        for c in kw_calls
+    )
 
     # Verify GPX interpolation stamped onto un-geotagged `IMG_9803.HEIC` via `set_gps`
     gps_calls = [args for name, args in mcp_calls if name == "set_gps"]
@@ -828,6 +832,77 @@ def test_retired_ua_export_default_and_full_event_raw_vault_remining(tmp_path: P
     assert gem["filename"] == "DJI_DROPPED_DESCENT.MP4"
     assert gem["never_in_daily_cut"] is True
     assert "v3.3_scenic_swell:dynamic_descent" in gem["reasons"]
+
+
+def test_resolve_cataloged_movie_still_photo_ids_excludes_unused_inventory_and_cross_year_img_wraparound(tmp_path: Path):
+    lrcat_p = tmp_path / "test_movies.lrcat"
+    conn = sqlite3.connect(lrcat_p)
+    conn.executescript(
+        """
+        CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, absolutePath TEXT);
+        CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, rootFolder INTEGER, pathFromRoot TEXT);
+        CREATE TABLE AgLibraryFile (id_local INTEGER PRIMARY KEY, folder INTEGER, baseName TEXT, extension TEXT);
+        CREATE TABLE Adobe_images (id_local INTEGER PRIMARY KEY, rootFile INTEGER);
+        INSERT INTO AgLibraryRootFolder VALUES (1, '/Users/test/Pictures/');
+        INSERT INTO AgLibraryFolder VALUES (10, 1, '2026/2026-12-Palm_Springs/');
+        INSERT INTO AgLibraryFolder VALUES (20, 1, '2021/2021-02-06~12 Palm Springs/');
+        INSERT INTO AgLibraryFolder VALUES (30, 1, '2024/2024-12-03 Cabo San Lucas/');
+        -- 101: Current-trip still used in timeline_spec
+        INSERT INTO AgLibraryFile VALUES (1001, 10, 'IMG_9816', 'HEIC');
+        INSERT INTO Adobe_images VALUES (101, 1001);
+        -- 102: Current-trip still mentioned ONLY in Storyboard inventory table (unused in built timeline)
+        INSERT INTO AgLibraryFile VALUES (1002, 10, 'IMG_9899', 'HEIC');
+        INSERT INTO Adobe_images VALUES (102, 1002);
+        -- 201: Historical Panasonic flashback used in timeline_spec
+        INSERT INTO AgLibraryFile VALUES (2001, 20, 'P1140814', 'DNG');
+        INSERT INTO Adobe_images VALUES (201, 2001);
+        -- 301: 2024 Cabo IMG_9356 colliding with a 2026 native iPhone counter wraparound
+        INSERT INTO AgLibraryFile VALUES (3001, 30, 'IMG_9356', 'HEIC');
+        INSERT INTO Adobe_images VALUES (301, 3001);
+        -- 302: 2024 Cabo IMG_9572 genuinely cited as an LR flashback
+        INSERT INTO AgLibraryFile VALUES (3002, 30, 'IMG_9572', 'DNG');
+        INSERT INTO Adobe_images VALUES (302, 3002);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    proj_d = tmp_path / "2026-12-10_Indian_Canyon_Directors_Cut"
+    proj_d.mkdir()
+    (proj_d / "Storyboard.md").write_text(
+        "event_group: 2026/2026-12-Palm_Springs\n"
+        "Inventory candidate not selected: IMG_9899.HEIC\n",
+        encoding="utf-8",
+    )
+    (proj_d / "project_manifest.json").write_text(
+        json.dumps(
+            {
+                "media_inventory": [
+                    {"filename": "IMG_9816.HEIC", "creation_time_utc": "2026-12-10T18:00:00Z"},
+                    {"filename": "IMG_9356.HEIC", "creation_time_utc": "2026-12-10T18:05:00Z"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (proj_d / "timeline_spec.json").write_text(
+        json.dumps(
+            {
+                "cuts": [
+                    {"cut_num": 1, "source": "polished_IMG_9816.jpg", "is_still": True},
+                    {"cut_num": 2, "source": "P1140814_4k_hero.jpg", "is_still": True},
+                    {"cut_num": 3, "source": "IMG_9356.jpg", "is_still": True},
+                    {"cut_num": 4, "source": "IMG_9572.jpg", "is_still": True, "desc": "Dec 2024 Cabo (LR:IMG_9572.DNG)"},
+                ],
+                "overlays": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ids = resolve_cataloged_movie_still_photo_ids(proj_d, lrcat_path=lrcat_p)
+    assert ids == [101, 201, 302]
+
 
 
 

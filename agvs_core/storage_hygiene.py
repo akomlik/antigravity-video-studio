@@ -775,38 +775,61 @@ def stage_a_purge_published_transients(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_movie_still_stem(raw_name: str) -> str:
+    s = Path(raw_name).stem.lower()
+    for pref in ("polished_", "pillarbox_"):
+        if s.startswith(pref) and len(s) > len(pref):
+            s = s[len(pref) :]
+    for sfx in ("_4k_hero", "_restored", "_colorized", "_16x9", "_polished"):
+        if s.endswith(sfx) and len(s) > len(sfx):
+            s = s[: -len(sfx)]
+    return s
+
+
 def _collect_referenced_still_stems(cat_dir: Optional[Path]) -> set[str]:
-    """Collect photo filename stems explicitly featured in `Storyboard.md`, `timeline_spec.json` (`cuts` + `overlays`), or `youtube_metadata.json`."""
+    """Collect photo filename stems actually used in `timeline_spec.json` (`cuts` + `overlays`), `.fcproj`, or `youtube_metadata.json` (falling back to `Storyboard.md` only before timeline build)."""
     stems: set[str] = set()
     if not cat_dir or not cat_dir.exists():
         return stems
 
-    def _norm_stem(raw_name: str) -> str:
-        s = Path(raw_name).stem.lower()
-        for pref in ("polished_", "pillarbox_"):
-            if s.startswith(pref) and len(s) > len(pref):
-                s = s[len(pref) :]
-        return s
-
-    sb_p = cat_dir / "Storyboard.md"
-    if sb_p.exists():
-        txt = sb_p.read_text(encoding="utf-8", errors="replace")
-        for m in re.finditer(r"\b([A-Za-z0-9_-]+)\.(?:heic|heif|jpg|jpeg|rw2|dng|pef|cr3|nef|arw)\b", txt, re.IGNORECASE):
-            stems.add(_norm_stem(m.group(1)))
+    has_built_timeline = False
     spec_p = cat_dir / "timeline_spec.json"
     if spec_p.exists():
         try:
             spec = json.loads(spec_p.read_text(encoding="utf-8"))
-            for c in spec.get("cuts") or []:
-                src = str((c or {}).get("source") or "")
+            cuts = spec.get("cuts") or []
+            overlays = spec.get("overlays") or []
+            if cuts or overlays:
+                has_built_timeline = True
+            for c in cuts:
+                src = str((c or {}).get("source") or (c or {}).get("file") or "")
                 if src:
-                    stems.add(_norm_stem(src))
-            for ov in spec.get("overlays") or []:
-                s_img = str((ov or {}).get("source_image") or "")
-                if s_img:
-                    stems.add(_norm_stem(s_img))
+                    stems.add(_normalize_movie_still_stem(src))
+            for ov in overlays:
+                for k_ov in ("source_image", "image_path", "photo_path", "still_path"):
+                    s_img = str((ov or {}).get(k_ov) or "")
+                    if s_img:
+                        stems.add(_normalize_movie_still_stem(s_img))
         except Exception:
             pass
+    for fc_p in cat_dir.glob("*.fcproj"):
+        try:
+            fc_txt = fc_p.read_text(encoding="utf-8", errors="replace")
+            has_built_timeline = True
+            for m_fc in re.finditer(
+                r'"path"\s*:\s*"([^"]+\.(?:heic|heif|jpg|jpeg|rw2|dng|pef|cr3|nef|arw|png))"',
+                fc_txt,
+                re.IGNORECASE,
+            ):
+                stems.add(_normalize_movie_still_stem(m_fc.group(1)))
+        except Exception:
+            pass
+    if not has_built_timeline:
+        sb_p = cat_dir / "Storyboard.md"
+        if sb_p.exists():
+            txt = sb_p.read_text(encoding="utf-8", errors="replace")
+            for m in re.finditer(r"\b([A-Za-z0-9_-]+)\.(?:heic|heif|jpg|jpeg|rw2|dng|pef|cr3|nef|arw)\b", txt, re.IGNORECASE):
+                stems.add(_normalize_movie_still_stem(m.group(1)))
     yt_p = cat_dir / "youtube_metadata.json"
     if yt_p.exists():
         try:
@@ -814,10 +837,208 @@ def _collect_referenced_still_stems(cat_dir: Optional[Path]) -> set[str]:
             for k_th in ("hero_image", "prop_cutout"):
                 th_v = str(ym.get(k_th) or "")
                 if th_v:
-                    stems.add(_norm_stem(th_v))
+                    stems.add(_normalize_movie_still_stem(th_v))
         except Exception:
             pass
     return stems
+
+
+def resolve_cataloged_movie_still_photo_ids(
+    cat_dir: Path | str,
+    lrcat_path: Optional[Path] = None,
+) -> list[int]:
+    """Read-only SQLite lookup returning `Adobe_images.id_local` IDs for stills truly used in `cat_dir` (current-event stills + unambiguous flashbacks, zero generic `IMG_xxxx` cross-year collisions)."""
+    cat_p = Path(cat_dir).expanduser().resolve()
+    eff_lrcat = lrcat_path
+    if eff_lrcat is None:
+        active_lr = find_active_lightroom_catalog()
+        if active_lr:
+            eff_lrcat = active_lr[0]
+    if not eff_lrcat or not eff_lrcat.exists() or not cat_p.exists():
+        return []
+
+    ev_id = resolve_project_event_id(cat_p) or f"2026/{cat_p.name}"
+    proj_year = ev_id.split("/")[0] if re.match(r"^\d{4}/", ev_id) else "2026"
+    locality_tok = "mallorca" if "mallorca" in ev_id.lower() else ("palm" if "palm" in ev_id.lower() else "")
+
+    native_proj_stems: set[str] = set()
+    man_p = cat_p / "project_manifest.json"
+    if man_p.exists():
+        try:
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            for item in man.get("media_inventory") or man.get("files") or []:
+                fn = str((item or {}).get("filename") or "")
+                ct = str((item or {}).get("creation_time_utc") or "")
+                if fn and ct.startswith(f"{proj_year}-"):
+                    native_proj_stems.add(_normalize_movie_still_stem(fn))
+        except Exception:
+            pass
+
+    still_exts = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".rw2", ".dng", ".pef", ".cr3", ".nef", ".arw", ".tif", ".tiff"}
+    used_entries: list[tuple[str, str, str]] = []
+    spec_p = cat_p / "timeline_spec.json"
+    if spec_p.exists():
+        try:
+            spec = json.loads(spec_p.read_text(encoding="utf-8"))
+            for c in spec.get("cuts") or []:
+                src = str((c or {}).get("source") or (c or {}).get("file") or "")
+                if src and ((c or {}).get("is_still") or Path(src).suffix.lower() in still_exts):
+                    used_entries.append((_normalize_movie_still_stem(src), src, json.dumps(c)))
+            for ov in spec.get("overlays") or []:
+                for k_ov in ("source_image", "image_path", "photo_path", "still_path"):
+                    src = str((ov or {}).get(k_ov) or "")
+                    if src:
+                        used_entries.append((_normalize_movie_still_stem(src), src, json.dumps(ov)))
+        except Exception:
+            pass
+    for fc_p in cat_p.glob("*.fcproj"):
+        try:
+            t = fc_p.read_text(encoding="utf-8", errors="replace")
+            for m_fc in re.finditer(
+                r'"path"\s*:\s*"([^"]+\.(?:heic|heif|jpg|jpeg|rw2|dng|pef|cr3|nef|arw|png))"',
+                t,
+                re.IGNORECASE,
+            ):
+                src = m_fc.group(1)
+                used_entries.append((_normalize_movie_still_stem(src), src, src))
+        except Exception:
+            pass
+    yt_p = cat_p / "youtube_metadata.json"
+    if yt_p.exists():
+        try:
+            ym = json.loads(yt_p.read_text(encoding="utf-8"))
+            for k_th in ("hero_image", "prop_cutout"):
+                if ym.get(k_th):
+                    src = str(ym[k_th])
+                    used_entries.append((_normalize_movie_still_stem(src), src, src))
+        except Exception:
+            pass
+
+    if not used_entries:
+        return []
+
+    sb_txt = (cat_p / "Storyboard.md").read_text(encoding="utf-8", errors="replace") if (cat_p / "Storyboard.md").exists() else ""
+    by_st_ctx: dict[str, list[tuple[str, str]]] = {}
+    skip_prefixes = ("bleequp_", "video_", "dji_", "card_", "polaroid_", "badge_", "bookend_", "thumb", "corner_map", "climb_", "hud_", "lower_third", "split_")
+    for st, src, ctx in used_entries:
+        if any(st.startswith(p) for p in skip_prefixes):
+            continue
+        if st.startswith("img_") and len(st) > 12 and st[4:].isdigit():
+            continue
+        by_st_ctx.setdefault(st, []).append((src, ctx))
+
+    if not by_st_ctx:
+        return []
+
+    try:
+        conn = sqlite3.connect(f"file:{eff_lrcat}?mode=ro", uri=True, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            placeholders = ",".join("?" for _ in by_st_ctx)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    img.id_local AS id_local,
+                    rf.absolutePath || f.pathFromRoot AS folder_path,
+                    fi.baseName AS base_name
+                FROM Adobe_images img
+                JOIN AgLibraryFile fi ON img.rootFile = fi.id_local
+                JOIN AgLibraryFolder f ON fi.folder = f.id_local
+                JOIN AgLibraryRootFolder rf ON f.rootFolder = rf.id_local
+                WHERE LOWER(fi.baseName) IN ({placeholders})
+                """,
+                tuple(by_st_ctx.keys()),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+    by_stem: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        b = str(r["base_name"] or "").strip().lower()
+        if b:
+            by_stem.setdefault(b, []).append(dict(r))
+
+    matched_ids: set[int] = set()
+    for st, ctx_list in sorted(by_st_ctx.items()):
+        cands = by_stem.get(st, [])
+        if not cands:
+            continue
+        # Strip self-project folder path strings before year scanning so `/2026/<project>/` does not inject a false "2026" hint
+        cleaned_ctx_parts = [
+            re.sub(rf"/{proj_year}/{re.escape(cat_p.name)}", "", src + " " + ctx, flags=re.IGNORECASE)
+            for src, ctx in ctx_list
+        ]
+        sb_lines = [ln for ln in sb_txt.splitlines() if st in ln.lower()]
+        stem_ctx = (" ".join(cleaned_ctx_parts) + " " + " ".join(sb_lines)).lower()
+
+        is_generic_img = bool(re.match(r"^img_e?\d{4}$", st))
+        cands_same_event = [c for c in cands if ev_id.lower() in str(c["folder_path"] or "").lower()]
+        cited_years = set(re.findall(r"\b(199\d|200\d|201\d|202[0-6])\b", stem_ctx))
+        non_proj_years = {y for y in cited_years if y != proj_year}
+
+        if not is_generic_img:
+            chosen = (
+                cands
+                if len(cands) == 1
+                else ([c for c in cands if any(y in str(c["folder_path"] or "") for y in cited_years)] or cands_same_event)
+            )
+            if len(chosen) == 1 or cands_same_event:
+                for c in (chosen if len(chosen) == 1 else cands_same_event):
+                    matched_ids.add(int(c["id_local"]))
+            continue
+
+        if cands_same_event and not (non_proj_years and f"lr:{st}" in stem_ctx):
+            for c in cands_same_event:
+                matched_ids.add(int(c["id_local"]))
+            continue
+
+        if st in native_proj_stems and f"lr:{st}" not in stem_ctx:
+            continue
+
+        cand_pool = list(cands)
+        if cited_years:
+            yr_filtered = [
+                c
+                for c in cand_pool
+                if any(f"/{y}/" in str(c["folder_path"] or "") or f"/{y}-" in str(c["folder_path"] or "") for y in cited_years)
+            ]
+            if yr_filtered:
+                cand_pool = yr_filtered
+        if len(cand_pool) > 1:
+            # Check explicit folder token mention (e.g. "patterson", "cabo", "mallorca", "palm")
+            tok_filtered = [
+                c
+                for c in cand_pool
+                if any(
+                    tok in stem_ctx and tok in str(c["folder_path"] or "").lower()
+                    for tok in ("patterson", "cabo", "mallorca", "palm", "santa cruz", "monterey")
+                )
+            ]
+            if tok_filtered:
+                cand_pool = tok_filtered
+        if len(cand_pool) > 1 and locality_tok:
+            loc_filtered = [c for c in cand_pool if locality_tok in str(c["folder_path"] or "").lower()]
+            if loc_filtered:
+                cand_pool = loc_filtered
+
+        if len(cand_pool) == 1:
+            c0 = cand_pool[0]
+            fp0 = str(c0["folder_path"] or "")
+            is_archival_or_same_year = (
+                f"/{proj_year}/" in fp0
+                or "archival_pulls" in stem_ctx
+                or "lr_published" in stem_ctx
+                or f"lr:{st}" in stem_ctx
+                or "flashback" in stem_ctx
+                or any(f"/{y}/" in fp0 for y in non_proj_years)
+                or (locality_tok and locality_tok in fp0.lower() and "/2025/" in fp0)
+            )
+            if is_archival_or_same_year:
+                matched_ids.add(int(c0["id_local"]))
+
+    return sorted(matched_ids)
 
 
 def _interpolate_gpx_for_utc(
@@ -1599,9 +1820,16 @@ def import_project_keeper_stills_to_lightroom(
             if open_lightroom_for_review and dest_paths_imported:
                 subprocess.run(["open", "-a", "Adobe Lightroom Classic"], check=False)
 
-        # Mark all Storyboard/timeline-used stills (both newly imported & already cataloged in `dest_dir`)
-        # with Color Label (`"green"`) + `"AGVS|Used in Movie"` keyword — leaving `Pick`/`Reject` flags untouched!
+        # Mark all Storyboard/timeline-used stills (both newly imported & already cataloged in `dest_dir`,
+        # plus any historical flashbacks already in `.lrcat`) with `AGVS|Movies|<project_name>` keyword,
+        # while applying Color Label (`"green"`) to newly-staged current-event stills — leaving `Pick`/`Reject` untouched!
+        movie_kw_path = f"AGVS|Movies|{cat_p.name}"
         existing_featured_on_disk = [p for p in all_featured_dest_paths if Path(p).exists()]
+        cataloged_movie_ids = resolve_cataloged_movie_still_photo_ids(cat_p, eff_lrcat)
+        kw_targets: list[str | int] = list(existing_featured_on_disk)
+        for cid in cataloged_movie_ids:
+            if cid not in kw_targets:
+                kw_targets.append(cid)
         if not dry_run and existing_featured_on_disk:
             if movie_used_color_label and movie_used_color_label.lower() != "none":
                 caller(
@@ -1611,11 +1839,12 @@ def import_project_keeper_stills_to_lightroom(
                         "label": movie_used_color_label.lower(),
                     },
                 )
+        if not dry_run and kw_targets:
             caller(
                 "set_keywords",
                 {
-                    "photo_ids": existing_featured_on_disk,
-                    "add_keywords": ["AGVS|Used in Movie"],
+                    "photo_ids": kw_targets,
+                    "add_keywords": [movie_kw_path],
                     "create_missing": True,
                 },
             )
