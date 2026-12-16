@@ -55,7 +55,7 @@
 - [x] Order **DJI Mic Mini (`2 TX + 1 RX + Charging Case`)** *(Delivered & calibrated Dec 2026: `NC: Strong` ON / yellow-green `TX1` LED + furry windscreen on bike; USB-C `RX` at dial `0` on iPhone 15 Pro)*.
 - [x] Install **`128GB` SanDisk Extreme `V30 A2` microSDXC card** *(`128 GB` + `47 GB` internal = `~3h 58m` continuous `4K30` matched to battery)*.
 - [x] Install **`83 mm` Cestbon Blendr** bottom GoPro prongs under Garmin Edge 1040 (`C1` forward) + **`DJI Osmo Flexible Mount`** under saddle/seat-tube (`C2` rear chase) + handlebar **DJI GPS Bluetooth Remote**.
-- [x] Configure Action 5 Pro to **`4K 30fps 10-bit BT.709` (`~92 Mbps`)**, `RockSteady ON` (`C1 Wide`) / `HorizonBalancing` (`C2`), `Orientation Lock: AUTO`, and `QuickCapture` enabled.
+- [x] Configure Action 5 Pro to **`4K 30fps 10-bit BT.709` (`~92 Mbps`)**, **`RockSteady ON`** across **3 active `QS` presets** (**`C1` *Hiker* `Standard`** [`1 click`], **`C2` *Bike* `Wide`** [`2 quick clicks`], **`C3` *Motorbike* `Ultra-Wide`** [`3 quick clicks`] — retiring `HorizonBalancing` on road bikes per Dec 14 field test; keeping **`4K120` Car Racing** & **`Daily` Low-Light Vlog** presets unchecked in `QS` for manual touch selection, with **Diving** planned for April 2027 Mallorca), `Orientation Lock: AUTO`, and `QuickCapture` enabled.
 - [x] Sync camera clock via DJI Mimo app and verify multi-camera timecode + GPX fusion across `DJI_*.MP4` + BleeqUP Rover `VIDEO_*.MP4` + iPhone `IMG_*.MOV` (`2026-12-12`, `2026-12-13`, `2026-12-14`).
 
 ---
