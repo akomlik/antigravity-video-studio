@@ -2192,10 +2192,11 @@ def resolve_cut_media_path(
 ) -> Path:
     """Resolves a cut source filename across generated AI restore assets, overlays, raw media, and archival folders."""
     candidates = (
+        overlays_dir / src,
+        proj_dir / "overlays" / src,
         proj_dir / src,
         proj_dir / "generated" / "ai_restore" / src,
         proj_dir / "generated" / "nb3" / src,
-        overlays_dir / src,
         raw_dir / src,
         raw_dir / "archival" / src,
         proj_dir / "archival" / src,
@@ -2608,6 +2609,8 @@ def build_fcproj_document(
         oname = ov["file"]
         if oname not in overlay_ids:
             p = overlays_dir / oname
+            if not p.exists() and (proj_dir / "overlays" / oname).exists():
+                p = proj_dir / "overlays" / oname
             is_ov_mov = p.suffix.lower() in (".mov", ".webm", ".mp4")
             ov_w, ov_h = (dim_fn(p, not is_ov_mov) if p.exists() else (seq_w, seq_h))
             overlay_dims[oname] = (ov_w, ov_h)
