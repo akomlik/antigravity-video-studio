@@ -92,6 +92,7 @@ PatchAction = Literal[
     "sanitize_wind_dsp",
     "sanitize_card_and_bookend_telemetry",
     "sanitize_card_semantics",
+    "rewrite_vo_cue",
     "demote_a1_dialog",
     "enforce_vertical_pip_blur",
     "none",
@@ -109,7 +110,7 @@ class QASpecPatch(BaseModel):
             "add_v3_bilingual_card, force_v3_png_cards, add_split_screen_labels, "
             "rebuild_overlay, trim_credits, extend_outro_hold, clamp_audio_to_v1, "
             "sanitize_wind_dsp, sanitize_card_and_bookend_telemetry, sanitize_card_semantics, "
-            "demote_a1_dialog, enforce_vertical_pip_blur, or none."
+            "rewrite_vo_cue, demote_a1_dialog, enforce_vertical_pip_blur, or none."
         ),
     )
     cut_num: Optional[int] = Field(default=None, description="1-based target cut_num in cuts[]")
@@ -132,9 +133,13 @@ class QASpecPatch(BaseModel):
     replacement_vo_text: Optional[str] = Field(
         default=None,
         description=(
-            "Optional concise first-person 4-beat VO text (Surprise -> Rationalization -> Conclusion -> Acceptance) "
-            "to transmute a demoted strained/windy or orphan solo A1 monologue."
+            "Concise fact-corrected or 4-beat first-person VO text (for `rewrite_vo_cue` on a factually contradicted A4 VO cue, "
+            "or `demote_a1_dialog` transmuting a solo A1 monologue)."
         ),
+    )
+    replacement_vo_text_ru: Optional[str] = Field(
+        default=None,
+        description="Optional fact-corrected Russian first-person VO text matching `replacement_vo_text`.",
     )
     new_card_title: Optional[str] = Field(default=None, description="Clean human-logical replacement title for a nonsensical/jargon V2 card")
     new_card_subtitle: Optional[str] = Field(default=None, description="Clean human-logical replacement subtitle/caption for a nonsensical/jargon V2 card")
@@ -2571,8 +2576,24 @@ def _build_cold_eyes_critic_prompt(
     edition: str,
     cuts_windows: list[dict[str, Any]],
     spec: dict[str, Any],
+    project_dir: Path | None = None,
 ) -> str:
-    """Construct the zero-history adversarial broadcast-QC prompt with a read-only Cut Index Table."""
+    """Construct the zero-history adversarial broadcast-QC prompt with read-only Cut, VO Text, Live A1 Subtitle & V2 Card tables."""
+    ed_key = (edition or "en").strip().lower()
+    ns_map: dict[str, str] = {}
+    if isinstance(spec.get("narration_scripts"), dict):
+        raw_ns = spec["narration_scripts"].get(ed_key) or spec["narration_scripts"].get("en") or {}
+        if isinstance(raw_ns, dict):
+            ns_map.update({str(k): str(v) for k, v in raw_ns.items()})
+    if project_dir is not None and (Path(project_dir) / "narration_scripts.json").exists():
+        try:
+            ns_doc = json.loads((Path(project_dir) / "narration_scripts.json").read_text(encoding="utf-8"))
+            file_ns = ns_doc.get(ed_key) or ns_doc.get("en") or {}
+            if isinstance(file_ns, dict):
+                ns_map.update({str(k): str(v) for k, v in file_ns.items()})
+        except Exception:
+            pass
+
     bd_cuts = {int(b["cut_num"]) for b in (spec.get("boosted_dialogs") or []) if isinstance(b, dict) and b.get("cut_num")}
     cut_rows = []
     for c in cuts_windows:
@@ -2582,11 +2603,27 @@ def _build_cold_eyes_critic_prompt(
             f"  Cut {cn:02d}: [{c['start_s']:6.2f}s .. {c['end_s']:6.2f}s] dur={c['dur']:5.2f}s "
             f"src={c.get('source')} src_in={c.get('src_in', 0.0)} rot={c.get('rotation_deg', 0.0)} [{dial_tag}]"
         )
-    vo_rows = [
-        f"  VO '{v.get('id')}': start_s={v.get('start_s')} max_dur_s={v.get('max_dur_s')}"
-        for v in (spec.get("vo_cues") or [])
-        if isinstance(v, dict)
-    ]
+    vo_rows = []
+    for v in (spec.get("vo_cues") or []):
+        if not isinstance(v, dict):
+            continue
+        vid = str(v.get("id") or "")
+        vtxt = str(ns_map.get(vid) or v.get(f"text_{ed_key}") or v.get("text") or "").strip()
+        txt_suffix = f" text={vtxt!r}" if vtxt else ""
+        vo_rows.append(f"  VO '{vid}': start_s={v.get('start_s')} max_dur_s={v.get('max_dur_s')}{txt_suffix}")
+
+    live_sub_rows = []
+    for ls in (spec.get("live_subtitles") or []):
+        if not isinstance(ls, dict):
+            continue
+        t_obj = ls.get("text")
+        if isinstance(t_obj, dict):
+            ls_txt = str(t_obj.get(ed_key) or t_obj.get("en") or next(iter(t_obj.values()), "")).strip()
+        else:
+            ls_txt = str(t_obj or "").strip()
+        if ls_txt:
+            live_sub_rows.append(f"  A1_SUB [{ls.get('start_s')}s .. {ls.get('end_s')}s]: {ls_txt!r}")
+
     rel_tier = str(spec.get("release_tier") or "main_feature").strip().lower()
     ov_rows = [
         f"  Overlay[{idx}] ({ov.get('kind')} file={ov.get('file')!r} @ {ov.get('start_s')}s): "
@@ -2601,7 +2638,7 @@ def _build_cold_eyes_critic_prompt(
         f"the rendered {edition.upper()}-edition review proxy of '{project_name}' (release_tier='{rel_tier}').\n"
         "You did NOT edit this video. Have ZERO mercy or confirmation bias. Watch and listen to EVERY "
         "SECOND of video and audio from 0.0s to EOF and report every visual, audio, graphic, or pacing defect.\n\n"
-        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 11 CATEGORIES):\n"
+        "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 12 CATEGORIES):\n"
         "1. **Camera Orientation (`P0`)**: Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
         "   -> If the cut is `[A1_DIALOG]`, recommend `action='cover_cut_video'` (so spoken A1 dialogue stays intact while replacing V1 video with an upright subclip); if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
@@ -2658,10 +2695,19 @@ def _build_cold_eyes_critic_prompt(
         "`release_tier='main_feature'` scenic/story film (camera mode labels are ONLY allowed when `release_tier='lab_exercise'` AND must label the camera/lens, never geography); "
         "(c) prints self-referential NLE/soundtrack meta-notes ('Pure Canyon Music', 'Music Swell', 'VO-Free', 'B-Roll') instead of describing the real place/moment; "
         "or (d) contains logically absurd, tautological, or visually contradicted claims.\n"
-        "   -> Recommend `sanitize_card_semantics` with `overlay_idx`, `overlay_file`, and concise real-world human replacements in `new_card_title` / `new_card_subtitle` (and `new_card_title_ru` / `new_card_subtitle_ru` if applicable).\n\n"
-        "READ-ONLY CUT, VO & V2 CARD INDEX (map timestamps to exact `cut_num` / `cue_id` / `overlay_idx`):\n"
+        "   -> Recommend `sanitize_card_semantics` with `overlay_idx`, `overlay_file`, and concise real-world human replacements in `new_card_title` / `new_card_subtitle` (and `new_card_title_ru` / `new_card_subtitle_ru` if applicable).\n"
+        "12. **Visual & Factual Claim Fact-Check — Rider Slip-of-the-Tongue Guard (`P1` — `visual_factual_contradiction`)**:\n"
+        "   - Riders speaking out loud at high heart rate (or dictating casual post-ride chat notes) frequently make slips of the tongue that flatly contradict the visible 4K video! "
+        "Fact-check EVERY physical, surface-material, signage, directional, numerical, and environmental claim in `VO CUES`, `LIVE A1 SUBTITLES`, and `V2 OVERLAY CARDS` against the actual frames on screen at that timestamp:\n"
+        "     * **Surface / Material Contradictions**: e.g., VO or speech calling poured light-grey jointed concrete slabs under a bridge 'wide-open asphalt' (or calling asphalt 'gravel/dirt').\n"
+        "     * **Signage / Landmark Contradictions**: misstating a bridge, street, trail, or storefront name visibly printed in the frame (e.g., `SUNRISE WAY`), or claiming a sign/divider/car is absent/present when the frame shows the opposite.\n"
+        "     * **Directional, Count & Weather Contradictions**: saying 'left' on a right turn, 'uphill' on a descent, miscounting visible riders/arches/lanes, or describing weather/lighting opposite to the image.\n"
+        "   - If an `A4` Voice-Over cue (`VO '<cue_id>'`) states a factual contradiction, flag `P1` `visual_factual_contradiction` and recommend `action='rewrite_vo_cue'` with `cue_id`, `replacement_vo_text` (fact-corrected sentence preserving the rider's exact structural observation and similar word count, e.g. 'wide-open concrete' instead of 'wide-open asphalt'), and `replacement_vo_text_ru`.\n"
+        "   - If a solo off-camera POV `[A1_DIALOG]` clip contains a spoken factual contradiction, flag `P1` `visual_factual_contradiction` and recommend `action='demote_a1_dialog'` with `cut_num` and fact-corrected `replacement_vo_text` (and `replacement_vo_text_ru`).\n\n"
+        "READ-ONLY CUT, VO, LIVE A1 SUBTITLE & V2 CARD INDEX (map timestamps to exact `cut_num` / `cue_id` / `overlay_idx`):\n"
         + "\n".join(cut_rows)
         + ("\nVO CUES:\n" + "\n".join(vo_rows) if vo_rows else "")
+        + ("\nLIVE A1 SUBTITLES:\n" + "\n".join(live_sub_rows) if live_sub_rows else "")
         + ("\nV2 OVERLAY CARDS:\n" + "\n".join(ov_rows) if ov_rows else "")
         + "\n\nReturn a strict JSON `QAReport`. Set `passed=true` ONLY if `p0_count == 0` and `p1_count == 0`."
     )
@@ -2812,6 +2858,7 @@ def run_multimodal_video_qa(
         edition=edition,
         cuts_windows=cuts_windows,
         spec=spec,
+        project_dir=proj_dir,
     )
 
     from agvs_core.concurrency import acquire_resource
@@ -3720,6 +3767,8 @@ def apply_qa_patches_to_timeline_spec(
                 act = "sanitize_card_and_bookend_telemetry"
             elif any(k in dtype for k in ("nonsensical", "meta_card", "card_copy", "camera_jargon", "illogical_card")):
                 act = "sanitize_card_semantics"
+            elif any(k in dtype for k in ("visual_factual", "factual_contradiction", "fact_check", "slip_of_tongue")):
+                act = "rewrite_vo_cue" if (patch.cue_id or target_cnum not in bd_cut_nums) else "demote_a1_dialog"
 
         lookup_ts = (
             (float(defect.start_s) + float(defect.end_s)) / 2.0
@@ -4533,12 +4582,91 @@ def apply_qa_patches_to_timeline_spec(
                             lang_bucket = {}
                             ns_doc[ed] = lang_bucket
                         lang_bucket[cue_id] = cleaned_vo
+                        raw_vo_ru = str(patch.replacement_vo_text_ru or "").strip()
+                        if raw_vo_ru:
+                            ru_bucket = ns_doc.get("ru")
+                            if not isinstance(ru_bucket, dict):
+                                ru_bucket = {}
+                                ns_doc["ru"] = ru_bucket
+                            ru_bucket[cue_id] = _strip_unmatched_parens(
+                                sanitize_display_telemetry_text(raw_vo_ru, field_role="bookend_label")
+                            ).strip()
                         ns_path.write_text(json.dumps(ns_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                         vo_transmuted_id = cue_id
 
             applied_actions.append(
                 f"demote_a1_dialog(cut_num={target_cnum}, a1_gain={new_a1_gain}, vo_cue={vo_transmuted_id or 'none'})"
             )
+
+        # 16b. `rewrite_vo_cue` (Fact-check correction of visually contradicted A4 VO claims, e.g. 'asphalt' -> 'concrete')
+        elif act == "rewrite_vo_cue":
+            raw_new_vo = str(patch.replacement_vo_text or "").strip()
+            raw_new_vo_ru = str(patch.replacement_vo_text_ru or "").strip()
+            vo_cues_list = [v for v in (spec.get("vo_cues") or []) if isinstance(v, dict)]
+            target_vo: dict[str, Any] | None = None
+            if patch.cue_id:
+                target_vo = next((v for v in vo_cues_list if str(v.get("id") or "") == str(patch.cue_id)), None)
+            if target_vo is None and vo_cues_list:
+                # Match VO cue overlapping defect timestamp window
+                d0, d1 = float(defect.start_s), max(float(defect.end_s), float(defect.start_s) + 0.5)
+                best_ov = -1.0
+                for v in vo_cues_list:
+                    vs0 = float(v.get("start_s") or 0.0)
+                    vs1 = vs0 + float(v.get("max_dur_s") or 6.0)
+                    ov_len = min(d1, vs1) - max(d0, vs0)
+                    if ov_len > best_ov:
+                        best_ov = ov_len
+                        target_vo = v
+
+            if target_vo is not None and (raw_new_vo or raw_new_vo_ru):
+                cid = str(target_vo.get("id") or "").strip()
+                cleaned_en = _strip_unmatched_parens(
+                    sanitize_display_telemetry_text(raw_new_vo, field_role="bookend_label")
+                ).strip() if raw_new_vo else ""
+                cleaned_ru = _strip_unmatched_parens(
+                    sanitize_display_telemetry_text(raw_new_vo_ru, field_role="bookend_label")
+                ).strip() if raw_new_vo_ru else ""
+
+                if cleaned_en and "text" in target_vo:
+                    target_vo["text"] = cleaned_en
+                if cleaned_ru and "text_ru" in target_vo:
+                    target_vo["text_ru"] = cleaned_ru
+
+                ns_path = proj_dir / "narration_scripts.json"
+                ns_doc_rw: dict[str, Any] = {}
+                if ns_path.exists():
+                    try:
+                        ns_doc_rw = json.loads(ns_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        ns_doc_rw = {}
+                mutated_langs: list[str] = []
+                if cleaned_en:
+                    b_ed = ns_doc_rw.get(ed)
+                    if not isinstance(b_ed, dict):
+                        b_ed = {}
+                        ns_doc_rw[ed] = b_ed
+                    b_ed[cid] = cleaned_en
+                    mutated_langs.append(ed)
+                if cleaned_ru:
+                    b_ru = ns_doc_rw.get("ru")
+                    if not isinstance(b_ru, dict):
+                        b_ru = {}
+                        ns_doc_rw["ru"] = b_ru
+                    b_ru[cid] = cleaned_ru
+                    if "ru" not in mutated_langs:
+                        mutated_langs.append("ru")
+                if mutated_langs:
+                    ns_path.write_text(json.dumps(ns_doc_rw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    # Invalidate cached synthesized TTS WAVs & full_audio mixes for mutated languages so next rebuild re-voices!
+                    scratch_d = resolve_project_scratch_file(proj_dir, "camera_audio_master.wav").parent
+                    for lg in mutated_langs:
+                        for base_d in {proj_dir, scratch_d}:
+                            if base_d.exists():
+                                for stale_vo in base_d.glob(f"voiceover_{lg}_{cid}*.wav"):
+                                    stale_vo.unlink(missing_ok=True)
+                                for stale_mix in (f"full_audio_{lg}.wav", f"full_audio_{lg}.m4a", f"vo_master_{lg}.wav"):
+                                    (base_d / stale_mix).unlink(missing_ok=True)
+                    applied_actions.append(f"rewrite_vo_cue(cue_id='{cid}', langs={mutated_langs})")
 
         # 17. `enforce_vertical_pip_blur` (Ban sharp 9:16 Hall-of-Mirrors side clones)
         elif act == "enforce_vertical_pip_blur":
@@ -4581,9 +4709,10 @@ def apply_qa_patches_to_timeline_spec(
                 lsub["end_s"] = final_total_v1_s
 
     new_serialized = json.dumps(spec, sort_keys=True)
-    spec_mutated = new_serialized != orig_serialized
-    if spec_mutated:
+    spec_file_changed = new_serialized != orig_serialized
+    if spec_file_changed:
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    spec_mutated = spec_file_changed or any(a.startswith("rewrite_vo_cue(") for a in applied_actions)
 
     return {
         "applied_count": len(applied_actions),

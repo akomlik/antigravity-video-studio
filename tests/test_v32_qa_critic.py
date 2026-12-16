@@ -1573,9 +1573,10 @@ def test_demote_a1_dialog_effort_mismatch_and_orphan_utterance_transmutation(tmp
     spec_path = proj_dir / "timeline_spec.json"
     spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    prompt_txt = _build_cold_eyes_critic_prompt(proj_dir.name, "en", [], spec)
-    assert "CHECK ALL 11 CATEGORIES" in prompt_txt
+    prompt_txt = _build_cold_eyes_critic_prompt(proj_dir.name, "en", [], spec, project_dir=proj_dir)
+    assert "CHECK ALL 12 CATEGORIES" in prompt_txt
     assert "nonsensical_or_meta_card_copy" in prompt_txt
+    assert "visual_factual_contradiction" in prompt_txt
     assert "strained_or_windy_a1_effort_mismatch" in prompt_txt
     assert "orphan_out_of_context_utterance" in prompt_txt
     assert "demote_a1_dialog" in prompt_txt
@@ -1711,6 +1712,94 @@ def test_card_semantic_sanity_blocks_ultra_wide_descent_and_heals_cleanly(tmp_pa
         d for d in run_deterministic_qa_audit(proj_dir, run_media_probes=False) if d.defect_type == "nonsensical_or_meta_card_copy"
     ]
     assert post_defects == []
+
+
+def test_visual_factual_contradiction_rewrites_vo_cue_and_invalidates_cached_tts(tmp_path: Path):
+    from agvs_core.qa_critic import _build_cold_eyes_critic_prompt
+
+    proj_dir = tmp_path / "2026-12-14_Sunrise_Way_Fact_Check"
+    proj_dir.mkdir(parents=True)
+
+    ns_path = proj_dir / "narration_scripts.json"
+    ns_path.write_text(
+        json.dumps(
+            {
+                "en": {
+                    "cue_sunrise_bridge": (
+                        "Under this bridge, the painted bike path bends into a sharp ninety-degree turn "
+                        "— even though the entire apron is wide-open asphalt you could slice straight across diagonally."
+                    )
+                },
+                "ru": {
+                    "cue_sunrise_bridge": (
+                        "Под этим мостом разметка делает резкий поворот на девяносто градусов — "
+                        "хотя вся площадка вокруг покрыта широким открытым асфальтом."
+                    )
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    stale_vo_en = proj_dir / "voiceover_en_cue_sunrise_bridge_paced.wav"
+    stale_vo_ru = proj_dir / "voiceover_ru_cue_sunrise_bridge_paced.wav"
+    stale_mix_en = proj_dir / "full_audio_en.m4a"
+    for p in (stale_vo_en, stale_vo_ru, stale_mix_en):
+        p.write_bytes(b"STALE_AUDIO")
+
+    spec = {
+        "project_name": proj_dir.name,
+        "primary_language": "en",
+        "cuts": [{"cut_num": 1, "source": "VIDEO_SUNRISE.MP4", "src_in": 10.0, "dur": 14.0}],
+        "vo_cues": [{"id": "cue_sunrise_bridge", "start_s": 1.0, "max_dur_s": 12.2}],
+        "live_subtitles": [{"start_s": 1.0, "end_s": 13.0, "text": {"en": "wide-open asphalt under Sunrise Way"}}],
+    }
+    spec_path = proj_dir / "timeline_spec.json"
+    spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+    # 1. Verify prompt exposes full VO script text & live A1 subtitles to Gemini 4 Carbon for pixel-level fact-checking
+    prompt_txt = _build_cold_eyes_critic_prompt(proj_dir.name, "en", [], spec, project_dir=proj_dir)
+    assert "wide-open asphalt you could slice straight across diagonally" in prompt_txt
+    assert "LIVE A1 SUBTITLES:" in prompt_txt
+    assert "visual_factual_contradiction" in prompt_txt
+
+    # 2. Verify `rewrite_vo_cue` updates EN + RU narration scripts and purges stale TTS WAVs & full_audio mix
+    defects = [
+        QADefect(
+            severity="P1",
+            start_s=1.0,
+            end_s=13.0,
+            defect_type="visual_factual_contradiction",
+            description="VO claims 'wide-open asphalt' under Sunrise Way bridge, but the frame clearly shows poured light-grey concrete slabs.",
+            source="multimodal",
+            recommended_spec_patch=QASpecPatch(
+                action="rewrite_vo_cue",
+                cue_id="cue_sunrise_bridge",
+                replacement_vo_text=(
+                    "Under this bridge, the painted bike path bends into a sharp ninety-degree turn "
+                    "— even though the entire apron is wide-open concrete you could slice straight across diagonally."
+                ),
+                replacement_vo_text_ru=(
+                    "Под этим мостом разметка делает резкий поворот на девяносто градусов — "
+                    "хотя вся площадка вокруг залита широким открытым бетоном."
+                ),
+            ),
+        )
+    ]
+
+    heal_res = apply_qa_patches_to_timeline_spec(spec_path, defects)
+    assert heal_res["spec_mutated"] is True
+    assert any("rewrite_vo_cue" in a for a in heal_res["actions"])
+
+    updated_ns = json.loads(ns_path.read_text(encoding="utf-8"))
+    assert "wide-open concrete" in updated_ns["en"]["cue_sunrise_bridge"]
+    assert "asphalt" not in updated_ns["en"]["cue_sunrise_bridge"]
+    assert "бетоном" in updated_ns["ru"]["cue_sunrise_bridge"]
+    assert not stale_vo_en.exists()
+    assert not stale_vo_ru.exists()
+    assert not stale_mix_en.exists()
+
 
 
 
