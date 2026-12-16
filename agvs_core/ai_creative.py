@@ -96,13 +96,18 @@ def extract_16x9_frame(source_path: Path, out_jpg: Path, timestamp_sec: float = 
     ffmpeg_bin = find_binary("ffmpeg")
     ext = source_path.suffix.lower()
     if ext in {".mp4", ".mov", ".m4v"}:
+        ts = max(0.0, float(timestamp_sec))
+        pre_seek = round(max(0.0, ts - 2.0), 3)
+        rel_seek = round(max(0.0, ts - pre_seek), 3)
+        pre_args = ["-ss", f"{pre_seek:.3f}"] if pre_seek > 0.01 else []
+        post_args = ["-ss", f"{rel_seek:.3f}"] if rel_seek > 0.001 else []
         cmd = [
             ffmpeg_bin,
             "-y",
-            "-ss",
-            f"{timestamp_sec:.2f}",
+            *pre_args,
             "-i",
             str(source_path),
+            *post_args,
             "-frames:v",
             "1",
             "-vf",

@@ -109,9 +109,10 @@ def test_vector_overlays_zero_png_clutter_and_png_opt_out(tmp_path: Path) -> Non
 
     res_vec = render_declarative_overlays(spec_overlays, ov_dir, overlay_render_mode="vector_graphics")
     assert not list(ov_dir.glob("badge_*.png")), "Vector graphics mode must not clutter overlays/ with badge PNGs!"
-    assert not list(ov_dir.glob("sub_*.png")), "Vector graphics mode must not clutter overlays/ with subtitle PNGs!"
+    # QA #05 (v3.2): V3 translation_subtitle cards ALWAYS render deterministic 4K Pillow PNGs (use_vector_gfx=False)
+    assert (ov_dir / "sub_01_en.png").exists()
     assert is_vector_graphic_overlay(res_vec["en"][0])
-    assert is_vector_graphic_overlay(res_vec["en"][1])
+    assert not is_vector_graphic_overlay(res_vec["en"][1])
     assert res_vec["ru"][0]["vector_graphic"]["title"].startswith("Велотрасса")
 
     # Explicit PNG fallback still renders raster PNGs on disk
@@ -236,9 +237,10 @@ def test_fcproj_v19_vector_graphics_and_3cam_luts_headless_render(tmp_path: Path
     v2_clip = seq["video_tracks"][1]["items"][0]
     v3_clip = seq["video_tracks"][2]["items"][0]
     assert v2_clip["scale_to_frame"] is False
-    assert v3_clip["scale_to_frame"] is False
+    # QA #05 (v3.2): V3 translation_subtitle cards render deterministic 4K Pillow PNGs (never shrunken vector boxes)
+    assert v3_clip["scale_to_frame"] is True
     assert any(e["effect"] == "graphic_shape" for e in v2_clip["effects"])
-    assert any(e["effect"] == "graphic_text" for e in v3_clip["effects"])
+    assert not any(e["effect"] == "graphic_text" for e in v3_clip["effects"])
     assert seq["video_tracks"][0]["items"][0]["effects"][0]["effect"] == "lumetri"
     # Guard against `gpufx.rs:616` CPU Rayon fallback (~800% CPU): V1 lumetri must remain 100% Metal-GPU-capable!
     v1_lum_params = seq["video_tracks"][0]["items"][0]["effects"][0]["params"]
@@ -265,7 +267,7 @@ def test_fcproj_v19_vector_graphics_and_3cam_luts_headless_render(tmp_path: Path
             # must show bright Warm Parchment pixels (~244, 239, 230), distinct from dark slate background (~34, 48, 66)!
             bg_px = im.getpixel((1750, 500))
             badge_max_r = max(im.getpixel((x, 95))[0] for x in range(100, 400, 15))
-            sub_max_r = max(im.getpixel((x, 1015))[0] for x in range(700, 1200, 15))
+            sub_max_r = max(im.getpixel((x, 960))[0] for x in range(700, 1200, 15))
             assert badge_max_r > bg_px[0] + 150, f"Expected Warm Parchment badge on top-left, got max_r={badge_max_r} vs bg {bg_px}"
             assert sub_max_r > bg_px[0] + 150, f"Expected Warm Parchment V3 subtitle at bottom-center, got max_r={sub_max_r} vs bg {bg_px}"
 

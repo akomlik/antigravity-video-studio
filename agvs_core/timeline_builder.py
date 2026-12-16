@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import array
 import datetime as dt
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
+import agvs_core.audio_dsp as _audio_dsp_mod
+import agvs_core.bookends as _bookends_mod
+import agvs_core.vintage_cards as _vintage_cards_mod
 from agvs_core.audio_dsp import (
     BGM_DUCK_RAMP_S,
     DEFAULT_BGM_DUCK_DB,
@@ -78,6 +84,28 @@ TICKS_PER_SEC = 254016000000
 PRESET_4K_MATCH_SOURCE = "Match Source – Adaptive High Bitrate"
 PRESET_FLICKR_1080P_LANDSCAPE = "YouTube 1080p Full HD"
 PRESET_FLICKR_1080P_PORTRAIT = "YouTube Shorts 1080×1920"
+
+A1_BOUNDARY_FADE_S: float = float(getattr(_audio_dsp_mod, "A1_BOUNDARY_FADE_S", 0.35))
+BGM_SPEECH_MERGE_GAP_S: float = float(getattr(_audio_dsp_mod, "BGM_SPEECH_MERGE_GAP_S", 2.5))
+MAX_OUTRO_DIP_TO_BLACK_S: float = 0.8
+MIN_OUTRO_READABLE_HOLD_S: float = 4.5
+VO_PEAK_MAX_DRIFT_S: float = 3.0
+
+
+class MidGopStreamCopyError(ValueError):
+    """Raised when an FFmpeg subclip/overlay command attempts mid-GOP stream copy (`-c copy` / `-c:v copy`)."""
+
+
+class AudioTrackDurationOverflowError(ValueError):
+    """Raised when an audio track exceeds `total_v1_ticks` or fails `total_v1_ticks == max_audio_track_ticks`."""
+
+
+class VOTelemetryPeakSyncError(ValueError):
+    """Raised when a speed/wattage-citing VO cue lags or leads the actual telemetry peak by > `VO_PEAK_MAX_DRIFT_S`."""
+
+
+class MidWordCutChopError(ValueError):
+    """Raised when a closing/live-speech A1 cut terminates mid-utterance instead of a >= 0.50s silence valley."""
 
 
 def sanitize_caption_text(text: str) -> str:
@@ -238,6 +266,135 @@ def ensure_x3_left_viewport_still(src_path: Path, overlays_dir: Path) -> Path:
     return out_p
 
 
+def build_idr_safe_seek_args(
+    src_in: float,
+    dur: float,
+    pre_roll_s: float = 2.0,
+    tail_pad_s: float = 0.5,
+) -> tuple[list[str], float]:
+    """
+    Build two-stage IDR-keyframe-safe FFmpeg input arguments (`pre_input_args, post_decode_offset_s`).
+    Pre-seeks `>= pre_roll_s` (default 2.0s) BEFORE `src_in` so 10-bit HEVC / H.264 decoders ingest
+    at least 1-2 clean IDR keyframes prior to `post_decode_offset_s`, eliminating mid-GOP macroblock datamosh.
+    """
+    target_in = max(0.0, float(src_in))
+    coarse_seek = round(max(0.0, target_in - max(0.5, float(pre_roll_s))), 3)
+    accurate_offset = round(max(0.0, target_in - coarse_seek), 3)
+    read_span = round(accurate_offset + max(0.05, float(dur)) + max(0.0, float(tail_pad_s)), 3)
+    pre_args: list[str] = []
+    if coarse_seek > 0.01:
+        pre_args.extend(["-ss", f"{coarse_seek:.3f}"])
+    pre_args.extend(["-t", f"{read_span:.3f}"])
+    return pre_args, accurate_offset
+
+
+def assert_no_mid_gop_stream_copy(cmd: list[str]) -> None:
+    """
+    Guardrail (QA #02): Forbid `-c copy` / `-c:v copy` / `-vcodec copy` whenever an FFmpeg command
+    slices or seeks a video subclip (`-ss > 0`, `-t`, `-to`, or `trim=`). Full-stream 0.0s remuxing
+    when swapping audio/subtitle tracks is allowed.
+    """
+    tokens = [str(tok) for tok in cmd]
+    uses_video_stream_copy = False
+    for i, tok in enumerate(tokens[:-1]):
+        if tok in ("-c", "-codec", "-c:v", "-codec:v", "-vcodec") and tokens[i + 1].strip().lower() == "copy":
+            uses_video_stream_copy = True
+            break
+    if not uses_video_stream_copy:
+        return
+
+    has_seek_or_trim = False
+    for i, tok in enumerate(tokens[:-1]):
+        if tok == "-ss":
+            try:
+                if float(tokens[i + 1]) > 0.001:
+                    has_seek_or_trim = True
+                    break
+            except ValueError:
+                has_seek_or_trim = True
+                break
+        if tok in ("-t", "-to"):
+            has_seek_or_trim = True
+            break
+        if tok in ("-vf", "-filter:v", "-filter_complex") and "trim=" in tokens[i + 1]:
+            has_seek_or_trim = True
+            break
+    if has_seek_or_trim:
+        raise MidGopStreamCopyError(
+            f"Mid-GOP `-c:v copy` subclip slicing is banned (causes HEVC/H.264 missing-I-frame datamosh): {tokens}"
+        )
+
+
+def extract_idr_safe_video_subclip(
+    src_path: Path,
+    out_path: Path,
+    src_in: float,
+    dur: float,
+    *,
+    codec: str = "hevc_videotoolbox",
+    bitrate: str = "45M",
+    fps: int = 30,
+    rotation_deg: float = 0.0,
+    pre_roll_s: float = 2.0,
+    dry_run: bool = False,
+) -> list[str]:
+    """
+    Extract a frame-accurate, closed-GOP H.264/HEVC subclip using IDR-safe pre-roll seeking
+    and `trim`/`setpts=PTS-STARTPTS` (NEVER `-c copy`).
+    """
+    ffmpeg_bin = find_binary("ffmpeg", required=not dry_run) or "ffmpeg"
+    pre_args, rel_in = build_idr_safe_seek_args(src_in, dur, pre_roll_s=pre_roll_s, tail_pad_s=0.5)
+    rot = float(rotation_deg or 0.0) % 360.0
+    rot_f = (
+        "hflip,vflip,"
+        if abs(rot - 180.0) < 1.0
+        else (f"rotate={rot}*PI/180:fillcolor=black," if abs(rot) > 0.05 and abs(rot - 360.0) > 0.05 else "")
+    )
+    vf = f"trim=start={rel_in:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,{rot_f}fps={int(fps)},format=yuv420p"
+    af = f"atrim=start={rel_in:.3f}:duration={dur:.3f},asetpts=PTS-STARTPTS"
+    v_tag_args = ["-tag:v", "hvc1"] if "hevc" in codec else []
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        *pre_args,
+        "-i",
+        str(src_path),
+        "-vf",
+        vf,
+        "-af",
+        af,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c:v",
+        codec,
+        "-b:v",
+        bitrate,
+        "-g",
+        str(int(fps)),
+        *v_tag_args,
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        str(out_path),
+    ]
+    assert_no_mid_gop_stream_copy(cmd)
+    if not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(cmd, check=True, capture_output=True)
+    return cmd
+
+
 def ensure_blur_pillarbox_video(
     src_path: Path,
     src_in: float,
@@ -255,10 +412,11 @@ def ensure_blur_pillarbox_video(
         return out_p
 
     ffmpeg_bin = find_binary("ffmpeg", required=True)
+    pre_args, rel_in = build_idr_safe_seek_args(src_in, dur + 0.5, pre_roll_s=2.0, tail_pad_s=0.5)
     fg_h = max(2, ((seq_h - 64) // 2) * 2)
     fg_w_max = max(2, ((seq_w - 128) // 2) * 2)
     vf = (
-        f"[0:v]trim=start={src_in:.3f}:duration={dur + 0.5:.3f},setpts=PTS-STARTPTS,fps=30,split=2[bg][fg];"
+        f"[0:v]trim=start={rel_in:.3f}:duration={dur + 0.5:.3f},setpts=PTS-STARTPTS,fps=30,split=2[bg][fg];"
         f"[bg]scale=960:540:force_original_aspect_ratio=increase,crop=960:540,"
         f"gblur=sigma=22,eq=brightness=-0.16,scale={seq_w}:{seq_h}[bgout];"
         f"[fg]scale={fg_w_max}:{fg_h}:force_original_aspect_ratio=decrease,"
@@ -266,9 +424,10 @@ def ensure_blur_pillarbox_video(
         f"pad=iw+8:ih+8:4:4:color=0xFAF6EE[fgout];"
         f"[bgout][fgout]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuv420p[vout]"
     )
-    af = f"atrim=start={src_in:.3f}:duration={dur + 0.5:.3f},asetpts=PTS-STARTPTS"
+    af = f"atrim=start={rel_in:.3f}:duration={dur + 0.5:.3f},asetpts=PTS-STARTPTS"
     cmd = [
         ffmpeg_bin, "-y",
+        *pre_args,
         "-i", str(src_path),
         "-filter_complex", vf,
         "-map", "[vout]",
@@ -276,11 +435,13 @@ def ensure_blur_pillarbox_video(
         "-af", af,
         "-c:v", "h264_videotoolbox",
         "-b:v", "35M",
+        "-g", "30",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "192k",
         str(out_p),
     ]
+    assert_no_mid_gop_stream_copy(cmd)
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     return out_p
 
@@ -308,6 +469,216 @@ def verify_and_repair_v1_continuity(seq: dict[str, Any]) -> int:
     return repaired_gaps
 
 
+def _resolve_default_outro_duration_s() -> float:
+    return float(getattr(_bookends_mod, "DEFAULT_OUTRO_DURATION_S", 5.5))
+
+
+def _compute_bookends_cache_hash(bookends_cfg: dict[str, Any]) -> str:
+    fn = getattr(_bookends_mod, "compute_bookends_cache_hash", None)
+    if callable(fn):
+        return str(fn(bookends_cfg))
+    ver = str(getattr(_bookends_mod, "BOOKENDS_CACHE_VERSION", "v3.2_mobile_credits_55s"))
+    return hashlib.sha256((f"{ver}:" + json.dumps(bookends_cfg, sort_keys=True)).encode("utf-8")).hexdigest()[:16]
+
+
+def compute_closing_dip_to_black_ticks(
+    last_clip: dict[str, Any],
+    ticks_per_frame: int = TICKS_PER_SEC // 30,
+) -> int:
+    """
+    Compute closing `dip_to_black` duration in ticks:
+    - When `last_clip` is `bookend_outro*`, cap `dip_to_black` strictly to `<= MAX_OUTRO_DIP_TO_BLACK_S` (0.8s,
+      targeting ~0.55s on 5.3-5.5s outros) and preserve `>= 4.5s` of 100% readable full-opacity credits
+      whenever `outro_dur >= 4.7s` (without producing >0.1s trailing pitch-black frames).
+    - For regular closing clips, use standard 1.5s cinema `dip_to_black`.
+    """
+    clip_dur_ticks = int(last_clip.get("duration", 0))
+    clip_name = str(last_clip.get("name", "")).lower()
+    if clip_name.startswith("bookend_outro"):
+        dur_s = clip_dur_ticks / float(TICKS_PER_SEC)
+        spare_after_hold_s = max(0.20, dur_s - MIN_OUTRO_READABLE_HOLD_S)
+        target_cap_s = 0.55 if dur_s >= 5.05 else MAX_OUTRO_DIP_TO_BLACK_S
+        fade_s = min(MAX_OUTRO_DIP_TO_BLACK_S, target_cap_s, spare_after_hold_s, max(0.20, dur_s * 0.5))
+        fade_frames = max(6, min(int(round(MAX_OUTRO_DIP_TO_BLACK_S * 30)), int(round(fade_s * 30))))
+        return min(clip_dur_ticks, fade_frames * ticks_per_frame)
+    return min(int(1.5 * TICKS_PER_SEC), max(ticks_per_frame * 6, clip_dur_ticks // 2))
+
+
+def sanitize_v1_transitions_for_clean_decode(
+    v1_transitions: list[dict[str, Any]],
+    v1_items: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    1. Upgrade auto-generated `luma_fade` transitions to smooth `cross_dissolve` (unless explicitly
+       requested in `cuts_spec`), preventing luminance-threshold posterized cutout artifacts on HEVC entries.
+    2. Enforce `compute_closing_dip_to_black_ticks` on the closing `dip_to_black` transition so `bookend_outro`
+       credits hold at 100% legibility for `>= 4.5s`.
+    """
+    explicit_luma_to_ids: set[int] = set()
+    if cuts_spec and len(cuts_spec) == len(v1_items):
+        for idx, cut in enumerate(cuts_spec):
+            tr_in = cut.get("transition_in")
+            tr_name = (
+                tr_in.get("effect", "")
+                if isinstance(tr_in, dict)
+                else (str(tr_in) if isinstance(tr_in, str) else "")
+            ).strip().lower()
+            if tr_name == "luma_fade":
+                explicit_luma_to_ids.add(int(v1_items[idx]["id"]))
+
+    ticks_per_frame = TICKS_PER_SEC // 30
+    last_clip = v1_items[-1] if v1_items else None
+    out: list[dict[str, Any]] = []
+    for tr in v1_transitions:
+        tr_copy = dict(tr)
+        eff = dict(tr_copy.get("effect") or {})
+        if eff.get("effect") == "luma_fade" and tr_copy.get("to") not in explicit_luma_to_ids:
+            eff = {"effect": "cross_dissolve", "enabled": True, "params": {}}
+            tr_copy["effect"] = eff
+        if last_clip is not None and tr_copy.get("to") is None and eff.get("effect") == "dip_to_black":
+            fade_ticks = compute_closing_dip_to_black_ticks(last_clip, ticks_per_frame=ticks_per_frame)
+            last_end_ticks = int(last_clip["start"]) + int(last_clip["duration"])
+            tr_copy["duration"] = fade_ticks
+            tr_copy["start"] = max(int(last_clip["start"]), last_end_ticks - fade_ticks)
+        out.append(tr_copy)
+    return out
+
+
+def clamp_bgm_tracks_to_duration(
+    bgm_tracks_spec: list[dict[str, Any]] | None,
+    total_v1_s: float,
+) -> list[dict[str, Any]] | None:
+    """Clamp declarative `bgm_tracks` windows strictly to `[0.0, total_v1_s]` so BGM never outlasts V1 video."""
+    if not bgm_tracks_spec:
+        return bgm_tracks_spec
+    cap_s = round(max(0.1, float(total_v1_s)), 4)
+    clamped: list[dict[str, Any]] = []
+    for item in bgm_tracks_spec:
+        if not isinstance(item, dict):
+            continue
+        st = max(0.0, float(item.get("start_s", 0.0)))
+        if st >= cap_s - 0.03:
+            continue
+        ed_raw = float(item.get("end_s", cap_s))
+        ed = min(ed_raw, cap_s)
+        if ed - st < 0.05:
+            continue
+        upd = dict(item)
+        upd["start_s"] = round(st, 4)
+        upd["end_s"] = round(ed, 4)
+        clamped.append(upd)
+    if clamped and clamped[-1]["end_s"] < cap_s:
+        clamped[-1]["end_s"] = cap_s
+    return clamped
+
+
+def clamp_and_assert_audio_tracks_to_v1(seq: dict[str, Any]) -> tuple[int, int]:
+    """
+    Strictly clamp all audio track items & transitions (`A1..A5`) and overlay tracks (`V2..V4`)
+    to `total_v1_ticks`, align `A2` music tail exactly to `total_v1_ticks` when present, and
+    assert `total_v1_ticks == max_audio_track_ticks` (or `max_audio_track_ticks <= total_v1_ticks` when un-scored).
+    """
+    video_tracks = seq.get("video_tracks", [])
+    if not video_tracks or not video_tracks[0].get("items"):
+        return (0, 0)
+    verify_and_repair_v1_continuity(seq)
+    v1_items = video_tracks[0]["items"]
+    total_v1_ticks = int(v1_items[-1]["start"]) + int(v1_items[-1]["duration"])
+    ticks_per_frame = TICKS_PER_SEC // 30
+
+    for ov_track in video_tracks[1:]:
+        kept_ov: list[dict[str, Any]] = []
+        for it in ov_track.get("items", []):
+            st = int(it.get("start", 0))
+            if st >= total_v1_ticks:
+                continue
+            dur = min(int(it.get("duration", 0)), total_v1_ticks - st)
+            if dur >= ticks_per_frame:
+                it["duration"] = dur
+                kept_ov.append(it)
+        ov_track["items"] = kept_ov
+
+    audio_tracks = seq.get("audio_tracks", [])
+    has_a2_items = False
+    for a_idx, atrack in enumerate(audio_tracks):
+        kept_a: list[dict[str, Any]] = []
+        for it in atrack.get("items", []):
+            st = int(it.get("start", 0))
+            if st >= total_v1_ticks:
+                continue
+            dur = min(int(it.get("duration", 0)), total_v1_ticks - st)
+            if dur > 0:
+                it["duration"] = dur
+                kept_a.append(it)
+        kept_a.sort(key=lambda x: int(x.get("start", 0)))
+        if a_idx == 1 and kept_a:
+            has_a2_items = True
+            last_a2 = kept_a[-1]
+            a2_end = int(last_a2["start"]) + int(last_a2["duration"])
+            # Eliminate 1-3 frame rounding shortfall on A2 so total_v1_ticks == max_audio_track_ticks
+            if 0 < (total_v1_ticks - a2_end) <= ticks_per_frame * 4:
+                last_a2["duration"] = total_v1_ticks - int(last_a2["start"])
+        atrack["items"] = kept_a
+
+        valid_ids = {int(it["id"]) for it in kept_a if "id" in it}
+        kept_tr: list[dict[str, Any]] = []
+        for tr in atrack.get("transitions", []):
+            frm = tr.get("from")
+            to = tr.get("to")
+            if frm is not None and int(frm) not in valid_ids:
+                continue
+            if to is not None and int(to) not in valid_ids:
+                continue
+            tr_st = int(tr.get("start", 0))
+            if tr_st >= total_v1_ticks:
+                continue
+            tr_dur = min(int(tr.get("duration", 0)), total_v1_ticks - tr_st)
+            if to is None and kept_a and frm == kept_a[-1].get("id"):
+                last_it = kept_a[-1]
+                end_t = int(last_it["start"]) + int(last_it["duration"])
+                want_dur = min(int(tr.get("duration", 0)), int(last_it["duration"]))
+                tr["start"] = max(int(last_it["start"]), end_t - want_dur)
+                tr["duration"] = want_dur
+                kept_tr.append(tr)
+            elif tr_dur > 0:
+                tr["duration"] = tr_dur
+                kept_tr.append(tr)
+        atrack["transitions"] = kept_tr
+
+    max_audio_track_ticks = max(
+        (
+            int(it["start"]) + int(it["duration"])
+            for trk in audio_tracks
+            for it in trk.get("items", [])
+        ),
+        default=0,
+    )
+    if max_audio_track_ticks > total_v1_ticks:
+        raise AudioTrackDurationOverflowError(
+            f"Audio track duration ({max_audio_track_ticks} ticks) exceeds V1 duration ({total_v1_ticks} ticks)."
+        )
+    if has_a2_items and max_audio_track_ticks != total_v1_ticks:
+        # Extend final A2 segment if an explicit short bgm_tracks end_s left a trailing silence gap before V1 EOF
+        a2_items = audio_tracks[1]["items"]
+        last_a2 = a2_items[-1]
+        last_a2["duration"] = total_v1_ticks - int(last_a2["start"])
+        for tr in audio_tracks[1].get("transitions", []):
+            if tr.get("to") is None and tr.get("from") == last_a2.get("id"):
+                want_dur = min(int(tr.get("duration", 0)), int(last_a2["duration"]))
+                tr["start"] = max(int(last_a2["start"]), total_v1_ticks - want_dur)
+                tr["duration"] = want_dur
+        max_audio_track_ticks = max(
+            (int(it["start"]) + int(it["duration"]) for trk in audio_tracks for it in trk.get("items", [])),
+            default=0,
+        )
+    if has_a2_items and total_v1_ticks != max_audio_track_ticks:
+        raise AudioTrackDurationOverflowError(
+            f"Expected total_v1_ticks ({total_v1_ticks}) == max_audio_track_ticks ({max_audio_track_ticks})."
+        )
+    return total_v1_ticks, max_audio_track_ticks
+
+
 def attach_bookend_cuts_if_needed(
     cuts: list[dict[str, Any]],
     bookends_cfg: dict[str, Any] | None,
@@ -316,20 +687,47 @@ def attach_bookend_cuts_if_needed(
 ) -> list[dict[str, Any]]:
     """
     Attach opening (`bookend_intro_4K.mp4`) and closing (`bookend_outro_4K.mp4`) cuts when
-    `bookends.enabled` is true and they are not already explicitly listed in `cuts`.
+    `bookends.enabled` is true and they are not already explicitly listed in `cuts`, and
+    ensure closing `bookend_outro` holds readable credits for `>= 4.5s` (`5.5s` v3.2 default).
     """
     out = [dict(c) for c in cuts]
     if not bookends_cfg or not bookends_cfg.get("enabled", False):
         return out
 
+    default_outro_dur = _resolve_default_outro_duration_s()
     intro_dur = float(bookends_cfg.get("intro_dur_s", bookends_cfg.get("intro_duration_s", 3.5)))
-    outro_dur = float(bookends_cfg.get("outro_dur_s", bookends_cfg.get("outro_duration_s", 4.5)))
+    explicit_outro_cfg = bookends_cfg.get("outro_dur_s", bookends_cfg.get("outro_duration_s"))
+    outro_dur = float(explicit_outro_cfg) if explicit_outro_cfg is not None else default_outro_dur
 
     has_intro = bool(out and str(out[0].get("source", "")).startswith("bookend_intro"))
     has_outro = bool(out and str(out[-1].get("source", "")).startswith("bookend_outro"))
 
-    intro_exists = (overlays_dir / "bookend_intro_4K.mp4").exists() or (raw_dir / "bookend_intro_4K.mp4").exists()
-    outro_exists = (overlays_dir / "bookend_outro_4K.mp4").exists() or (raw_dir / "bookend_outro_4K.mp4").exists()
+    intro_p = (
+        overlays_dir / "bookend_intro_4K.mp4"
+        if (overlays_dir / "bookend_intro_4K.mp4").exists()
+        else (raw_dir / "bookend_intro_4K.mp4")
+    )
+    outro_p = (
+        overlays_dir / "bookend_outro_4K.mp4"
+        if (overlays_dir / "bookend_outro_4K.mp4").exists()
+        else (raw_dir / "bookend_outro_4K.mp4")
+    )
+    intro_exists = intro_p.exists()
+    outro_exists = outro_p.exists()
+
+    # Upgrade legacy 4.5s bookend_outro cuts to v3.2 5.5s default when no explicit short outro_dur_s was requested
+    if outro_exists and explicit_outro_cfg is None:
+        if outro_p.stat().st_size > 50_000:
+            try:
+                probed_outro_s = round(float(get_audio_duration(outro_p)), 2)
+            except Exception:
+                probed_outro_s = 0.0
+            if probed_outro_s >= 5.2:
+                outro_dur = max(outro_dur, min(default_outro_dur, probed_outro_s))
+                if has_outro and float(out[-1].get("dur", 0.0)) < 5.2:
+                    out[-1]["dur"] = round(outro_dur, 2)
+        elif has_outro and float(out[-1].get("dur", 0.0)) < default_outro_dur:
+            out[-1]["dur"] = round(default_outro_dur, 2)
 
     if not has_intro and intro_exists:
         out.insert(0, {
@@ -359,6 +757,870 @@ def attach_bookend_cuts_if_needed(
         if str(c.get("source", "")).startswith("bookend_") and not c.get("allow_bookend_audio", False):
             c["a1_gain"] = -60.0
     return out
+
+
+_WHISPER_HALLUCINATION_SUBSTRINGS = (
+    "dimatorzok",
+    "субтитры",
+    "продолжение следует",
+    "подписывайтесь",
+    "дякую за перегляд",
+    "thanks for watching",
+    "thank you for watching",
+    "[blank_audio]",
+    "(wind blowing)",
+    "[музика]",
+    "[музыка]",
+    "[music]",
+)
+
+
+def _probe_whisper_words_and_rms_around_boundary(
+    media_path: Path,
+    probe_start_s: float,
+    probe_span_s: float,
+    *,
+    cache_dir: Path | None = None,
+) -> tuple[list[tuple[float, float, str]], list[tuple[float, float]]]:
+    """
+    Extract `[(word_start_s, word_end_s, token), ...]` (via cached or on-demand `whisper-cli -ml 1`)
+    and 50ms speech-band (`240-3600 Hz`) RMS `[(t_s, rms), ...]` across `[probe_start_s, probe_start_s + probe_span_s]`.
+    """
+    if not media_path.exists() or probe_span_s <= 0.2:
+        return ([], [])
+
+    cache_file = (cache_dir / ".whisper_tail_boundary_cache.json") if cache_dir else None
+    cache_key = f"{media_path.name}:{int(media_path.stat().st_size)}:{probe_start_s:.2f}:{probe_span_s:.2f}"
+    cache_data: dict[str, Any] = {}
+    if cache_file and cache_file.exists():
+        try:
+            cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cache_key in cache_data:
+                entry = cache_data[cache_key]
+                words_c = [(float(w[0]), float(w[1]), str(w[2])) for w in entry.get("words", [])]
+                rms_c = [(float(r[0]), float(r[1])) for r in entry.get("rms", [])]
+                return (words_c, rms_c)
+        except Exception:
+            cache_data = {}
+
+    ffmpeg_bin = find_binary("ffmpeg", required=False)
+    if not ffmpeg_bin:
+        return ([], [])
+
+    res_pcm = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-vn",
+            "-i",
+            str(media_path),
+            "-af",
+            f"atrim=start={probe_start_s:.3f}:duration={probe_span_s:.3f},asetpts=PTS-STARTPTS,highpass=f=240,lowpass=f=3600",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    rms_series: list[tuple[float, float]] = []
+    if res_pcm.returncode == 0 and len(res_pcm.stdout) >= 3200:
+        samples = array.array("h", res_pcm.stdout)
+        sr = 16000
+        win = 1600  # 100ms
+        step = 800  # 50ms
+        for idx in range(0, len(samples) - win + 1, step):
+            chunk = samples[idx : idx + win]
+            rms_v = math.sqrt(sum(int(x) * int(x) for x in chunk) / float(win))
+            rms_series.append((round(probe_start_s + (idx + 0.5 * win) / float(sr), 3), round(rms_v, 2)))
+
+    words: list[tuple[float, float, str]] = []
+    whisper_bin = shutil.which("whisper-cli") or find_binary("whisper-cli", required=False)
+    whisper_model = Path.home() / ".cache" / "whisper" / "ggml-large-v3-turbo.bin"
+    if whisper_bin and whisper_model.exists():
+        with tempfile.TemporaryDirectory(prefix="agvs_tail_whisper_") as tmpdir:
+            tmp = Path(tmpdir)
+            wav_p = tmp / "slice.wav"
+            out_pref = tmp / "out"
+            rc_w = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-vn",
+                    "-i",
+                    str(media_path),
+                    "-af",
+                    f"atrim=start={probe_start_s:.3f}:duration={probe_span_s:.3f},asetpts=PTS-STARTPTS",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(wav_p),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if rc_w.returncode == 0 and wav_p.exists():
+                subprocess.run(
+                    [
+                        whisper_bin,
+                        "-m",
+                        str(whisper_model),
+                        "-f",
+                        str(wav_p),
+                        "-l",
+                        "auto",
+                        "-ml",
+                        "1",
+                        "-oj",
+                        "-of",
+                        str(out_pref),
+                        "-np",
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                j_p = Path(f"{out_pref}.json")
+                if j_p.exists():
+                    try:
+                        raw_j = json.loads(j_p.read_text(encoding="utf-8", errors="replace"))
+                        full_slice_txt = "".join(str(x.get("text") or "") for x in raw_j.get("transcription", [])).lower()
+                        if not any(h in full_slice_txt for h in _WHISPER_HALLUCINATION_SUBSTRINGS):
+                            for tok_item in raw_j.get("transcription", []):
+                                raw_tok = str(tok_item.get("text") or "")
+                                clean_tok = re.sub(r"^[\s.,!?;:—–\-]+|[\s.,!?;:—–\-]+$", "", raw_tok)
+                                if not clean_tok:
+                                    continue
+                                offs = tok_item.get("offsets") or {}
+                                w_st = round(probe_start_s + float(offs.get("from", 0.0)) / 1000.0, 3)
+                                w_ed = round(probe_start_s + float(offs.get("to", 0.0)) / 1000.0, 3)
+                                if w_ed > w_st:
+                                    words.append((w_st, w_ed, clean_tok))
+                    except Exception:
+                        pass
+
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_data[cache_key] = {"words": words, "rms": rms_series}
+            cache_file.write_text(json.dumps(cache_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    return (words, rms_series)
+
+
+def ensure_final_speech_cut_silence_valley(
+    cuts_spec: list[dict[str, Any]],
+    boosted_dialogs: list[dict[str, Any]],
+    *,
+    raw_dir: Path | None = None,
+    overlays_dir: Path | None = None,
+    overlays_spec: list[dict[str, Any]] | None = None,
+    live_subtitles: list[dict[str, Any]] | None = None,
+    vo_cues: list[dict[str, Any]] | None = None,
+    sfx_cues: list[dict[str, Any]] | None = None,
+    word_timestamps_by_file: dict[str, list[dict[str, Any] | tuple[float, float, str]]] | None = None,
+    rms_by_file: dict[str, list[tuple[float, float]]] | None = None,
+    min_silence_hold_s: float = 0.50,
+    max_extend_s: float = 4.0,
+    auto_heal: bool = True,
+) -> dict[str, Any]:
+    """
+    Guardrail (QA #03): Before cutting into `bookend_outro_4K.mp4` (or ending the final live-speech `A1` cut),
+    verify via `whisper-cli` word timestamps (+ speech-band RMS) that the cut terminates in a genuine
+    `>= 0.50s` post-syllable silence valley — NEVER mid-word!
+    Auto-heals `cut["dur"]` (and matching `boosted_dialogs`, overlays, and subtitles) when `auto_heal=True`.
+    """
+    if not cuts_spec:
+        return {"checked": False, "healed": False}
+
+    bd_by_cut = {int(bd["cut_num"]): bd for bd in boosted_dialogs if "cut_num" in bd}
+
+    target_idx: int | None = None
+    for idx in range(len(cuts_spec) - 1, -1, -1):
+        c = cuts_spec[idx]
+        src_name = str(c.get("source", ""))
+        if src_name.startswith("bookend_"):
+            continue
+        if bool(c.get("is_still", False)):
+            continue
+        cnum = int(c["cut_num"])
+        a1_gain = float(c.get("a1_gain", -14.0) if c.get("a1_gain") is not None else -14.0)
+        if cnum in bd_by_cut or (not c.get("silent_camera_audio", False) and a1_gain > -35.0):
+            target_idx = idx
+            break
+
+    if target_idx is None:
+        return {"checked": False, "healed": False}
+
+    cut = cuts_spec[target_idx]
+    cnum = int(cut["cut_num"])
+    src_name = str(cut["source"])
+    src_in = float(cut.get("src_in", 0.0))
+    old_dur = float(cut["dur"])
+    old_src_out = round(src_in + old_dur, 3)
+
+    probe_lo = round(max(0.0, math.floor(max(0.0, old_src_out - 3.5) / 4.0) * 4.0), 2)
+    probe_span = round(max(10.0, (old_src_out - probe_lo) + max_extend_s + 1.5), 1)
+    # Quantize probe_span to 2.0s grid so post-heal verification reuses the exact cached probe window
+    probe_span = round(math.ceil(probe_span / 2.0) * 2.0, 1)
+
+    words: list[tuple[float, float, str]] = []
+    rms_series: list[tuple[float, float]] = []
+
+    if word_timestamps_by_file and src_name in word_timestamps_by_file:
+        for item in word_timestamps_by_file[src_name]:
+            if isinstance(item, dict):
+                w_st = float(item.get("start_s", item.get("start", 0.0)))
+                w_ed = float(item.get("end_s", item.get("end", w_st)))
+                w_tx = str(item.get("word", item.get("text", ""))).strip()
+            else:
+                w_st, w_ed, w_tx = float(item[0]), float(item[1]), str(item[2]).strip()
+            if w_tx and w_ed > w_st:
+                words.append((w_st, w_ed, w_tx))
+    if rms_by_file and src_name in rms_by_file:
+        rms_series = [(float(t), float(r)) for t, r in rms_by_file[src_name]]
+
+    if not words and not rms_series and raw_dir is not None:
+        media_p = (
+            overlays_dir / src_name
+            if (overlays_dir is not None and (overlays_dir / src_name).exists())
+            else (raw_dir / src_name)
+        )
+        words, rms_series = _probe_whisper_words_and_rms_around_boundary(
+            media_p,
+            probe_lo,
+            probe_span,
+            cache_dir=overlays_dir,
+        )
+
+    if not words and not rms_series:
+        return {"checked": True, "healed": False, "cut_num": cnum}
+
+    # Build unified active-speech intervals `[s0, s1]` across `[probe_lo, probe_lo + probe_span]`
+    if rms_series:
+        sorted_r = sorted(r for _, r in rms_series)
+        noise_floor = max(90.0, sorted_r[max(0, int(len(sorted_r) * 0.22))])
+        quiet_thresh = max(145.0, noise_floor * 1.75)
+        active_thresh = max(210.0, noise_floor * 2.35)
+    else:
+        quiet_thresh = 0.0
+        active_thresh = 0.0
+
+    speech_spans: list[tuple[float, float]] = []
+    for w_st, w_ed, _ in words:
+        eff_st, eff_ed = w_st, w_ed
+        if rms_series:
+            in_word_active = [t_r for t_r, r in rms_series if (w_st - 0.05) <= t_r <= (w_ed + 0.05) and r >= quiet_thresh]
+            if in_word_active:
+                eff_st = max(w_st, min(in_word_active) - 0.04)
+                eff_ed = min(w_ed, max(eff_st + 0.04, max(in_word_active) + 0.04))
+            else:
+                # Ignore phantom Whisper tokens emitted inside pure acoustic silence
+                continue
+        speech_spans.append((eff_st, eff_ed))
+
+    if rms_series:
+        for t_r, r_val in rms_series:
+            if r_val >= active_thresh:
+                speech_spans.append((t_r - 0.04, t_r + 0.04))
+
+    if not speech_spans:
+        return {"checked": True, "healed": False, "cut_num": cnum}
+
+    # Merge micro-syllable gaps (< 0.14s) into continuous word/utterance islands
+    speech_spans.sort(key=lambda x: x[0])
+    islands: list[list[float]] = []
+    for s0, s1 in speech_spans:
+        if islands and s0 <= islands[-1][1] + 0.14:
+            islands[-1][1] = max(islands[-1][1], s1)
+        else:
+            islands.append([s0, s1])
+
+    def is_clean_valley_at(t_cand: float) -> bool:
+        if t_cand < src_in + 1.0:
+            return False
+        for u0, u1 in islands:
+            # Must not fall inside an island `[u0 - 0.08, u1]` or within `min_silence_hold_s` after `u1`
+            if (u0 - 0.08) < t_cand < (u1 + min_silence_hold_s - 0.02):
+                return False
+        if rms_series:
+            tail_vals = [r for t_r, r in rms_series if (t_cand - min_silence_hold_s + 0.06) <= t_r <= (t_cand + 0.04)]
+            if tail_vals and max(tail_vals) > quiet_thresh * 1.25:
+                return False
+        return True
+
+    if is_clean_valley_at(old_src_out):
+        return {"checked": True, "healed": False, "cut_num": cnum, "src_out": old_src_out}
+
+    if not auto_heal:
+        raise MidWordCutChopError(
+            f"Cut {cnum} ('{src_name}') chops active A1 speech at src_out={old_src_out:.2f}s without a "
+            f">={min_silence_hold_s:.2f}s silence valley."
+        )
+
+    # Candidate 1 (trim stray newly-started fragment): if an utterance island started `< 0.90s` before `old_src_out`
+    # right after a clean `>= min_silence_hold_s + 0.08s` silence valley `[prev_u1, curr_u0]`, snap cleanly
+    # into that silence valley (`prev_u1 + 0.54s`) before the stray fragment starts!
+    new_src_out: float | None = None
+    for idx_u, (u0, u1) in enumerate(islands):
+        if u0 <= old_src_out <= u1 + min_silence_hold_s:
+            prev_u1 = islands[idx_u - 1][1] if idx_u > 0 else src_in
+            gap_before = u0 - prev_u1
+            into_island = old_src_out - u0
+            if idx_u > 0 and 0.0 <= into_island <= 0.90 and gap_before >= (min_silence_hold_s + 0.08):
+                cand_trim = round(min(u0 - 0.09, prev_u1 + max(min_silence_hold_s + 0.03, min(0.58, gap_before - 0.10))), 2)
+                if cand_trim >= src_in + 1.5 and is_clean_valley_at(cand_trim):
+                    new_src_out = cand_trim
+                    break
+
+    # Candidate 2 (extend forward into the first post-utterance `>= min_silence_hold_s` valley)
+    if new_src_out is None:
+        max_out_cap = old_src_out + max_extend_s
+        for idx_u, (u0, u1) in enumerate(islands):
+            if u1 + min_silence_hold_s < old_src_out - 0.05:
+                continue
+            nxt_u0 = islands[idx_u + 1][0] if (idx_u + 1) < len(islands) else (max_out_cap + 5.0)
+            cand_ext = round(u1 + max(min_silence_hold_s + 0.05, 0.55), 2)
+            if cand_ext <= nxt_u0 - 0.09 and cand_ext <= max_out_cap and is_clean_valley_at(cand_ext):
+                new_src_out = cand_ext
+                break
+        if new_src_out is None and islands:
+            last_u1 = round(min(max_out_cap, islands[-1][1] + max(min_silence_hold_s + 0.05, 0.55)), 2)
+            if last_u1 > old_src_out and is_clean_valley_at(last_u1):
+                new_src_out = last_u1
+
+    if new_src_out is None or abs(new_src_out - old_src_out) < 0.03:
+        return {"checked": True, "healed": False, "cut_num": cnum, "src_out": old_src_out}
+
+    cut_start_tl_s = round(sum(float(c["dur"]) for c in cuts_spec[:target_idx]), 3)
+    old_cut_end_tl_s = round(cut_start_tl_s + old_dur, 3)
+    new_dur = round(max(1.0, new_src_out - src_in), 2)
+    new_cut_end_tl_s = round(cut_start_tl_s + new_dur, 3)
+    delta_s = round(new_dur - old_dur, 3)
+
+    cut["dur"] = new_dur
+    if cnum in bd_by_cut:
+        bd = bd_by_cut[cnum]
+        bd["dur"] = new_dur
+        bd["protect_speech_tail"] = False
+        bd.pop("stem_dur", None)
+
+    for ov in overlays_spec or []:
+        if not isinstance(ov, dict) or "start_s" not in ov:
+            continue
+        ov_st = float(ov["start_s"])
+        ov_du = float(ov.get("dur_s", 0.0))
+        if ov_st >= old_cut_end_tl_s - 0.02:
+            ov["start_s"] = round(max(0.0, ov_st + delta_s), 2)
+        elif cut_start_tl_s - 0.05 <= ov_st < old_cut_end_tl_s and (ov_st + ov_du) > new_cut_end_tl_s:
+            ov["dur_s"] = round(max(0.5, new_cut_end_tl_s - ov_st - 0.05), 2)
+
+    for lsub in live_subtitles or []:
+        if not isinstance(lsub, dict) or "start_s" not in lsub or "end_s" not in lsub:
+            continue
+        ls_st = float(lsub["start_s"])
+        ls_ed = float(lsub["end_s"])
+        if ls_st >= old_cut_end_tl_s - 0.02:
+            lsub["start_s"] = round(max(0.0, ls_st + delta_s), 2)
+            lsub["end_s"] = round(max(lsub["start_s"] + 0.4, ls_ed + delta_s), 2)
+        elif cut_start_tl_s - 0.05 <= ls_st < old_cut_end_tl_s and ls_ed > new_cut_end_tl_s:
+            lsub["end_s"] = round(max(ls_st + 0.4, new_cut_end_tl_s - 0.05), 2)
+
+    for cue in vo_cues or []:
+        if isinstance(cue, dict) and float(cue.get("start_s", 0.0)) >= old_cut_end_tl_s - 0.02:
+            cue["start_s"] = round(max(0.0, float(cue["start_s"]) + delta_s), 2)
+
+    for sc in sfx_cues or []:
+        if isinstance(sc, dict) and float(sc.get("start_s", 0.0)) >= old_cut_end_tl_s - 0.02:
+            sc["start_s"] = round(max(0.0, float(sc["start_s"]) + delta_s), 2)
+
+    print(
+        f"  [SILENCE-VALLEY GUARD] Adjusted Cut {cnum} ('{src_name}') dur {old_dur:.2f}s -> {new_dur:.2f}s "
+        f"(src_out {old_src_out:.2f}s -> {src_in + new_dur:.2f}s) for >={min_silence_hold_s:.2f}s post-speech silence hold."
+    )
+    return {
+        "checked": True,
+        "healed": True,
+        "cut_num": cnum,
+        "old_dur": old_dur,
+        "new_dur": new_dur,
+        "delta_s": delta_s,
+    }
+
+
+_EN_NUM_WORDS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+_SLAVIC_NUM_PREFIXES: tuple[tuple[str, int], ...] = (
+    ("дев'ятисот", 900), ("девятисот", 900), ("девятьсот", 900),
+    ("восьмисот", 800), ("восемьсот", 800),
+    ("семисот", 700), ("семьсот", 700),
+    ("шестисот", 600), ("шестьсот", 600),
+    ("п'ятисот", 500), ("пятисот", 500), ("пятьсот", 500),
+    ("чотирьохсот", 400), ("четырёхсот", 400), ("четырехсот", 400), ("четыреста", 400), ("чотириста", 400),
+    ("трьохсот", 300), ("трёхсот", 300), ("трехсот", 300), ("триста", 300),
+    ("двохсот", 200), ("двухсот", 200), ("двести", 200), ("двісті", 200),
+    ("ста", 100), ("сто", 100),
+    ("дев'яност", 90), ("девяност", 90),
+    ("вісімдесят", 80), ("восьмидесят", 80), ("восемьдесят", 80),
+    ("сімдесят", 70), ("семидесят", 70), ("семьдесят", 70),
+    ("шістдесят", 60), ("шестидесят", 60), ("шестьдесят", 60),
+    ("п'ятдесят", 50), ("пятидесят", 50), ("пятьдесят", 50),
+    ("сорок", 40),
+    ("тридцят", 30), ("тридцат", 30),
+    ("двадцят", 20), ("двадцат", 20),
+    ("дев'ятнадцят", 19), ("девятнадцат", 19),
+    ("вісімнадцят", 18), ("восемнадцат", 18),
+    ("сімнадцят", 17), ("семнадцат", 17),
+    ("шістнадцят", 16), ("шестнадцат", 16),
+    ("п'ятнадцят", 15), ("пятнадцат", 15),
+    ("чотирнадцят", 14), ("четырнадцат", 14),
+    ("тринадцят", 13), ("тринадцат", 13),
+    ("дванадцят", 12), ("двенадцат", 12),
+    ("одинадцят", 11), ("одиннадцат", 11),
+    ("десят", 10),
+    ("дев'ят", 9), ("девят", 9),
+    ("вісім", 8), ("восьм", 8), ("восем", 8),
+    ("сім", 7), ("сем", 7),
+    ("шіст", 6), ("шест", 6),
+    ("п'ят", 5), ("пят", 5),
+    ("чотир", 4), ("четыр", 4),
+    ("трьох", 3), ("трёх", 3), ("трех", 3), ("три", 3),
+    ("двох", 2), ("двух", 2), ("два", 2), ("дві", 2), ("две", 2),
+    ("одн", 1), ("один", 1),
+)
+
+
+def _parse_en_number_phrase(phrase: str) -> float | None:
+    toks = [t for t in re.split(r"[\s\-]+", phrase.strip().lower()) if t and t != "and"]
+    if not toks:
+        return None
+    total = 0
+    curr = 0
+    matched = False
+    for tok in toks[-5:]:
+        if tok == "hundred":
+            curr = (curr or 1) * 100
+            matched = True
+        elif tok in _EN_NUM_WORDS:
+            curr += _EN_NUM_WORDS[tok]
+            matched = True
+        elif matched:
+            total = 0
+            curr = 0
+            matched = False
+    val = total + curr
+    return float(val) if matched and val > 0 else None
+
+
+def _parse_slavic_number_phrase(phrase: str) -> float | None:
+    toks = [t for t in re.split(r"[\s\-]+", phrase.strip().lower()) if t]
+    if not toks:
+        return None
+    val = 0
+    matched = False
+    for tok in toks[-4:]:
+        tok_val: int | None = None
+        for pref, num in _SLAVIC_NUM_PREFIXES:
+            if tok.startswith(pref):
+                tok_val = num
+                break
+        if tok_val is not None:
+            val += tok_val
+            matched = True
+        elif matched:
+            val = 0
+            matched = False
+    return float(val) if matched and val > 0 else None
+
+
+def extract_cited_telemetry_metrics(text: str) -> dict[str, float]:
+    """
+    Extract explicit speed (`speed_mph`, `speed_kmh`) and power (`power_w`) claims from VO scripts,
+    supporting BOTH numeric digits (`29.2 mph`, `47 км/ч`, `450 W`) AND TTS spelled-out number words
+    (`twenty-nine miles an hour`, `four hundred fifty watts`, `сорока семи километров в час`).
+    """
+    if not text or not text.strip():
+        return {}
+    metrics: dict[str, float] = {}
+
+    for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*(?:mph\b|miles?\s+(?:an|per)\s+hour|мил[ьия]\w*\s+в\s+час)", text, re.IGNORECASE):
+        v = float(m.group(1).replace(",", "."))
+        if 12.0 <= v <= 75.0:
+            metrics["speed_mph"] = max(metrics.get("speed_mph", 0.0), v)
+
+    for m in re.finditer(
+        r"(\d+(?:[.,]\d+)?)\s*(?:km/?h\b|км/?ч\b|километр\w*\s+в\s+час|кілометр\w*\s+за\s+годину|kilometers?\s+(?:an|per)\s+hour)",
+        text,
+        re.IGNORECASE,
+    ):
+        v_kmh = float(m.group(1).replace(",", "."))
+        if 18.0 <= v_kmh <= 120.0:
+            metrics["speed_kmh"] = max(metrics.get("speed_kmh", 0.0), v_kmh)
+            metrics["speed_mph"] = max(metrics.get("speed_mph", 0.0), round(v_kmh * 0.621371, 2))
+
+    for m in re.finditer(r"(\d+(?:[.,]\d+)?)\s*(?:W\b|[Ww]atts?\b|Вт\b|ватт\w*|ватів\b)", text):
+        v_w = float(m.group(1).replace(",", "."))
+        if 140.0 <= v_w <= 2200.0:
+            metrics["power_w"] = max(metrics.get("power_w", 0.0), v_w)
+
+    # Spelled-out English number words immediately preceding speed/power units
+    for m in re.finditer(r"((?:[A-Za-z]+[\s\-]+){1,4})(?:mph\b|miles?\s+(?:an|per)\s+hour)", text, re.IGNORECASE):
+        v = _parse_en_number_phrase(m.group(1))
+        if v is not None and 12.0 <= v <= 75.0:
+            metrics["speed_mph"] = max(metrics.get("speed_mph", 0.0), v)
+
+    for m in re.finditer(r"((?:[A-Za-z]+[\s\-]+){1,4})(?:km/?h\b|kilometers?\s+(?:an|per)\s+hour)", text, re.IGNORECASE):
+        v_kmh = _parse_en_number_phrase(m.group(1))
+        if v_kmh is not None and 18.0 <= v_kmh <= 120.0:
+            metrics["speed_kmh"] = max(metrics.get("speed_kmh", 0.0), v_kmh)
+            metrics["speed_mph"] = max(metrics.get("speed_mph", 0.0), round(v_kmh * 0.621371, 2))
+
+    for m in re.finditer(r"((?:[A-Za-z]+[\s\-]+){1,5})watts?\b", text, re.IGNORECASE):
+        v_w = _parse_en_number_phrase(m.group(1))
+        if v_w is not None and 140.0 <= v_w <= 2200.0:
+            metrics["power_w"] = max(metrics.get("power_w", 0.0), v_w)
+
+    # Spelled-out Russian/Ukrainian number words immediately preceding speed/power units
+    for m in re.finditer(
+        r"((?:[А-Яа-яЁёІіЇїЄєҐґ']+[\s\-]+){1,4})(?:км/?ч\b|километр\w*\s+в\s+час|кілометр\w*\s+за\s+годину)",
+        text,
+        re.IGNORECASE,
+    ):
+        v_kmh = _parse_slavic_number_phrase(m.group(1))
+        if v_kmh is not None and 18.0 <= v_kmh <= 120.0:
+            metrics["speed_kmh"] = max(metrics.get("speed_kmh", 0.0), v_kmh)
+            metrics["speed_mph"] = max(metrics.get("speed_mph", 0.0), round(v_kmh * 0.621371, 2))
+
+    for m in re.finditer(r"((?:[А-Яа-яЁёІіЇїЄєҐґ']+[\s\-]+){1,4})(?:Вт\b|ватт\w*|ватів\b)", text, re.IGNORECASE):
+        v_w = _parse_slavic_number_phrase(m.group(1))
+        if v_w is not None and 140.0 <= v_w <= 2200.0:
+            metrics["power_w"] = max(metrics.get("power_w", 0.0), v_w)
+
+    return metrics
+
+
+def _collect_timeline_telemetry_samples(
+    cuts_spec: list[dict[str, Any]],
+    *,
+    proj_dir: Path | None = None,
+    raw_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+    gpx_points: list[dict[str, Any]] | None = None,
+) -> list[dict[str, float]]:
+    """Map 1Hz GPX trackpoints (or per-cut/manifest editorial peak anchors) onto timeline seconds."""
+    if manifest is None and proj_dir is not None and (proj_dir / "project_manifest.json").exists():
+        try:
+            manifest = json.loads((proj_dir / "project_manifest.json").read_text(encoding="utf-8"))
+        except Exception:
+            manifest = None
+
+    pts = gpx_points
+    if pts is None:
+        from agvs_core.telemetry_gpx import parse_gpx_with_summary, select_primary_ride_gpx
+
+        for search_d in (raw_dir, proj_dir):
+            if search_d is not None and search_d.exists():
+                primary_gpx, _ = select_primary_ride_gpx(search_d, project_name=search_d.name)
+                if primary_gpx and primary_gpx.exists():
+                    pts, _, _ = parse_gpx_with_summary(primary_gpx)
+                    break
+
+    items_by_name = {
+        str(m.get("filename") or "").lower(): m
+        for m in ((manifest or {}).get("media_inventory") or [])
+        if isinstance(m, dict)
+    }
+
+    from agvs_core.ingest_sync import parse_media_utc
+
+    samples: list[dict[str, float]] = []
+    curr_tl = 0.0
+    for cut in cuts_spec:
+        dur = float(cut.get("dur", 0.0))
+        st_tl = curr_tl
+        curr_tl += dur
+        src = str(cut.get("source", ""))
+        if (
+            bool(cut.get("is_still", False))
+            or bool(cut.get("is_flashback", False))
+            or src.lower().startswith(("bookend_", "dualcam_"))
+        ):
+            continue
+
+        # 1. Explicit inline telemetry samples on cut (used in unit tests or enriched specs)
+        inline_samples = cut.get("telemetry_samples")
+        if isinstance(inline_samples, list) and inline_samples:
+            for smp in inline_samples:
+                if isinstance(smp, dict):
+                    rel_t = float(smp.get("offset_s", smp.get("rel_s", 0.0)))
+                    tl_t = float(smp["tl_s"]) if "tl_s" in smp else (st_tl + max(0.0, min(dur, rel_t)))
+                    spd_mph = float(smp.get("speed_mph", float(smp.get("speed_kmh", 0.0)) * 0.621371))
+                    pwr_w = float(smp.get("power_w", smp.get("power", 0.0)) or 0.0)
+                    samples.append({"tl_s": round(tl_t, 2), "speed_mph": spd_mph, "power_w": pwr_w})
+            continue
+
+        src_in = float(cut.get("src_in", 0.0))
+        item = items_by_name.get(src.lower())
+
+        # 2. Exact 1Hz GPX trackpoints mapped via clip UTC creation timestamp + src_in
+        added_gpx = False
+        if pts and item:
+            base_dt = parse_media_utc(item, pts)
+            if base_dt is not None:
+                w_st = base_dt + dt.timedelta(seconds=src_in)
+                w_ed = w_st + dt.timedelta(seconds=dur)
+                for p in pts:
+                    if w_st <= p["time"] <= w_ed:
+                        tl_t = st_tl + (p["time"] - w_st).total_seconds()
+                        samples.append({
+                            "tl_s": round(tl_t, 2),
+                            "speed_mph": round(float(p.get("speed_kmh", 0.0)) * 0.621371, 2),
+                            "power_w": float(p.get("power") or 0.0),
+                        })
+                        added_gpx = True
+        if added_gpx:
+            continue
+
+        # 3. Fallback to cut or manifest `editorial` peak offsets
+        ed = (item or {}).get("editorial") if isinstance((item or {}).get("editorial"), dict) else {}
+        max_spd = cut.get("max_speed_mph", ed.get("max_speed_mph"))
+        spd_off = float(cut.get("max_speed_offset_s", ed.get("max_speed_offset_s", src_in + 0.5 * dur)) or 0.0)
+        max_pwr = cut.get("max_power_w", ed.get("max_power_w"))
+        pwr_off = float(cut.get("max_power_offset_s", ed.get("max_power_offset_s", src_in + 0.5 * dur)) or 0.0)
+        if max_spd is not None and (src_in - 1.0) <= spd_off <= (src_in + dur + 1.0):
+            tl_t = st_tl + max(0.0, min(dur, spd_off - src_in))
+            samples.append({
+                "tl_s": round(tl_t, 2),
+                "speed_mph": float(max_spd),
+                "power_w": float(max_pwr or 0.0) if abs(pwr_off - spd_off) <= 3.0 else float(ed.get("power_w") or 0.0),
+            })
+        if max_pwr is not None and (src_in - 1.0) <= pwr_off <= (src_in + dur + 1.0):
+            tl_t = st_tl + max(0.0, min(dur, pwr_off - src_in))
+            samples.append({
+                "tl_s": round(tl_t, 2),
+                "speed_mph": float(max_spd or ed.get("speed_mph") or 0.0),
+                "power_w": float(max_pwr),
+            })
+
+    samples.sort(key=lambda s: s["tl_s"])
+    return samples
+
+
+def verify_and_align_vo_telemetry_peaks(
+    vo_cues: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]],
+    *,
+    narration_scripts: dict[str, Any] | None = None,
+    proj_dir: Path | None = None,
+    raw_dir: Path | None = None,
+    manifest: dict[str, Any] | None = None,
+    gpx_points: list[dict[str, Any]] | None = None,
+    boosted_dialogs: list[dict[str, Any]] | None = None,
+    live_subtitles: list[dict[str, Any]] | None = None,
+    edition: str = "en",
+    max_drift_s: float = VO_PEAK_MAX_DRIFT_S,
+    auto_align_vo_peaks: bool = True,
+    search_radius_s: float = 35.0,
+) -> list[dict[str, Any]]:
+    """
+    Guardrail (QA #09): When a VO cue cites explicit speed (`mph`, `km/h`, `км/ч`) or wattage (`W`, `watts`, `Вт`),
+    cross-check the underlying chapter's 1Hz GPX/manifest telemetry window and auto-align (`auto_align_vo_peaks=True`)
+    or fail (`VOTelemetryPeakSyncError`) whenever the narrated cue lags or leads the actual telemetry peak by `> max_drift_s` (3.0s).
+    """
+    if not vo_cues or not cuts_spec:
+        return []
+
+    if narration_scripts is None and proj_dir is not None and (proj_dir / "narration_scripts.json").exists():
+        try:
+            narration_scripts = json.loads((proj_dir / "narration_scripts.json").read_text(encoding="utf-8"))
+        except Exception:
+            narration_scripts = None
+
+    samples = _collect_timeline_telemetry_samples(
+        cuts_spec,
+        proj_dir=proj_dir,
+        raw_dir=raw_dir,
+        manifest=manifest,
+        gpx_points=gpx_points,
+    )
+    if not samples:
+        return []
+
+    total_v1_s = sum(float(c.get("dur", 0.0)) for c in cuts_spec)
+
+    def _cue_dur_s(cue: dict[str, Any]) -> float:
+        cid = str(cue.get("id", ""))
+        durs: list[float] = []
+        if proj_dir is not None:
+            for lg in ("en", "ru", "ua", "es"):
+                pw = proj_dir / f"voiceover_{lg}_{cid}_paced.wav"
+                if pw.exists() and pw.stat().st_size > 256:
+                    try:
+                        durs.append(float(get_audio_duration(pw)))
+                    except Exception:
+                        pass
+        if durs:
+            return max(durs)
+        return float(cue.get("dur_s", cue.get("max_dur_s", 8.0)))
+
+    # Collect active dialogue windows so auto-alignment never collides with boosted A1 dialogue
+    dlg_windows: list[tuple[float, float]] = []
+    bd_by_cut = {int(bd["cut_num"]): bd for bd in (boosted_dialogs or []) if "cut_num" in bd}
+    t_acc = 0.0
+    for c in cuts_spec:
+        cn = int(c["cut_num"])
+        du = float(c.get("dur", 0.0))
+        if cn in bd_by_cut:
+            dlg_windows.append((t_acc, t_acc + du))
+        t_acc += du
+    if not dlg_windows and live_subtitles:
+        for ls in live_subtitles:
+            if "start_s" in ls and "end_s" in ls:
+                dlg_windows.append((float(ls["start_s"]), float(ls["end_s"])))
+
+    alignments: list[dict[str, Any]] = []
+    for idx, cue in enumerate(vo_cues):
+        cid = str(cue.get("id", f"cue_{idx}"))
+        texts: list[str] = []
+        for k in ("text", "script", "en", "ru", "ua"):
+            if isinstance(cue.get(k), str):
+                texts.append(str(cue[k]))
+        if isinstance(narration_scripts, dict):
+            for lg in ("en", "ru", "ua"):
+                lg_map = narration_scripts.get(lg)
+                if isinstance(lg_map, dict) and isinstance(lg_map.get(cid), str):
+                    texts.append(str(lg_map[cid]))
+
+        cited: dict[str, float] = {}
+        for txt in texts:
+            m = extract_cited_telemetry_metrics(txt)
+            for mk, mv in m.items():
+                cited[mk] = max(cited.get(mk, 0.0), mv)
+        if not cited:
+            continue
+
+        cue_st = float(cue["start_s"])
+        cue_du = _cue_dur_s(cue)
+        win_lo = max(0.0, cue_st - search_radius_s)
+        win_hi = min(total_v1_s, cue_st + cue_du + search_radius_s)
+        nearby = [s for s in samples if win_lo <= s["tl_s"] <= win_hi]
+        if not nearby:
+            continue
+
+        want_spd = cited.get("speed_mph")
+        want_pwr = cited.get("power_w")
+        max_near_spd = max((s["speed_mph"] for s in nearby), default=0.0)
+        max_near_pwr = max((s["power_w"] for s in nearby), default=0.0)
+
+        has_valid_spd = want_spd is not None and max_near_spd >= want_spd * 0.78
+        has_valid_pwr = want_pwr is not None and max_near_pwr >= want_pwr * 0.72
+        if not has_valid_spd and not has_valid_pwr:
+            continue
+
+        def _score_sample(smp: dict[str, float]) -> float:
+            sc = 0.0
+            if has_valid_spd and max_near_spd > 0:
+                sc += smp["speed_mph"] / max_near_spd
+            if has_valid_pwr and max_near_pwr > 0:
+                sc += smp["power_w"] / max_near_pwr
+            return sc
+
+        best_smp = max(nearby, key=_score_sample)
+        best_score = _score_sample(best_smp)
+        crest_pts = [s["tl_s"] for s in nearby if _score_sample(s) >= best_score * 0.96]
+        peak_lo_s = min(crest_pts) if crest_pts else best_smp["tl_s"]
+        peak_hi_s = max(crest_pts) if crest_pts else best_smp["tl_s"]
+        peak_tl_s = round(0.5 * (peak_lo_s + peak_hi_s), 2)
+
+        if peak_lo_s <= cue_st <= peak_hi_s:
+            drift_s = 0.0
+        elif cue_st > peak_hi_s:
+            drift_s = round(cue_st - peak_hi_s, 2)
+        else:
+            drift_s = round(cue_st - peak_lo_s, 2)
+
+        if abs(drift_s) <= max_drift_s:
+            alignments.append({
+                "cue_id": cid,
+                "cited": cited,
+                "peak_tl_s": peak_tl_s,
+                "start_s": cue_st,
+                "drift_s": drift_s,
+                "aligned": False,
+            })
+            continue
+
+        if not auto_align_vo_peaks:
+            raise VOTelemetryPeakSyncError(
+                f"VO cue '{cid}' at {cue_st:.2f}s cites {cited} but drifts {drift_s:+.2f}s from telemetry peak "
+                f"at {peak_tl_s:.2f}s (max allowed +- {max_drift_s:.1f}s)."
+            )
+
+        prev_vo_end = (
+            float(vo_cues[idx - 1]["start_s"]) + _cue_dur_s(vo_cues[idx - 1]) + 0.75
+            if idx > 0
+            else 0.5
+        )
+        next_vo_start = (
+            float(vo_cues[idx + 1]["start_s"]) - cue_du - 0.75
+            if (idx + 1) < len(vo_cues)
+            else (total_v1_s - cue_du - 0.5)
+        )
+        lo_bound = max(0.5, prev_vo_end)
+        hi_bound = min(total_v1_s - cue_du - 0.5, next_vo_start)
+        for d_st, d_ed in dlg_windows:
+            if d_ed <= peak_tl_s + 1.0:
+                lo_bound = max(lo_bound, d_ed + 0.35)
+            elif d_st >= peak_tl_s - 1.0:
+                hi_bound = min(hi_bound, d_st - cue_du - 0.35)
+
+        ideal_st = max(peak_lo_s - 0.8, min(peak_hi_s, peak_tl_s - 0.5))
+        if lo_bound <= hi_bound:
+            new_st = round(max(lo_bound, min(hi_bound, ideal_st)), 2)
+        else:
+            new_st = round(max(prev_vo_end, min(next_vo_start, ideal_st)), 2)
+
+        if peak_lo_s <= new_st <= peak_hi_s:
+            new_drift_s = 0.0
+        elif new_st > peak_hi_s:
+            new_drift_s = round(new_st - peak_hi_s, 2)
+        else:
+            new_drift_s = round(new_st - peak_lo_s, 2)
+
+        if abs(new_drift_s) > max_drift_s:
+            raise VOTelemetryPeakSyncError(
+                f"VO cue '{cid}' cites {cited} (peak at {peak_tl_s:.2f}s) and could only shift {cue_st:.2f}s -> "
+                f"{new_st:.2f}s (residual drift {new_drift_s:+.2f}s > {max_drift_s:.1f}s due to adjacent speech)."
+            )
+
+        print(
+            f"  [VO-PEAK SYNC] Shifted VO cue '{cid}' {cue_st:.2f}s -> {new_st:.2f}s to align {cited} "
+            f"with telemetry peak at {peak_tl_s:.2f}s (was {drift_s:+.2f}s lag)."
+        )
+        cue["start_s"] = new_st
+        alignments.append({
+            "cue_id": cid,
+            "cited": cited,
+            "peak_tl_s": peak_tl_s,
+            "old_start_s": cue_st,
+            "start_s": new_st,
+            "drift_s": new_drift_s,
+            "aligned": True,
+        })
+
+    return alignments
 
 
 def make_volume_effect(fade_in_s: float | None = None, fade_out_s: float | None = None, duration_s: float = 0.0) -> list[dict[str, Any]]:
@@ -415,7 +1677,8 @@ def make_bgm_ducking_effects(
     clip_end_s = clip_start_s + clip_dur_s
     duck_val = -abs(float(duck_db))
     ramp = max(0.10, float(ramp_s))
-    merged = merge_speech_windows(speech_windows, min_gap_s=max(0.80, 2.0 * ramp + 0.10))
+    merge_gap = float(getattr(_audio_dsp_mod, "BGM_SPEECH_MERGE_GAP_S", BGM_SPEECH_MERGE_GAP_S))
+    merged = merge_speech_windows(speech_windows, min_gap_s=max(merge_gap, 2.0 * ramp + 0.10))
     sorted_lift = sorted(lift_points or [], key=lambda x: float(x[0]))
 
     def eval_lift_db(local_s: float) -> float:
@@ -1098,8 +2361,12 @@ def build_fcproj_document(
     dim_fn = dimension_lookup or probe_media_dimensions
     dur_fn = duration_lookup or get_audio_duration
 
-    if total_dur is None:
-        total_dur = round(sum(float(c["dur"]) for c in cuts_spec), 2)
+    exact_v1_frames = sum(int(round(float(c["dur"]) * 30)) for c in cuts_spec)
+    if cuts_spec:
+        total_dur = exact_v1_frames / 30.0
+    elif total_dur is None:
+        total_dur = 0.0
+    bgm_tracks_spec = clamp_bgm_tracks_to_duration(bgm_tracks_spec, total_dur) if total_dur > 0 else bgm_tracks_spec
 
     next_id = 1
     items: dict[str, Any] = {}
@@ -1389,7 +2656,12 @@ def build_fcproj_document(
         cn_pre = int(c_pre["cut_num"])
         cut_start_frames_map[cn_pre] = tmp_frame
         tmp_frame += int(round(float(c_pre["dur"]) * 30))
-    vo_start_frames_sorted = sorted(int(round(float(vc["start_s"]) * 30)) for vc in vo_cues)
+    active_vo_ids_for_overhang = vo_alt_ids if (edition != "en" and vo_alt_ids) else vo_en_ids
+    vo_start_frames_sorted = sorted(
+        int(round(float(vc["start_s"]) * 30))
+        for vc in vo_cues
+        if (not active_vo_ids_for_overhang or vc.get("id") in active_vo_ids_for_overhang)
+    )
     a1_overhang_end_frame = 0
 
     for idx_cut, cut in enumerate(cuts_spec):
@@ -1584,16 +2856,17 @@ def build_fcproj_document(
             eff_stem_dur_s = max(dur, float(bd.get("_effective_stem_dur", dur)) - stem_in_s)
             eff_stem_frames = max(dur_frames, int(round(eff_stem_dur_s * 30)))
 
-            # Bound L-cut overhang before the next active speech cut or VO cue
+            # Bound L-cut overhang ONLY before the next active boosted dialogue cut, active edition VO, or closing bookend
+            # NEVER cancel an L-cut overhang just because outdoor ambient road noise has a1_gain > -35.0!
             max_end_frame = tmp_frame
             for nxt_c in cuts_spec[idx_cut + 1 :]:
                 nxt_cn = int(nxt_c["cut_num"])
                 nxt_st_f = cut_start_frames_map[nxt_cn]
-                nxt_has_speech = (nxt_cn in bd_by_cut) or (
-                    not bool(nxt_c.get("is_still", False))
-                    and float(nxt_c.get("a1_gain", -14.0) if nxt_c.get("a1_gain") is not None else -14.0) > -35.0
+                nxt_src = str(nxt_c.get("source", ""))
+                nxt_blocks_overhang = (nxt_cn in bd_by_cut) or (
+                    nxt_src.startswith("bookend_") and not nxt_c.get("allow_bookend_audio", False)
                 )
-                if nxt_has_speech:
+                if nxt_blocks_overhang:
                     max_end_frame = min(max_end_frame, nxt_st_f)
                     break
             for vf in vo_start_frames_sorted:
@@ -1754,8 +3027,8 @@ def build_fcproj_document(
             else:
                 track_gain_db = float(riding_gain_db)
                 track_duck_db = bgm_duck_db
-            while rem_frames > 2:
-                avail_frames = max(3, int(round((bp_dur - cur_src_in_s) * 30)))
+            while rem_frames > 0:
+                avail_frames = max(1, int(round((bp_dur - cur_src_in_s) * 30)))
                 seg_frames = min(avail_frames, rem_frames)
                 seg_cursor_s = seg_cursor_frames / 30.0
                 seg_dur = seg_frames / 30.0
@@ -1804,8 +3077,8 @@ def build_fcproj_document(
         rem_frames = total_frames
         bgm_cursor_frames = 0
         cur_src_in_s = eff_single_bgm_in_s % bgm_file_dur if bgm_file_dur > 0 else 0.0
-        while rem_frames > 2:
-            avail_frames = max(3, int(round((bgm_file_dur - cur_src_in_s) * 30)))
+        while rem_frames > 0:
+            avail_frames = max(1, int(round((bgm_file_dur - cur_src_in_s) * 30)))
             seg_frames = min(avail_frames, rem_frames)
             bgm_cursor_s = bgm_cursor_frames / 30.0
             seg_dur = seg_frames / 30.0
@@ -2033,6 +3306,55 @@ def build_fcproj_document(
         file_durations_s=cuts_file_durs,
         next_id_start=next_id,
     )
+    v1_transitions = sanitize_v1_transitions_for_clean_decode(v1_transitions, v1_items, cuts_spec=cuts_spec)
+
+    # Smooth 0.35s (`A1_BOUNDARY_FADE_S`) audio J/L crossfades across abutting distinct-source A1 boundaries
+    a1_fade_s = float(getattr(_audio_dsp_mod, "A1_BOUNDARY_FADE_S", A1_BOUNDARY_FADE_S))
+    a1_xfade_ticks = max(ticks_per_frame * 2, int(round(a1_fade_s * 30)) * ticks_per_frame)
+    a1_transitions: list[dict[str, Any]] = []
+    a1_has_head_xf: set[int] = set()
+    a1_has_tail_xf: set[int] = set()
+    for idx_a1 in range(len(a1_items) - 1):
+        c_prev = a1_items[idx_a1]
+        c_next = a1_items[idx_a1 + 1]
+        cut_ticks = int(c_next["start"])
+        if abs((int(c_prev["start"]) + int(c_prev["duration"])) - cut_ticks) <= ticks_per_frame * 2:
+            same_continuous_stem = (
+                c_prev.get("item") == c_next.get("item")
+                and abs((int(c_prev.get("source_in", 0)) + int(c_prev["duration"])) - int(c_next.get("source_in", 0)))
+                <= ticks_per_frame * 2
+            )
+            if same_continuous_stem:
+                a1_has_tail_xf.add(int(c_prev["id"]))
+                a1_has_head_xf.add(int(c_next["id"]))
+                continue
+            if int(c_prev["duration"]) > a1_xfade_ticks * 2 and int(c_next["duration"]) > a1_xfade_ticks * 2:
+                tid_a1 = next_id
+                next_id += 1
+                can_center = int(c_next.get("source_in", 0)) >= (a1_xfade_ticks // 2)
+                align_mode = "CenterAtCut" if can_center else "StartAtCut"
+                st_xf = max(0, cut_ticks - a1_xfade_ticks // 2) if can_center else cut_ticks
+                a1_transitions.append({
+                    "id": tid_a1,
+                    "effect": {"effect": "constant_power", "enabled": True, "params": {}},
+                    "start": st_xf,
+                    "duration": a1_xfade_ticks,
+                    "from": c_prev["id"],
+                    "to": c_next["id"],
+                    "align": align_mode,
+                    "reverse": False,
+                })
+                a1_has_tail_xf.add(int(c_prev["id"]))
+                a1_has_head_xf.add(int(c_next["id"]))
+
+    for c_a1 in a1_items:
+        if c_a1.get("label") == "Iris" and not c_a1.get("effects"):
+            c_dur_s = int(c_a1["duration"]) / float(TICKS_PER_SEC)
+            if c_dur_s >= a1_fade_s * 2.5:
+                fin_s = a1_fade_s if int(c_a1["id"]) not in a1_has_head_xf else None
+                fout_s = a1_fade_s if int(c_a1["id"]) not in a1_has_tail_xf else None
+                if fin_s or fout_s:
+                    c_a1["effects"] = make_volume_effect(fade_in_s=fin_s, fade_out_s=fout_s, duration_s=c_dur_s)
 
     seq_id = next_id
     next_id += 1
@@ -2081,7 +3403,7 @@ def build_fcproj_document(
             make_track(4, "Video", "V4 (Live Metric Telemetry HUD)" if edition != "en" else "V4 (Live Imperial Telemetry HUD)", v4_items),
         ],
         "audio_tracks": [
-            make_track(1, "Audio", "A1 - Camera Audio", a1_items),
+            make_track(1, "Audio", "A1 - Camera Audio", a1_items, transitions=a1_transitions),
             make_track(2, "Audio", f"A2 - Music ({bgm_track.stem})", a2_items, transitions=a2_transitions),
             make_track(3, "Audio", "A3 - Cinematic SFX", a3_items),
             make_track(4, "Audio", "Voice-Over (EN)", a4_items, muted=(edition != "en")),
@@ -2112,8 +3434,9 @@ def build_fcproj_document(
         "submix_tracks": [],
     }
 
-    # Post-bookend V1 zero-gap continuity enforcement
+    # Post-bookend V1 zero-gap continuity & strict total_v1_ticks == max_audio_track_ticks enforcement
     verify_and_repair_v1_continuity(seq_obj)
+    clamp_and_assert_audio_tracks_to_v1(seq_obj)
 
     items[str(seq_id)] = {
         "id": seq_id,
@@ -2435,7 +3758,7 @@ def polish_and_render_project(
 
         last_clip = all_v1_items[-1]
         last_end_ticks = last_clip["start"] + last_clip["duration"]
-        fade_ticks = min(int(1.5 * TICKS_PER_SEC), max(ticks_per_frame * 6, last_clip["duration"] // 2))
+        fade_ticks = compute_closing_dip_to_black_ticks(last_clip, ticks_per_frame=ticks_per_frame)
         kept_v1_transitions = [tr for tr in v1.get("transitions", []) if tr.get("to") is not None]
         kept_v1_transitions.append({
             "id": next_id,
@@ -2447,8 +3770,10 @@ def polish_and_render_project(
             "align": "EndAtCut",
             "reverse": False,
         })
-        v1["transitions"] = kept_v1_transitions
+        v1["transitions"] = sanitize_v1_transitions_for_clean_decode(kept_v1_transitions, all_v1_items)
         next_id += 1
+
+        clamp_and_assert_audio_tracks_to_v1(seq)
 
         audio_tracks = seq.get("audio_tracks", [])
         if len(audio_tracks) > 1 and audio_tracks[1].get("items"):
@@ -2456,7 +3781,7 @@ def polish_and_render_project(
             a2["items"].sort(key=lambda x: int(x.get("start", 0)))
             last_music_clip = a2["items"][-1]
             music_end_ticks = last_music_clip["start"] + last_music_clip["duration"]
-            audio_fade_ticks = int(2.2 * TICKS_PER_SEC)
+            audio_fade_ticks = min(int(2.2 * TICKS_PER_SEC), int(last_music_clip["duration"]))
             kept_transitions = [tr for tr in a2.get("transitions", []) if tr.get("to") is not None]
             kept_transitions.append({
                 "id": next_id,
@@ -2750,6 +4075,56 @@ def execute_edition_exports(
     return produced
 
 
+def resolve_split_screen_panel_labels(comp: dict[str, Any]) -> tuple[str, str] | None:
+    """Resolve per-panel corner labels (`HB · LOCKED` vs `WIDE · LEAN`) for `mode == "split_screen"` composites."""
+    if comp.get("labels") is False or comp.get("show_labels") is False:
+        return None
+    def_left = str(getattr(_vintage_cards_mod, "DEFAULT_SPLIT_LEFT_LABEL", "HB · LOCKED"))
+    def_right = str(getattr(_vintage_cards_mod, "DEFAULT_SPLIT_RIGHT_LABEL", "WIDE · LEAN"))
+    raw_left = comp.get("label_a") if comp.get("label_a") is not None else comp.get("left_label")
+    raw_right = comp.get("label_b") if comp.get("label_b") is not None else comp.get("right_label")
+    if raw_left is None or raw_right is None:
+        src_a_l = str(comp.get("source_a", "")).lower()
+        src_b_l = str(comp.get("source_b", "")).lower()
+        out_l = str(comp.get("output_file", "")).lower()
+        if "wide" in src_a_l and "hb" in src_b_l and "hb_vs_wide" not in out_l:
+            def_left, def_right = def_right, def_left
+    left = str(raw_left).strip() if raw_left is not None else def_left
+    right = str(raw_right).strip() if raw_right is not None else def_right
+    if not left and not right:
+        return None
+    return (left, right)
+
+
+def _render_split_screen_labels_overlay_png(
+    out_png: Path,
+    left_label: str,
+    right_label: str,
+    canvas_size: tuple[int, int] = (3840, 2160),
+) -> Path:
+    """Delegate 4K RGBA split-screen corner labels PNG rendering to `agvs_core.vintage_cards` (with Pillow fallback)."""
+    helper = getattr(_vintage_cards_mod, "render_split_screen_labels_png", None)
+    if callable(helper):
+        return Path(helper(out_png, left_label=left_label, right_label=right_label, canvas_size=canvas_size))
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    mid_x = cw // 2
+    y_top = 376
+    for idx, (lbl, x0, accent) in enumerate(((left_label, 72, (168, 36, 44, 235)), (right_label, mid_x + 72, (34, 114, 74, 235)))):
+        if not lbl:
+            continue
+        box_w = max(360, len(lbl) * 28 + 64)
+        box_h = 88
+        draw.rounded_rectangle([x0, y_top, x0 + box_w, y_top + box_h], radius=16, fill=(246, 240, 230, 232), outline=accent, width=4)
+        draw.text((x0 + 28, y_top + 28), lbl, fill=(32, 24, 20, 255), font=font)
+    img.save(out_png, "PNG")
+    return out_png
+
+
 def render_dual_cam_composites(
     dual_cam_spec: list[dict[str, Any]],
     raw_dir: Path,
@@ -2765,7 +4140,14 @@ def render_dual_cam_composites(
     for comp in dual_cam_spec:
         out_name = str(comp["output_file"])
         out_path = overlays_dir / Path(out_name).name
-        hash_val = hashlib.sha256(json.dumps(comp, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        mode = str(comp.get("mode", "pip")).strip().lower()
+        panel_labels = resolve_split_screen_panel_labels(comp) if mode == "split_screen" else None
+        hash_payload = {
+            "schema": "v3.2_idr_split_labels",
+            "comp": comp,
+            "panel_labels": list(panel_labels) if panel_labels else None,
+        }
+        hash_val = hashlib.sha256(json.dumps(hash_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
         hash_file = overlays_dir / f".{out_path.stem}.sha256"
         if out_path.exists() and out_path.stat().st_size > 100_000 and hash_file.exists() and hash_file.read_text().strip() == hash_val:
             continue
@@ -2775,7 +4157,8 @@ def render_dual_cam_composites(
         in_a = float(comp.get("src_in_a", 0.0))
         in_b = float(comp.get("src_in_b", 0.0))
         dur = float(comp["dur"])
-        mode = str(comp.get("mode", "pip")).strip().lower()
+        pre_args_a, rel_a = build_idr_safe_seek_args(in_a, dur, pre_roll_s=2.0, tail_pad_s=0.5)
+        pre_args_b, rel_b = build_idr_safe_seek_args(in_b, dur, pre_roll_s=2.0, tail_pad_s=0.5)
         border_hex = str(comp.get("border_color", "#F4EFE6"))
         rot_a = float(comp.get("rotation_deg_a", 0.0) or 0.0) % 360.0
         rot_b = float(comp.get("rotation_deg_b", 0.0) or 0.0) % 360.0
@@ -2786,16 +4169,39 @@ def render_dual_cam_composites(
             f"rotate={rot_b}*PI/180:fillcolor=black," if abs(rot_b) > 0.05 and abs(rot_b - 360.0) > 0.05 else ""
         )
 
+        extra_label_inputs: list[str] = []
         if mode == "split_screen":
             crop_ax = int(round((3840 - 1916) * float(comp.get("crop_x_pct_a", 0.5))))
             crop_bx = int(round((3840 - 1916) * float(comp.get("crop_x_pct_b", 0.5))))
-            vf = (
-                f"color=c={border_hex}:s=3840x2160:r=30:d={dur:.3f}[bg];"
-                f"[0:v]{rf_a}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30,setpts=PTS-STARTPTS[va];"
-                f"[1:v]{rf_b}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30,setpts=PTS-STARTPTS[vb];"
-                f"[bg][va]overlay=0:0:shortest=1[tmp];"
-                f"[tmp][vb]overlay=1924:0:shortest=1,format=yuv420p[vout]"
-            )
+            if panel_labels is not None:
+                labels_png = overlays_dir / f".{out_path.stem}_panel_labels_4K.png"
+                _render_split_screen_labels_overlay_png(
+                    labels_png,
+                    left_label=panel_labels[0],
+                    right_label=panel_labels[1],
+                    canvas_size=(3840, 2160),
+                )
+                extra_label_inputs = ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(labels_png)]
+                vf = (
+                    f"color=c={border_hex}:s=3840x2160:r=30:d={dur:.3f}[bg];"
+                    f"[0:v]trim=start={rel_a:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                    f"{rf_a}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30[va];"
+                    f"[1:v]trim=start={rel_b:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                    f"{rf_b}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30[vb];"
+                    f"[bg][va]overlay=0:0:shortest=1[tmp];"
+                    f"[tmp][vb]overlay=1924:0:shortest=1[vsplit];"
+                    f"[vsplit][3:v]overlay=0:0:shortest=1:format=auto,format=yuv420p[vout]"
+                )
+            else:
+                vf = (
+                    f"color=c={border_hex}:s=3840x2160:r=30:d={dur:.3f}[bg];"
+                    f"[0:v]trim=start={rel_a:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                    f"{rf_a}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_ax}:0,fps=30[va];"
+                    f"[1:v]trim=start={rel_b:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                    f"{rf_b}scale=3840:2160:flags=lanczos,crop=1916:2160:{crop_bx}:0,fps=30[vb];"
+                    f"[bg][va]overlay=0:0:shortest=1[tmp];"
+                    f"[tmp][vb]overlay=1924:0:shortest=1,format=yuv420p[vout]"
+                )
         else:
             pip_w = int(comp.get("pip_w", 1312))
             pip_h = int(comp.get("pip_h", 738))
@@ -2811,25 +4217,29 @@ def render_dual_cam_composites(
             else:
                 ox, oy = f"W-w-{margin}", f"H-h-{margin}"
             vf = (
-                f"[0:v]{rf_a}scale=3840:2160:flags=lanczos,fps=30,setpts=PTS-STARTPTS[va];"
-                f"[1:v]{rf_b}scale={pip_w}:{pip_h}:flags=lanczos,fps=30,setpts=PTS-STARTPTS,"
+                f"[0:v]trim=start={rel_a:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                f"{rf_a}scale=3840:2160:flags=lanczos,fps=30[va];"
+                f"[1:v]trim=start={rel_b:.3f}:duration={dur:.3f},setpts=PTS-STARTPTS,"
+                f"{rf_b}scale={pip_w}:{pip_h}:flags=lanczos,fps=30,"
                 f"pad={pip_w + 2 * pad_px}:{pip_h + 2 * pad_px}:{pad_px}:{pad_px}:color={border_hex}[vb];"
                 f"[va][vb]overlay={ox}:{oy}:shortest=1,format=yuv420p[vout]"
             )
 
         cmd = [
             ffmpeg_bin, "-y",
-            "-ss", f"{in_a:.3f}", "-t", f"{dur:.3f}", "-i", str(src_a),
-            "-ss", f"{in_b:.3f}", "-t", f"{dur:.3f}", "-i", str(src_b),
+            *pre_args_a, "-i", str(src_a),
+            *pre_args_b, "-i", str(src_b),
             "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            *extra_label_inputs,
             "-filter_complex", vf,
             "-map", "[vout]", "-map", "2:a:0",
-            "-c:v", "hevc_videotoolbox", "-b:v", "55M", "-tag:v", "hvc1",
+            "-c:v", "hevc_videotoolbox", "-b:v", "55M", "-g", "30", "-tag:v", "hvc1",
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             "-c:a", "aac", "-b:a", "192k",
             "-shortest",
             str(out_path),
         ]
+        assert_no_mid_gop_stream_copy(cmd)
         subprocess.run(cmd, check=True, capture_output=True)
         hash_file.write_text(hash_val, encoding="utf-8")
 
@@ -2915,14 +4325,19 @@ def build_project_timeline(
     mux_audio_only: bool = False,
     allow_used_music: bool = False,
     open_gui: bool = True,
+    run_qa_loop: bool = False,
+    qa_max_iterations: int = 3,
+    qa_skip_multimodal: bool = False,
+    persist_healed_spec: bool = True,
 ) -> dict[str, Any]:
-    """Full declarative pipeline entrypoint for building `.fcproj` and exporting 4K editions."""
+    """Full declarative pipeline entrypoint for building `.fcproj`, running closed-loop QA, and exporting 4K editions."""
     proj_dir = Path(proj_dir).expanduser().resolve()
     spec_path = proj_dir / "timeline_spec.json"
     if not spec_path.exists():
         raise FileNotFoundError(f"Missing declarative timeline_spec.json in {proj_dir}")
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    orig_spec_serialized = json.dumps(spec, sort_keys=True, ensure_ascii=False)
     year_str = proj_dir.parent.name
     raw_dir = get_hot_media_dir() / year_str / proj_dir.name
     overlays_dir = proj_dir / "overlays"
@@ -2939,6 +4354,24 @@ def build_project_timeline(
             narration_scripts_disk = json.loads(ns_path.read_text(encoding="utf-8"))
         except Exception:
             narration_scripts_disk = None
+
+    manifest_disk: dict[str, Any] | None = None
+    manifest_p = proj_dir / "project_manifest.json"
+    if manifest_p.exists():
+        try:
+            manifest_disk = json.loads(manifest_p.read_text(encoding="utf-8"))
+        except Exception:
+            manifest_disk = None
+
+    offline_tx_disk: dict[str, Any] | None = None
+    for tx_cand in (raw_dir / ".proxies" / "offline_transcripts.json", proj_dir / ".proxies" / "offline_transcripts.json"):
+        if tx_cand.exists():
+            try:
+                offline_tx_disk = json.loads(tx_cand.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
+
     assert_no_private_residence_pii(
         {
             "bookends": spec.get("bookends"),
@@ -2969,7 +4402,7 @@ def build_project_timeline(
     bookends_cfg = spec.get("bookends", {})
     if not mux_audio_only and bookends_cfg.get("enabled", False):
         overlays_dir.mkdir(parents=True, exist_ok=True)
-        bookends_hash = hashlib.sha256(("v2_silent_a1:" + json.dumps(bookends_cfg, sort_keys=True)).encode("utf-8")).hexdigest()[:16]
+        bookends_hash = _compute_bookends_cache_hash(bookends_cfg)
         bookends_hash_file = overlays_dir / ".bookends_hash"
         prev_hash = bookends_hash_file.read_text(encoding="utf-8").strip() if bookends_hash_file.exists() else ""
         intro_mp4 = overlays_dir / "bookend_intro_4K.mp4"
@@ -2999,7 +4432,12 @@ def build_project_timeline(
         skip_render=mux_audio_only,
     )
     cuts_spec = attach_bookend_cuts_if_needed(spec["cuts"], bookends_cfg, overlays_dir=overlays_dir, raw_dir=raw_dir)
-    overlays_spec = spec.get("overlays", [])
+    overlays_spec = [dict(ov) for ov in (spec.get("overlays") or [])]
+    boosted_dialogs = [dict(bd) for bd in (spec.get("boosted_dialogs") or [])]
+    sfx_cues = [dict(sc) for sc in (spec.get("sfx_cues") or [])]
+    vo_cues = [dict(vc) for vc in (spec.get("vo_cues") or [])]
+    live_subtitles = [dict(ls) for ls in (spec.get("live_subtitles") or [])]
+
     check_landmark_synchronization_preflight(proj_dir, cuts_spec, overlays_spec)
     cuts_spec = prepare_nb3_timeline_cuts(
         cuts_spec,
@@ -3009,11 +4447,76 @@ def build_project_timeline(
         skip_render=mux_audio_only,
     )
 
-    total_dur = round(sum(float(c["dur"]) for c in cuts_spec), 2)
-    boosted_dialogs = spec.get("boosted_dialogs", [])
-    sfx_cues = spec.get("sfx_cues", [])
-    vo_cues = spec.get("vo_cues", [])
-    live_subtitles = spec.get("live_subtitles", [])
+    if not mux_audio_only:
+        ensure_final_speech_cut_silence_valley(
+            cuts_spec,
+            boosted_dialogs,
+            raw_dir=raw_dir,
+            overlays_dir=overlays_dir,
+            overlays_spec=overlays_spec,
+            live_subtitles=live_subtitles,
+            vo_cues=vo_cues,
+            sfx_cues=sfx_cues,
+            auto_heal=True,
+        )
+
+    prim_edition = str(spec.get("primary_language") or "en").strip().lower() or "en"
+    ensure_v3_fn = getattr(_vintage_cards_mod, "ensure_foreign_speech_v3_cards", None)
+    assert_v3_fn = getattr(_vintage_cards_mod, "assert_foreign_speech_v3_coverage", None)
+    if not mux_audio_only and callable(ensure_v3_fn):
+        editions_to_cover = [prim_edition]
+        if "ru" not in editions_to_cover and str(spec.get("edition_visual_mode") or "").strip().lower() in (
+            "localized_4k_render",
+            "localized_flickr_1080p",
+            "flickr_1080p",
+        ):
+            editions_to_cover.append("ru")
+        for ed_cov in editions_to_cover:
+            overlays_spec = ensure_v3_fn(
+                overlays_spec,
+                cuts_spec,
+                edition=ed_cov,
+                raw_dir=raw_dir,
+                proj_dir=proj_dir,
+                overlays_dir=overlays_dir,
+                boosted_dialogs=boosted_dialogs,
+                live_subtitles=live_subtitles,
+                manifest=manifest_disk,
+                offline_transcripts=offline_tx_disk,
+                run_whisper=True,
+            )
+
+    total_v1_frames = sum(int(round(float(c["dur"]) * 30)) for c in cuts_spec)
+    total_dur = round(total_v1_frames / 30.0, 4) if cuts_spec else 0.0
+    clamped_bgm_tracks = clamp_bgm_tracks_to_duration(spec.get("bgm_tracks"), total_dur)
+
+    prepare_paced_voiceovers(proj_dir, vo_cues)
+    if not mux_audio_only and vo_cues:
+        verify_and_align_vo_telemetry_peaks(
+            vo_cues,
+            cuts_spec,
+            narration_scripts=narration_scripts_disk,
+            proj_dir=proj_dir,
+            raw_dir=raw_dir,
+            manifest=manifest_disk,
+            boosted_dialogs=boosted_dialogs,
+            live_subtitles=live_subtitles,
+            edition=prim_edition,
+            auto_align_vo_peaks=True,
+        )
+        # Hard validation assertion post-alignment
+        verify_and_align_vo_telemetry_peaks(
+            vo_cues,
+            cuts_spec,
+            narration_scripts=narration_scripts_disk,
+            proj_dir=proj_dir,
+            raw_dir=raw_dir,
+            manifest=manifest_disk,
+            boosted_dialogs=boosted_dialogs,
+            live_subtitles=live_subtitles,
+            edition=prim_edition,
+            auto_align_vo_peaks=False,
+        )
 
     res_cfg = spec.get("resolution")
     if isinstance(res_cfg, (list, tuple)) and len(res_cfg) == 2:
@@ -3042,11 +4545,55 @@ def build_project_timeline(
     expanded_overlays_ru = expanded_overlays_map["ru"]
     expanded_overlays_es = expanded_overlays_map.get("es", expanded_overlays_en)
 
-    prepare_paced_voiceovers(proj_dir, vo_cues)
+    if not mux_audio_only and callable(assert_v3_fn):
+        assert_v3_fn(
+            overlays_spec,
+            cuts_spec,
+            edition=prim_edition,
+            expanded_overlays=expanded_overlays_map.get(prim_edition, expanded_overlays_en),
+            raw_dir=raw_dir,
+            proj_dir=proj_dir,
+            overlays_dir=overlays_dir,
+            boosted_dialogs=boosted_dialogs,
+            live_subtitles=live_subtitles,
+            manifest=manifest_disk,
+            offline_transcripts=offline_tx_disk,
+            run_whisper=False,
+        )
+
     generate_srt_subtitles(proj_dir, vo_cues, live_subtitles)
-    prepare_boosted_dialog_stems(proj_dir, raw_dir, boosted_dialogs)
+
+    bd_sig = inspect.signature(prepare_boosted_dialog_stems)
+    bd_kwargs: dict[str, Any] = {}
+    if "cuts_spec" in bd_sig.parameters:
+        bd_kwargs["cuts_spec"] = cuts_spec
+    if "manifest" in bd_sig.parameters:
+        bd_kwargs["manifest"] = manifest_disk
+    prepare_boosted_dialog_stems(proj_dir, raw_dir, boosted_dialogs, **bd_kwargs)
+
+    # Persist healed spec fields back to `timeline_spec.json` cleanly (stripping ephemeral `_...` runtime keys)
+    if persist_healed_spec and not mux_audio_only:
+        spec["cuts"] = [{k: v for k, v in c.items() if not str(k).startswith("_")} for c in cuts_spec]
+        spec["overlays"] = [{k: v for k, v in ov.items() if not str(k).startswith("_")} for ov in overlays_spec]
+        spec["boosted_dialogs"] = [{k: v for k, v in bd.items() if not str(k).startswith("_")} for bd in boosted_dialogs]
+        spec["vo_cues"] = [{k: v for k, v in vc.items() if not str(k).startswith("_")} for vc in vo_cues]
+        spec["live_subtitles"] = [{k: v for k, v in ls.items() if not str(k).startswith("_")} for ls in live_subtitles]
+        spec["sfx_cues"] = [{k: v for k, v in sc.items() if not str(k).startswith("_")} for sc in sfx_cues]
+        if clamped_bgm_tracks is not None:
+            spec["bgm_tracks"] = clamped_bgm_tracks
+        new_spec_serialized = json.dumps(spec, sort_keys=True, ensure_ascii=False)
+        if new_spec_serialized != orig_spec_serialized:
+            spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     spec_bgm_in_s = float(spec.get("bgm_in_s", 0.0) or 0.0)
     spec_bgm_duck_db = resolve_spec_bgm_duck_db(spec)
+    mix_sig = inspect.signature(build_broadcast_audio_mixes)
+    mix_extra_kw: dict[str, Any] = {}
+    if "total_v1_dur_s" in mix_sig.parameters:
+        mix_extra_kw["total_v1_dur_s"] = total_dur
+    if "a1_crossfade_s" in mix_sig.parameters:
+        mix_extra_kw["a1_crossfade_s"] = float(getattr(_audio_dsp_mod, "A1_BOUNDARY_FADE_S", A1_BOUNDARY_FADE_S))
+
     riding_gain_db = build_broadcast_audio_mixes(
         proj_dir,
         raw_dir,
@@ -3057,17 +4604,18 @@ def build_project_timeline(
         boosted_dialogs,
         sfx_cues,
         vo_cues,
-        bgm_tracks_spec=spec.get("bgm_tracks"),
+        bgm_tracks_spec=clamped_bgm_tracks,
         live_subtitles=live_subtitles,
         bgm_in_s=spec_bgm_in_s,
         bgm_duck_db=spec_bgm_duck_db,
+        **mix_extra_kw,
     )
 
     build_fcproj_from_spec(
         proj_dir, raw_dir, overlays_dir, fcproj_path, bgm_track, total_dur,
         cuts_spec, expanded_overlays_en, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="en", seq_w=seq_w, seq_h=seq_h,
-        bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+        bgm_tracks_spec=clamped_bgm_tracks, bgm_in_s=spec_bgm_in_s,
         overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
         bgm_duck_db_override=spec_bgm_duck_db,
     )
@@ -3075,7 +4623,7 @@ def build_project_timeline(
         proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
         cuts_spec, expanded_overlays_ru, boosted_dialogs, sfx_cues, vo_cues,
         riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
-        bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+        bgm_tracks_spec=clamped_bgm_tracks, bgm_in_s=spec_bgm_in_s,
         overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
         bgm_duck_db_override=spec_bgm_duck_db,
     )
@@ -3090,11 +4638,32 @@ def build_project_timeline(
             proj_dir, raw_dir, overlays_dir, fcproj_es_path, bgm_track, total_dur,
             cuts_spec, expanded_overlays_es, boosted_dialogs, sfx_cues, vo_cues,
             riding_gain_db=riding_gain_db, edition="es", seq_w=seq_w, seq_h=seq_h,
-            bgm_tracks_spec=spec.get("bgm_tracks"), bgm_in_s=spec_bgm_in_s,
+            bgm_tracks_spec=clamped_bgm_tracks, bgm_in_s=spec_bgm_in_s,
             overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
             bgm_duck_db_override=spec_bgm_duck_db,
         )
         polish_and_render_project(fcproj_es_path, allow_used_music=allow_used_music, force_resolution=force_res)
+
+    qa_report: Any = None
+    if run_qa_loop and not mux_audio_only:
+        from agvs_core.qa_critic import run_autonomous_timeline_qa
+
+        qa_report = run_autonomous_timeline_qa(
+            proj_dir,
+            max_iterations=qa_max_iterations,
+            edition=prim_edition,
+            allow_used_music=allow_used_music,
+            skip_multimodal=qa_skip_multimodal,
+            rebuild_before_first_audit=False,
+        )
+        if spec_path.exists():
+            try:
+                spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                reloaded_cuts = spec.get("cuts") or []
+                if reloaded_cuts:
+                    total_dur = round(sum(int(round(float(c["dur"]) * 30)) for c in reloaded_cuts) / 30.0, 4)
+            except Exception:
+                pass
 
     if open_gui:
         cache_dir = get_cache_dir()
@@ -3145,7 +4714,8 @@ def build_project_timeline(
         "fcproj_ru": fcproj_ru_path,
         "exported_mp4s": exported,
         "edition_visual_mode": edition_visual_mode,
-        "total_dur_s": total_dur,
+        "total_dur_s": round(total_dur, 2),
+        "qa_report": qa_report,
     }
     if has_es_edition:
         result["fcproj_es"] = fcproj_es_path
@@ -3153,7 +4723,7 @@ def build_project_timeline(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Universal Declarative 4K Timeline Builder (AGVS v3)")
+    p = argparse.ArgumentParser(description="Universal Declarative 4K Timeline Builder (AGVS v3.2)")
     p.add_argument("--project-dir", required=True, help="Path to project directory in 04_Project_Catalog/YEAR/<project>")
     p.add_argument("--render-export", action="store_true", help="Render 4K MP4 via filmcraft-cli and remux editions")
     p.add_argument("--render-ru-only", action="store_true", help="Render 4K Russian Edition (_RU.mp4) via filmcraft-cli")
@@ -3162,6 +4732,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mux-audio-only", action="store_true", help="Losslessly remux updated audio/subtitles into existing 4K MP4")
     p.add_argument("--allow-used-music", action="store_true", help="Override Music Non-Reuse Law check")
     p.add_argument("--no-open-gui", action="store_true", help="Skip launching FilmCraft.app GUI")
+    qa_grp = p.add_mutually_exclusive_group()
+    qa_grp.add_argument("--qa-loop", dest="qa_loop", action="store_true", default=False, help="Run closed-loop autonomous multimodal QA critic before sign-off")
+    qa_grp.add_argument("--skip-qa-loop", dest="qa_loop", action="store_false", help="Skip closed-loop autonomous multimodal QA critic")
+    p.add_argument("--qa-max-iterations", type=int, default=3, help="Max self-healing QA loop iterations (default: 3)")
+    p.add_argument("--qa-skip-multimodal", action="store_true", help="Run deterministic QA checks only without Gemini video upload")
     args = p.parse_args(argv)
 
     build_project_timeline(
@@ -3173,6 +4748,9 @@ def main(argv: list[str] | None = None) -> int:
         mux_audio_only=args.mux_audio_only,
         allow_used_music=args.allow_used_music,
         open_gui=not args.no_open_gui,
+        run_qa_loop=bool(args.qa_loop),
+        qa_max_iterations=int(args.qa_max_iterations),
+        qa_skip_multimodal=bool(args.qa_skip_multimodal),
     )
     return 0
 

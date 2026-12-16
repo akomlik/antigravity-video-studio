@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import math
+import os
 import re
+import shutil
 import subprocess
+import tempfile
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-from agvs_core.config import find_binary
+from agvs_core.config import find_binary, get_map_tile_cache_dir
 from agvs_core.telemetry_gpx import (
     ACTIVITY_SPEED_THRESHOLDS,
     haversine_m,
@@ -30,7 +36,16 @@ COLOR_BORDER_UMBER = (92, 80, 67, 255)        # #5C5043 (Outer 3px border)
 COLOR_NEATLINE = (216, 207, 192, 255)         # #D8CFC0 (Inner 1px neatline)
 COLOR_CRIMSON = (184, 58, 42, 255)            # #B83A2A (Accent stripe, highlights)
 COLOR_FOREST_GREEN = (45, 106, 79, 255)       # #2D6A4F (Start pin, normal metrics)
+COLOR_AMBER = (200, 125, 32, 255)             # #C87D20 (Warm amber accent)
 DEFAULT_HUD_OPACITY = 0.50                    # ~50% translucent glassmorphic HUD default
+
+DEFAULT_SPEECH_MAX_CHARS_PER_PAGE = 48
+DEFAULT_SPLIT_LEFT_LABEL = "HB · LOCKED"
+DEFAULT_SPLIT_RIGHT_LABEL = "WIDE · LEAN"
+
+
+class ForeignSpeechCoverageError(ValueError):
+    """Raised when an active non-edition-language A1 speech segment lacks a V3 bilingual card."""
 
 # Comprehensive Unicode emoji / pictograph / variation-selector / ZWJ stripper
 # Preserves heavy right-wards arrow \u2794 ('➔') used in route subtitle specs.
@@ -137,28 +152,233 @@ def _load_font(size: int, bold: bool = False, text: str = "") -> ImageFont.FreeT
 # ---------------------------------------------------------------------------
 # Continuous-Take Multi-Sentence Speech Pagination
 # ---------------------------------------------------------------------------
-def _split_chunk_to_max_chars(chunk: str, max_chars: int) -> list[str]:
-    if len(chunk) <= max_chars:
-        return [chunk]
-    # Try clause boundaries first (, ; : — –)
-    clauses = [c.strip() for c in re.split(r"(?<=[,;:\u2014\u2013])\s+", chunk) if c.strip()]
-    if len(clauses) > 1 and all(len(c) <= max_chars for c in clauses):
-        return clauses
+FOREIGN_SPEECH_SCAN_CACHE_VERSION = "v3.2.2_clean_homoglyphs"
 
-    # Word-level balanced split fallback
-    words = chunk.split()
-    out: list[str] = []
-    cur = ""
-    for w in words:
-        cand = f"{cur} {w}".strip() if cur else w
-        if len(cand) <= max_chars or not cur:
-            cur = cand
+_MIXED_CYR_DIGRAPHS: tuple[tuple[str, str], ...] = (
+    ("shch", "щ"),
+    ("sch", "щ"),
+    ("ch", "ч"),
+    ("sh", "ш"),
+    ("zh", "ж"),
+    ("kh", "х"),
+    ("ts", "ц"),
+    ("ya", "я"),
+    ("yu", "ю"),
+    ("yo", "ё"),
+)
+_MIXED_CYR_CHARS: dict[str, str] = {
+    "a": "а",
+    "b": "б",
+    "c": "с",
+    "d": "д",
+    "e": "е",
+    "f": "ф",
+    "g": "г",
+    "h": "х",
+    "i": "и",
+    "j": "й",
+    "k": "к",
+    "l": "л",
+    "m": "м",
+    "n": "н",
+    "o": "о",
+    "p": "п",
+    "q": "к",
+    "r": "р",
+    "s": "с",
+    "t": "т",
+    "u": "у",
+    "v": "в",
+    "w": "в",
+    "x": "х",
+    "y": "й",
+    "z": "з",
+}
+
+
+def _normalize_mixed_latin_cyrillic_token(token: str) -> str:
+    """Convert mixed-script Whisper BPE tokens (e.g. `Novое` -> `Новое`) to pure Cyrillic while leaving pure-Latin brands (`Ultra-Wide`) untouched."""
+    if not (re.search(r"[A-Za-z]", token) and re.search(r"[\u0400-\u04FF]", token)):
+        return token
+    out = token
+    for lat_di, cyr_di in _MIXED_CYR_DIGRAPHS:
+        out = re.sub(
+            re.escape(lat_di),
+            lambda m, cd=cyr_di: cd.upper() if m.group(0).isupper() else (cd.capitalize() if m.group(0)[0].isupper() else cd),
+            out,
+            flags=re.IGNORECASE,
+        )
+    chars: list[str] = []
+    for ch in out:
+        low = ch.lower()
+        if low in _MIXED_CYR_CHARS:
+            mapped = _MIXED_CYR_CHARS[low]
+            chars.append(mapped.upper() if ch.isupper() else mapped)
         else:
-            out.append(cur)
-            cur = w
-    if cur:
-        out.append(cur)
-    return out
+            chars.append(ch)
+    return "".join(chars)
+
+
+def sanitize_whisper_spoken_text(raw_text: str, spoken_lang: str = "") -> str:
+    """
+    Sanitize raw Whisper / live-speech transcript text before caching or rendering V3 cards:
+    - Strips Whisper dialogue turn hyphens (`- `, `- Oh! - "..."`),
+    - Unwraps redundant outer / full-turn quotes before `«...»` / `"..."` card quoting,
+    - Normalizes mixed Latin-in-Cyrillic BPE tokens (`Novое` -> `Новое`) & Latin interjections (`Oh!` -> `О!`)
+      when `spoken_lang == "ru"` (or predominantly Cyrillic).
+    """
+    if not raw_text:
+        return ""
+    s = strip_unicode_emojis(str(raw_text)).replace("\u0301", "").strip()
+    if not s:
+        return ""
+
+    # Strip leading Whisper dialogue turn hyphens (`- `, `– `, `— `)
+    s = re.sub(r"^\s*[-–—]+\s*", "", s)
+    # Strip mid-line Whisper speaker-turn hyphen + wrapped turn quotes (`Oh! - "Novое место..."` -> `Oh! Novое место...`)
+    s = re.sub(r'\s+[-–—]+\s+["«“]([^"»”]+)["»”]\s*$', r" \1", s)
+    s = re.sub(r'^\s*["«“]([^"»”]+)["»”]\s+[-–—]+\s+', r"\1 ", s)
+    s = re.sub(r"(?<=[.!?])\s+[-–—]+\s+", " ", s)
+
+    # Strip redundant outer quotes wrapping the entire utterance
+    while len(s) >= 2 and (
+        (s[0] == '"' and s[-1] == '"')
+        or (s[0] == "«" and s[-1] == "»")
+        or (s[0] == "“" and s[-1] == "”")
+        or (s[0] == "'" and s[-1] == "'")
+    ):
+        s = s[1:-1].strip()
+        s = re.sub(r"^\s*[-–—]+\s*", "", s)
+
+    lang_norm = (spoken_lang or "").strip().lower()[:2]
+    cyr_cnt = len(re.findall(r"[\u0400-\u04FF]", s))
+    lat_cnt = len(re.findall(r"[A-Za-z]", s))
+    is_ru_like = lang_norm in ("ru", "ua", "uk") or (cyr_cnt > 0 and cyr_cnt >= lat_cnt)
+
+    if is_ru_like:
+        for pat, repl in (
+            (r"\bOh\b", "О"),
+            (r"\boh\b", "о"),
+            (r"\bAh\b", "А"),
+            (r"\bah\b", "а"),
+            (r"\bEh\b", "Э"),
+            (r"\beh\b", "э"),
+            (r"\bWow\b", "Вау"),
+            (r"\bwow\b", "вау"),
+        ):
+            s = re.sub(pat, repl, s)
+        s = re.sub(r"[A-Za-z\u0400-\u04FF]+", lambda m: _normalize_mixed_latin_cyrillic_token(m.group(0)), s)
+
+    return re.sub(r"\s{2,}", " ", s).strip()
+
+
+def _split_into_sentences(text: str) -> list[str]:
+    """
+    Split `text` at real sentence boundaries (`[.!?…]+`), preserving terminal punctuation (`!`, `?`, `.`, `!'`)
+    while never splitting on leading `...` ellipses or decimal numbers (`3.5`), and merging tiny
+    interjections (`О!`, `Oh!`) into the following clause.
+    """
+    clean = strip_unicode_emojis(text).strip()
+    if not clean:
+        return []
+    raw_parts: list[str] = []
+    last_idx = 0
+    for m in re.finditer(r"((?<![.\d])(?:[.!?]+|…)[\"'»”)]*)(\s+)(?=[A-ZА-ЯЁІЇЄ¡¿\"«'“(0-9])", clean):
+        seg_end = m.end(1)
+        cand_seg = clean[last_idx:seg_end].strip()
+        # Do not split right after a leading `...` that has zero letters/digits before it
+        if re.search(r"[A-Za-z\u0400-\u04FF0-9]", cand_seg):
+            raw_parts.append(cand_seg)
+            last_idx = m.end(2)
+    tail_seg = clean[last_idx:].strip()
+    if tail_seg:
+        raw_parts.append(tail_seg)
+
+    if len(raw_parts) <= 1:
+        return [clean]
+    merged: list[str] = []
+    carry = ""
+    for part in raw_parts:
+        cur = f"{carry} {part}".strip() if carry else part
+        # Keep tiny interjections like "О!" / "Oh!" / "Так!" attached to the sentence they introduce
+        alpha_len = len(re.findall(r"[A-Za-z\u0400-\u04FF0-9]", cur))
+        if alpha_len <= 3:
+            carry = cur
+        else:
+            merged.append(cur)
+            carry = ""
+    if carry:
+        if merged:
+            merged[-1] = f"{merged[-1]} {carry}".strip()
+        else:
+            merged.append(carry)
+    return merged
+
+
+def _split_single_sentence_balanced(sentence: str, n_parts: int, *, prefer_punct: str | None = None) -> list[str]:
+    """Split a single long sentence into `n_parts` balanced pieces (preferring `—`/`–`/`, ; :` near midpoint, including unspaced English em-dashes)."""
+    s = sentence.strip()
+    if n_parts <= 1 or not s:
+        return [s] * max(1, n_parts)
+
+    if n_parts == 2:
+        mid = len(s) / 2.0
+        patterns = (
+            [r"[\u2014\u2013]+\s*", r"[,;:]+\s+"]
+            if prefer_punct == "dash"
+            else ([r"[,;:]+\s+", r"[\u2014\u2013]+\s*"] if prefer_punct == "comma" else [r"(?:[\u2014\u2013]+\s*|[,;:]+\s+)"])
+        )
+        for pat in patterns:
+            best_split: tuple[str, str] | None = None
+            best_dist = 1e9
+            for m in re.finditer(pat, s):
+                lhs = s[: m.end()].strip()
+                rhs = s[m.end() :].strip()
+                if len(lhs) >= 15 and len(rhs) >= 15:
+                    dist = abs(len(lhs) - mid)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_split = (lhs, rhs)
+            if best_split is not None and best_dist <= len(s) * 0.34:
+                return [best_split[0], best_split[1]]
+
+    words = s.split()
+    if len(words) < n_parts:
+        return (words + [words[-1] if words else ""] * (n_parts - len(words)))[:n_parts]
+    total_chars = sum(len(w) for w in words) + max(0, len(words) - 1)
+    parts: list[str] = []
+    w_idx = 0
+    for p_i in range(n_parts):
+        if p_i == n_parts - 1:
+            parts.append(" ".join(words[w_idx:]).strip())
+            break
+        rem_parts = n_parts - p_i
+        rem_words = words[w_idx:]
+        rem_chars = sum(len(w) for w in rem_words) + max(0, len(rem_words) - 1)
+        target_c = rem_chars / rem_parts
+        best_k = 1
+        best_c_diff = 1e9
+        max_k = max(1, len(rem_words) - (rem_parts - 1))
+        acc = 0
+        for k in range(1, max_k + 1):
+            acc += len(rem_words[k - 1]) + (1 if k > 1 else 0)
+            diff = abs(acc - target_c)
+            if diff < best_c_diff:
+                best_c_diff = diff
+                best_k = k
+        parts.append(" ".join(rem_words[:best_k]).strip())
+        w_idx += best_k
+    return [p for p in parts if p] or [s]
+
+
+def _split_chunk_to_max_chars(chunk: str, max_chars: int) -> list[str]:
+    # A single sentence up to ~1.68x max_chars (e.g. <= 81 chars at max_chars=48) wraps cleanly onto
+    # 2 balanced lines at full 60pt/76pt without shrinking or creating 1-word orphan flash pages!
+    single_sent_cap = max(max_chars + 16, int(round(max_chars * 1.68)))
+    if len(chunk) <= single_sent_cap:
+        return [chunk]
+    n_sub = max(2, math.ceil(len(chunk) / max(1, int(round(max_chars * 1.38)))))
+    return _split_single_sentence_balanced(chunk, n_sub)
 
 
 def _normalize_timed_phrases_for_window(
@@ -217,11 +437,59 @@ def _normalize_timed_phrases_for_window(
     return in_bounds if len(in_bounds) >= 2 else []
 
 
+def _split_text_into_n_aligned_parts(text: str, n_parts: int) -> list[str]:
+    """Split `text` into `n_parts` balanced sentence/clause/word segments aligned to paginated card count."""
+    clean = strip_unicode_emojis(text)
+    if n_parts <= 1 or not clean:
+        return [clean] * max(1, n_parts)
+
+    # 1. Always prefer true sentence boundaries (`[.!?…]+`) BEFORE intra-sentence em-dashes/commas!
+    sents = _split_into_sentences(clean)
+    if len(sents) == n_parts:
+        return sents
+    if len(sents) > n_parts:
+        tot_len = max(1, sum(len(c) for c in sents))
+        out: list[str] = []
+        cur: list[str] = []
+        cur_len = 0
+        for idx_c, cl in enumerate(sents):
+            rem_clauses = len(sents) - idx_c
+            rem_parts = n_parts - len(out)
+            target_part_len = tot_len / n_parts
+            if cur and (rem_clauses <= rem_parts - 1 or (cur_len + len(cl) > target_part_len * 1.25 and rem_parts > 1)):
+                out.append(" ".join(cur))
+                cur = [cl]
+                cur_len = len(cl)
+            else:
+                cur.append(cl)
+                cur_len += len(cl)
+        if cur:
+            if len(out) < n_parts:
+                out.append(" ".join(cur))
+            else:
+                out[-1] = f"{out[-1]} {' '.join(cur)}".strip()
+        if len(out) == n_parts:
+            return out
+    elif 1 < len(sents) < n_parts:
+        # Sub-split ONLY the longest sentence(s) so sentence boundaries stay locked across languages!
+        pieces = [[s] for s in sents]
+        while sum(len(p) for p in pieces) < n_parts:
+            longest_idx = max(range(len(pieces)), key=lambda i: max(len(x) for x in pieces[i]))
+            cur_list = pieces[longest_idx]
+            base_sent = " ".join(cur_list)
+            pieces[longest_idx] = _split_single_sentence_balanced(base_sent, len(cur_list) + 1)
+        flat = [x for grp in pieces for x in grp if x]
+        if len(flat) == n_parts:
+            return flat
+
+    return _split_single_sentence_balanced(clean, n_parts)
+
+
 def paginate_speech_segments(
     text: str,
     start_s: float,
     total_dur_s: float,
-    max_chars_per_page: int = 95,
+    max_chars_per_page: int = DEFAULT_SPEECH_MAX_CHARS_PER_PAGE,
     timed_phrases: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -238,7 +506,7 @@ def paginate_speech_segments(
     if not clean or len(clean) <= max_chars_per_page:
         return [{"text": clean, "start_s": win_start, "dur_s": win_dur}]
 
-    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", clean) if s.strip()]
+    raw_sentences = _split_into_sentences(clean)
     atomic_chunks: list[str] = []
     for sent in raw_sentences:
         atomic_chunks.extend(_split_chunk_to_max_chars(sent, max_chars_per_page))
@@ -391,10 +659,169 @@ def draw_vintage_card(
 
     if accent_side == "left":
         aw = accent_width if accent_width is not None else 20
-        draw.rounded_rectangle([x0 + 18, y0 + 16, x0 + 18 + aw, y1 - 16], radius=5, fill=accent_color)
+        draw.rounded_rectangle([x0 + 18, y0 + 16, x0 + 18 + aw, y1 - 16], radius=5, fill=eff_accent)
     elif accent_side == "top":
         aw = accent_width if accent_width is not None else 16
-        draw.rounded_rectangle([x0 + 24, y0 + 12, x1 - 24, y0 + 12 + aw], radius=5, fill=accent_color)
+        draw.rounded_rectangle([x0 + 24, y0 + 12, x1 - 24, y0 + 12 + aw], radius=5, fill=eff_accent)
+
+
+# ---------------------------------------------------------------------------
+# Shaded Topographic Relief Fallback & Local Tile-Cache Basemap Helpers
+# ---------------------------------------------------------------------------
+def _mercator_tile_xy(lat: float, lon: float, z: int) -> tuple[int, int]:
+    lat_c = max(-85.0511, min(85.0511, float(lat)))
+    lat_rad = math.radians(lat_c)
+    n = 2.0 ** z
+    xtile = int((float(lon) + 180.0) / 360.0 * n)
+    ytile = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
+    max_idx = max(0, int(n) - 1)
+    return max(0, min(max_idx, xtile)), max(0, min(max_idx, ytile))
+
+
+def _mercator_px(lat: float, lon: float, z: int) -> tuple[float, float]:
+    lat_c = max(-85.0511, min(85.0511, float(lat)))
+    lat_rad = math.radians(lat_c)
+    n = 2.0 ** z
+    x = (float(lon) + 180.0) / 360.0 * n * 256.0
+    y = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n * 256.0
+    return x, y
+
+
+def render_shaded_topo_relief_fallback(
+    map_w: int,
+    map_h: int,
+    *,
+    min_lat: float = 33.75,
+    max_lat: float = 33.86,
+    min_lon: float = -116.56,
+    max_lon: float = -116.46,
+    elev_samples: list[tuple[float, float, float]] | None = None,
+) -> Image.Image:
+    """
+    Render a warm vintage shaded-relief topographic basemap (315-deg NW cartographic hillshade +
+    hypsometric tint + major/minor elevation contour lines) when live/cached Esri tiles are unavailable.
+    Never renders flat blank beige!
+    """
+    gw = max(48, min(84, map_w // 12))
+    gh = max(36, min(68, map_h // 12))
+    phase_a = (float(min_lat) * 37.3 + float(min_lon) * 19.7) % (2.0 * math.pi)
+    phase_b = (float(max_lat) * 23.1 - float(max_lon) * 41.9) % (2.0 * math.pi)
+
+    sampled_anchors: list[tuple[float, float, float]] = []
+    if elev_samples:
+        step = max(1, len(elev_samples) // 18)
+        eles = [float(p[2]) for p in elev_samples[::step]]
+        e_min = min(eles) if eles else 0.0
+        e_span = max(10.0, (max(eles) - e_min) if eles else 100.0)
+        lat_sp = max(1e-5, max_lat - min_lat)
+        lon_sp = max(1e-5, max_lon - min_lon)
+        for la, lo, el in elev_samples[::step]:
+            ux = (float(lo) - min_lon) / lon_sp
+            uy = (max_lat - float(la)) / lat_sp
+            sampled_anchors.append((ux, uy, (float(el) - e_min) / e_span))
+
+    dem: list[list[float]] = []
+    for iy in range(gh):
+        v = iy / max(1.0, gh - 1.0)
+        row: list[float] = []
+        for ix in range(gw):
+            u = ix / max(1.0, gw - 1.0)
+            # Multi-octave ridge & foothill relief field
+            h_val = (
+                0.42 * math.sin(3.4 * u + 2.6 * v + phase_a)
+                + 0.28 * math.cos(5.8 * u - 4.3 * v + phase_b)
+                + 0.17 * math.sin(9.6 * u + 7.4 * v + 0.7 * phase_a)
+                + 0.13 * math.cos(13.5 * v - 6.2 * u + 1.3 * phase_b)
+            )
+            # Smooth foothills slope bias + optional GPX elevation anchor influence
+            h_val += 0.35 * (1.0 - 0.65 * u - 0.35 * v)
+            if sampled_anchors:
+                w_sum = 0.0
+                e_acc = 0.0
+                for ax, ay, ae in sampled_anchors[:12]:
+                    d2 = (u - ax) ** 2 + (v - ay) ** 2 + 0.035
+                    wt = 1.0 / d2
+                    w_sum += wt
+                    e_acc += wt * ae
+                h_val = 0.68 * h_val + 0.55 * (e_acc / max(1e-6, w_sum))
+            row.append(h_val)
+        dem.append(row)
+
+    d_min = min(min(r) for r in dem)
+    d_max = max(max(r) for r in dem)
+    d_span = max(1e-5, d_max - d_min)
+    for iy in range(gh):
+        for ix in range(gw):
+            dem[iy][ix] = (dem[iy][ix] - d_min) / d_span
+
+    # NW 315-deg azimuth hillshade + warm hypsometric tint
+    lx, ly, lz = -0.58, -0.58, 0.57
+    low_rgb = Image.new("RGB", (gw, gh))
+    pix = low_rgb.load()
+    for iy in range(gh):
+        ym = max(0, iy - 1)
+        yp = min(gh - 1, iy + 1)
+        for ix in range(gw):
+            xm = max(0, ix - 1)
+            xp = min(gw - 1, ix + 1)
+            dzdx = (dem[iy][xp] - dem[iy][xm]) * 2.6
+            dzdy = (dem[yp][ix] - dem[ym][ix]) * 2.6
+            nx, ny, nz = -dzdx, -dzdy, 1.0
+            n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+            shade = max(0.0, min(1.0, (nx * lx + ny * ly + nz * lz) / n_len))
+            elev = dem[iy][ix]
+            # Blend valley sage-parchment -> sunlit warm cream -> shaded sepia ridge
+            base_r = 224.0 + 18.0 * elev
+            base_g = 221.0 + 11.0 * elev
+            base_b = 203.0 + 6.0 * elev
+            lit = (shade - 0.54) * 58.0
+            r_c = int(max(178, min(250, round(base_r + lit))))
+            g_c = int(max(168, min(245, round(base_g + lit * 0.94))))
+            b_c = int(max(146, min(230, round(base_b + lit * 0.84))))
+            pix[ix, iy] = (r_c, g_c, b_c)
+
+    relief = low_rgb.resize((map_w, map_h), resample=Image.Resampling.BICUBIC).convert("RGBA")
+    overlay = Image.new("RGBA", (map_w, map_h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+
+    # Crisp elevation contour isolines across 7 topographic bands
+    sx = map_w / max(1.0, gw - 1.0)
+    sy = map_h / max(1.0, gh - 1.0)
+    levels = [0.16, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88]
+    for l_idx, lvl in enumerate(levels):
+        is_major = (l_idx % 2 == 1)
+        c_col = (146, 128, 104, 145) if is_major else (168, 152, 130, 95)
+        c_w = 2 if is_major else 1
+        for iy in range(gh - 1):
+            for ix in range(gw - 1):
+                z00 = dem[iy][ix] - lvl
+                z10 = dem[iy][ix + 1] - lvl
+                z01 = dem[iy + 1][ix] - lvl
+                z11 = dem[iy + 1][ix + 1] - lvl
+                pts_cell: list[tuple[float, float]] = []
+                if (z00 >= 0) != (z10 >= 0):
+                    t = z00 / (z00 - z10)
+                    pts_cell.append(((ix + t) * sx, iy * sy))
+                if (z10 >= 0) != (z11 >= 0):
+                    t = z10 / (z10 - z11)
+                    pts_cell.append(((ix + 1) * sx, (iy + t) * sy))
+                if (z01 >= 0) != (z11 >= 0):
+                    t = z01 / (z01 - z11)
+                    pts_cell.append(((ix + t) * sx, (iy + 1) * sy))
+                if (z00 >= 0) != (z01 >= 0):
+                    t = z00 / (z00 - z01)
+                    pts_cell.append((ix * sx, (iy + t) * sy))
+                if len(pts_cell) >= 2:
+                    od.line([pts_cell[0], pts_cell[1]], fill=c_col, width=c_w)
+
+    # Subtle cartographic graticule
+    for frac in (0.25, 0.50, 0.75):
+        gx = int(round(map_w * frac))
+        gy = int(round(map_h * frac))
+        od.line([(gx, 8), (gx, map_h - 8)], fill=(158, 145, 126, 58), width=1)
+        od.line([(8, gy), (map_w - 8, gy)], fill=(158, 145, 126, 58), width=1)
+
+    return Image.alpha_composite(relief, overlay)
 
 
 # ---------------------------------------------------------------------------
@@ -408,8 +835,12 @@ def render_corner_map_widget(
     canvas_size: tuple[int, int] = (3840, 2160),
     lang: str = "en",
     return_header_text: bool = False,
-) -> Path | str:
-    """Render a 4K transparent overlay PNG with a Warm Vintage Parchment GPX Route Map card."""
+    *,
+    cache_dir: Path | None = None,
+    allow_network_fetch: bool = False,
+    return_layout_meta: bool = False,
+) -> Path | str | dict[str, Any]:
+    """Render a 4K transparent overlay PNG with a Warm Vintage Parchment GPX Route Map card + shaded topo relief."""
     w, h = canvas_size
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
@@ -422,7 +853,7 @@ def render_corner_map_widget(
     draw = ImageDraw.Draw(img)
 
     pt = gpx_points[min(max(target_idx, 0), len(gpx_points) - 1)]
-    clean_scene = strip_unicode_emojis(scene_label)[:38]
+    raw_scene = strip_unicode_emojis(scene_label)
 
     lang_norm = (lang or "en").lower()
     if lang_norm in ("ru", "ua", "uk"):
@@ -436,55 +867,317 @@ def render_corner_map_widget(
         hdr_text = f"MILE {pt['dist_mi']:.1f} / {tot_mi:.1f} MI  ·  {pt['ele_ft']} FT"
 
     font_hdr = load_apple_font("card_title", 32, text=hdr_text)
-    font_sub = load_apple_font("card_subtitle", 26, text=clean_scene)
+    max_sub_w = card_w - 84
+    sub_sz = 26
+    font_sub = load_apple_font("card_subtitle", sub_sz, text=raw_scene)
+    while sub_sz > 21 and (draw.textbbox((0, 0), raw_scene, font=font_sub)[2] - draw.textbbox((0, 0), raw_scene, font=font_sub)[0]) > max_sub_w:
+        sub_sz -= 1
+        font_sub = load_apple_font("card_subtitle", sub_sz, text=raw_scene)
+    clean_scene = raw_scene
+    if (draw.textbbox((0, 0), clean_scene, font=font_sub)[2] - draw.textbbox((0, 0), clean_scene, font=font_sub)[0]) > max_sub_w:
+        words = clean_scene.split()
+        while len(words) > 1:
+            words.pop()
+            cand = " ".join(words).rstrip("·•-,:") + "…"
+            if (draw.textbbox((0, 0), cand, font=font_sub)[2] - draw.textbbox((0, 0), cand, font=font_sub)[0]) <= max_sub_w:
+                clean_scene = cand
+                break
 
     draw.text((x0 + 48, y0 + 22), hdr_text, font=font_hdr, fill=COLOR_CRIMSON)
     draw.text((x0 + 48, y0 + 64), clean_scene, font=font_sub, fill=COLOR_UMBER_INK)
     draw.line([(x0 + 42, y0 + 106), (x1 - 32, y0 + 106)], fill=COLOR_NEATLINE, width=2)
 
-    lats = [p["lat"] for p in gpx_points]
-    lons = [p["lon"] for p in gpx_points]
+    # Inner map viewport box inside the card
+    vp_x0, vp_y0 = x0 + 48, y0 + 118
+    vp_x1, vp_y1 = x1 - 28, y1 - 24
+    vp_w = vp_x1 - vp_x0
+    vp_h = vp_y1 - vp_y0
+    pin_inset_px = 52  # Guarantees start & target pins + 24px halo never clip near map frame edges!
+
+    lats = [float(p["lat"]) for p in gpx_points]
+    lons = [float(p["lon"]) for p in gpx_points]
     min_lat, max_lat = min(lats), max(lats)
     min_lon, max_lon = min(lons), max(lons)
-    cos_lat = math.cos(math.radians((min_lat + max_lat) / 2.0))
+    lat_span = max(max_lat - min_lat, 0.008)
+    lon_span = max(max_lon - min_lon, 0.008)
 
-    dx = max((max_lon - min_lon) * cos_lat, 1e-5)
-    dy = max(max_lat - min_lat, 1e-5)
+    # Generous geographic padding matching pin_inset_px inside vp_w x vp_h
+    pad_frac_x = max(0.28, (pin_inset_px + 12) / max(1.0, vp_w - 2.0 * pin_inset_px))
+    pad_frac_y = max(0.28, (pin_inset_px + 12) / max(1.0, vp_h - 2.0 * pin_inset_px))
+    b_min_lat = min_lat - pad_frac_y * lat_span
+    b_max_lat = max_lat + pad_frac_y * lat_span
+    b_min_lon = min_lon - pad_frac_x * lon_span
+    b_max_lon = max_lon + pad_frac_x * lon_span
 
-    pad_x, pad_y = 52, 40
-    map_x0, map_y0 = x0 + pad_x, y0 + 120 + pad_y
-    map_w = card_w - 2 * pad_x
-    map_h = (card_h - 120) - 2 * pad_y
+    max_span = max(lat_span, lon_span)
+    if max_span <= 0.03:
+        zoom = 14
+    elif max_span <= 0.10:
+        zoom = 13
+    elif max_span <= 0.28:
+        zoom = 12
+    elif max_span <= 0.55:
+        zoom = 11
+    else:
+        zoom = 10
 
-    scale = min(map_w / dx, map_h / dy)
-    ox = map_x0 + (map_w - dx * scale) / 2.0
-    oy = map_y0 + (map_h - dy * scale) / 2.0
+    eff_cache = cache_dir if cache_dir is not None else get_map_tile_cache_dir()
+    tx0, ty0 = _mercator_tile_xy(b_max_lat, b_min_lon, zoom)
+    tx1, ty1 = _mercator_tile_xy(b_min_lat, b_max_lon, zoom)
+    tx0, ty0 = max(0, tx0 - 1), max(0, ty0 - 1)
+    max_t = (1 << zoom) - 1
+    tx1, ty1 = min(max_t, tx1 + 1), min(max_t, ty1 + 1)
+
+    cols = tx1 - tx0 + 1
+    rows = ty1 - ty0 + 1
+    tile_count = 0
+    total_needed = max(1, cols * rows)
+    stitched = Image.new("RGBA", (cols * 256, rows * 256), (239, 230, 213, 255))
+
+    if (cols * rows) <= 48:
+        for ix, tx in enumerate(range(tx0, tx1 + 1)):
+            for iy, ty in enumerate(range(ty0, ty1 + 1)):
+                tf = eff_cache / f"esri_topo_{zoom}_{tx}_{ty}.jpg"
+                if not tf.exists() and allow_network_fetch:
+                    eff_cache.mkdir(parents=True, exist_ok=True)
+                    url = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{zoom}/{ty}/{tx}"
+                    req = urllib.request.Request(url, headers={"User-Agent": "AntigravityVideoStudio/3.2"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=3) as resp:
+                            tf.write_bytes(resp.read())
+                    except Exception:
+                        pass
+                if tf.exists():
+                    try:
+                        with Image.open(tf) as tim:
+                            stitched.paste(tim.convert("RGBA"), (ix * 256, iy * 256))
+                        tile_count += 1
+                    except Exception:
+                        pass
+
+    def _to_stitch(la: float, lo: float) -> tuple[float, float]:
+        px, py = _mercator_px(la, lo, zoom)
+        return px - tx0 * 256.0, py - ty0 * 256.0
+
+    cx0, cy0 = _to_stitch(b_max_lat, b_min_lon)
+    cx1, cy1 = _to_stitch(b_min_lat, b_max_lon)
+    cw_m = max(1.0, cx1 - cx0)
+    ch_m = max(1.0, cy1 - cy0)
+    target_aspect = vp_w / max(1.0, float(vp_h))
+    cur_aspect = cw_m / ch_m
+    if cur_aspect > target_aspect:
+        new_ch = cw_m / target_aspect
+        diff = new_ch - ch_m
+        cy0 -= diff / 2.0
+        cy1 += diff / 2.0
+    else:
+        new_cw = ch_m * target_aspect
+        diff = new_cw - cw_m
+        cx0 -= diff / 2.0
+        cx1 += diff / 2.0
+    cw_m = max(1.0, cx1 - cx0)
+    ch_m = max(1.0, cy1 - cy0)
+
+    used_cached_tiles = tile_count >= max(1, total_needed // 2) and cx0 >= 0 and cy0 >= 0 and cx1 <= stitched.width and cy1 <= stitched.height
+    if used_cached_tiles:
+        cropped = stitched.crop((int(cx0), int(cy0), int(cx1), int(cy1))).resize((vp_w, vp_h), resample=Image.Resampling.BICUBIC)
+        tint = Image.new("RGB", (vp_w, vp_h), (244, 236, 222))
+        basemap_vp = ImageChops.multiply(cropped.convert("RGB"), tint).convert("RGBA")
+    else:
+        elev_samples = [
+            (float(p["lat"]), float(p["lon"]), float(p.get("ele", float(p.get("ele_ft", 0)) * 0.3048)))
+            for p in gpx_points
+        ]
+        basemap_vp = render_shaded_topo_relief_fallback(
+            vp_w,
+            vp_h,
+            min_lat=b_min_lat,
+            max_lat=b_max_lat,
+            min_lon=b_min_lon,
+            max_lon=b_max_lon,
+            elev_samples=elev_samples,
+        )
+
+    vp_mask = Image.new("L", (vp_w, vp_h), 0)
+    ImageDraw.Draw(vp_mask).rounded_rectangle([0, 0, vp_w - 1, vp_h - 1], radius=12, fill=255)
+    img.paste(basemap_vp, (vp_x0, vp_y0), vp_mask)
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([vp_x0, vp_y0, vp_x1 - 1, vp_y1 - 1], radius=12, outline=(168, 152, 132, 210), width=2)
+
+    def _raw_vp_xy(lat: float, lon: float) -> tuple[float, float]:
+        spx, spy = _to_stitch(lat, lon)
+        return vp_x0 + (spx - cx0) / cw_m * vp_w, vp_y0 + (spy - cy0) / ch_m * vp_h
+
+    raw_all_xy = [_raw_vp_xy(float(p["lat"]), float(p["lon"])) for p in gpx_points]
+    # Enforce hard inset pin padding inside [vp_x0 + pin_inset_px .. vp_x1 - pin_inset_px]
+    min_rx = min(p[0] for p in raw_all_xy)
+    max_rx = max(p[0] for p in raw_all_xy)
+    min_ry = min(p[1] for p in raw_all_xy)
+    max_ry = max(p[1] for p in raw_all_xy)
+    avail_w = max(40.0, vp_w - 2.0 * pin_inset_px)
+    avail_h = max(40.0, vp_h - 2.0 * pin_inset_px)
+    span_rx = max(1e-3, max_rx - min_rx)
+    span_ry = max(1e-3, max_ry - min_ry)
+    fit_k = min(1.0, avail_w / span_rx, avail_h / span_ry)
+    mid_rx = 0.5 * (min_rx + max_rx)
+    mid_ry = 0.5 * (min_ry + max_ry)
+    vp_cx = vp_x0 + vp_w / 2.0
+    vp_cy = vp_y0 + vp_h / 2.0
+
+    # Shift center if needed so even fit_k==1.0 stays strictly within [vp_x0 + pin_inset_px, vp_x1 - pin_inset_px]
+    new_min_x = (min_rx - mid_rx) * fit_k + ( mid_rx if fit_k == 1.0 else vp_cx )
+    new_max_x = (max_rx - mid_rx) * fit_k + ( mid_rx if fit_k == 1.0 else vp_cx )
+    new_min_y = (min_ry - mid_ry) * fit_k + ( mid_ry if fit_k == 1.0 else vp_cy )
+    new_max_y = (max_ry - mid_ry) * fit_k + ( mid_ry if fit_k == 1.0 else vp_cy )
+    dx_shift = 0.0
+    dy_shift = 0.0
+    if new_min_x < vp_x0 + pin_inset_px:
+        dx_shift = (vp_x0 + pin_inset_px) - new_min_x
+    elif new_max_x > vp_x1 - pin_inset_px:
+        dx_shift = (vp_x1 - pin_inset_px) - new_max_x
+    if new_min_y < vp_y0 + pin_inset_px:
+        dy_shift = (vp_y0 + pin_inset_px) - new_min_y
+    elif new_max_y > vp_y1 - pin_inset_px:
+        dy_shift = (vp_y1 - pin_inset_px) - new_max_y
+    anchor_x = (mid_rx if fit_k == 1.0 else vp_cx) + dx_shift
+    anchor_y = (mid_ry if fit_k == 1.0 else vp_cy) + dy_shift
 
     def to_xy(lat: float, lon: float) -> tuple[float, float]:
-        px = ox + (lon - min_lon) * cos_lat * scale
-        py = oy + (max_lat - lat) * scale
-        return (px, py)
+        rx, ry = _raw_vp_xy(lat, lon)
+        return (rx - mid_rx) * fit_k + anchor_x, (ry - mid_ry) * fit_k + anchor_y
 
-    full_xy = [to_xy(p["lat"], p["lon"]) for p in gpx_points[::3]]
+    stride_full = max(1, min(3, len(gpx_points) // 120 or 1))
+    full_xy = [to_xy(float(p["lat"]), float(p["lon"])) for p in gpx_points[::stride_full]]
     if len(full_xy) >= 2:
-        draw.line(full_xy, fill=(180, 168, 150, 160), width=6, joint="curve")
+        draw.line(full_xy, fill=(252, 249, 242, 220), width=10, joint="curve")
+        draw.line(full_xy, fill=(138, 124, 108, 195), width=6, joint="curve")
 
-    done_xy = [to_xy(p["lat"], p["lon"]) for p in gpx_points[: max(target_idx + 1, 2) : 2]]
+    done_slice = gpx_points[: max(min(target_idx + 1, len(gpx_points)), 2)]
+    stride_done = max(1, min(2, len(done_slice) // 120 or 1))
+    done_xy = [to_xy(float(p["lat"]), float(p["lon"])) for p in done_slice[::stride_done]]
+    if done_xy and len(done_slice) >= 2:
+        last_done = to_xy(float(done_slice[-1]["lat"]), float(done_slice[-1]["lon"]))
+        if done_xy[-1] != last_done:
+            done_xy.append(last_done)
     if len(done_xy) >= 2:
+        draw.line(done_xy, fill=(252, 249, 242, 235), width=12, joint="curve")
         draw.line(done_xy, fill=COLOR_CRIMSON, width=8, joint="curve")
 
-    sx, sy = to_xy(gpx_points[0]["lat"], gpx_points[0]["lon"])
-    draw.ellipse([sx - 9, sy - 9, sx + 9, sy + 9], fill=COLOR_FOREST_GREEN, outline=(252, 249, 242, 255), width=2)
+    sx, sy = to_xy(float(gpx_points[0]["lat"]), float(gpx_points[0]["lon"]))
+    draw.ellipse([sx - 10, sy - 10, sx + 10, sy + 10], fill=COLOR_FOREST_GREEN, outline=(252, 249, 242, 255), width=3)
 
-    cx, cy = to_xy(pt["lat"], pt["lon"])
-    draw.ellipse([cx - 24, cy - 24, cx + 24, cy + 24], fill=(184, 58, 42, 75))
+    cx, cy = to_xy(float(pt["lat"]), float(pt["lon"]))
+    draw.ellipse([cx - 24, cy - 24, cx + 24, cy + 24], fill=(184, 58, 42, 82))
     draw.ellipse([cx - 14, cy - 14, cx + 14, cy + 14], fill=COLOR_CRIMSON, outline=(252, 249, 242, 255), width=3)
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG", compress_level=1)
+    if return_layout_meta:
+        return {
+            "out_png": out_png,
+            "header_text": hdr_text,
+            "scene_text": clean_scene,
+            "card_box": (x0, y0, x1, y1),
+            "viewport_box": (vp_x0, vp_y0, vp_x1, vp_y1),
+            "start_xy": (sx, sy),
+            "target_xy": (cx, cy),
+            "pin_inset_px": pin_inset_px,
+            "used_cached_tiles": used_cached_tiles,
+        }
     if return_header_text:
         return hdr_text
     return out_png
+
+
+def render_split_screen_labels_png(
+    out_png: Path | None,
+    left_label: str = DEFAULT_SPLIT_LEFT_LABEL,
+    right_label: str = DEFAULT_SPLIT_RIGHT_LABEL,
+    *,
+    canvas_size: tuple[int, int] = (3840, 2160),
+    divider_x: int | None = None,
+    y_offset: int = 376,
+    accent_left: str = "crimson",
+    accent_right: str = "green",
+    return_layout_meta: bool = False,
+) -> Path | Image.Image | dict[str, Any]:
+    """
+    Render a deterministic 4K RGBA overlay PNG stamping crisp, high-contrast per-panel corner labels
+    (e.g. `HB · LOCKED` vs `WIDE · LEAN`) onto Left and Right split-screen panels.
+    Default `y_offset=376` sits cleanly in the upper sky band below `top_left` V2 badges (`y=96..346`)
+    and well above centered `V3` speech cards (`y>=1580`).
+    """
+    w, h = canvas_size
+    scale = w / 3840.0
+    sy = h / 2160.0
+    eff_div_x = int(divider_x if divider_x is not None else (w // 2))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    def _resolve_acc(name: str) -> tuple[int, int, int, int]:
+        n = (name or "crimson").strip().lower()
+        if "green" in n or "forest" in n:
+            return COLOR_FOREST_GREEN
+        if "amber" in n or "gold" in n:
+            return COLOR_AMBER
+        return COLOR_CRIMSON
+
+    clean_left = strip_unicode_emojis(left_label).upper().strip() or DEFAULT_SPLIT_LEFT_LABEL
+    clean_right = strip_unicode_emojis(right_label).upper().strip() or DEFAULT_SPLIT_RIGHT_LABEL
+    font_sz = max(22, int(round(44 * scale)))
+
+    dummy = ImageDraw.Draw(Image.new("RGBA", (32, 32)))
+    boxes: dict[str, tuple[int, int, int, int]] = {}
+
+    panel_specs = [
+        ("left", clean_left, int(round(96 * scale)), _resolve_acc(accent_left), max(200, eff_div_x - int(round(140 * scale)))),
+        ("right", clean_right, eff_div_x + int(round(76 * scale)), _resolve_acc(accent_right), max(200, w - eff_div_x - int(round(140 * scale)))),
+    ]
+    eff_y0 = max(int(round(24 * sy)), int(round(y_offset * sy)))
+
+    for side_key, lbl, px0, acc_col, max_pw in panel_specs:
+        cur_sz = font_sz
+        f_lbl = load_apple_font("card_title", cur_sz, text=lbl)
+        tb = dummy.textbbox((0, 0), lbl, font=f_lbl)
+        pad_left = int(round(62 * scale))
+        pad_right = int(round(36 * scale))
+        while cur_sz > 24 and (tb[2] - tb[0] + pad_left + pad_right) > max_pw:
+            cur_sz -= 2
+            f_lbl = load_apple_font("card_title", cur_sz, text=lbl)
+            tb = dummy.textbbox((0, 0), lbl, font=f_lbl)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        pill_w = tw + pad_left + pad_right
+        pill_h = max(int(round(88 * sy)), th + int(round(36 * sy)))
+        box = (px0, eff_y0, px0 + pill_w, eff_y0 + pill_h)
+        draw_vintage_card(
+            img,
+            box,
+            accent_side="left",
+            radius=max(10, int(round(16 * scale))),
+            accent_color=acc_col,
+            accent_width=max(10, int(round(16 * scale))),
+            bg_alpha=240,
+        )
+        draw = ImageDraw.Draw(img)
+        tx = px0 + pad_left
+        ty = eff_y0 + (pill_h - th) // 2 - tb[1]
+        draw.text((tx, ty), lbl, font=f_lbl, fill=COLOR_ESPRESSO_INK)
+        boxes[side_key] = box
+
+    if out_png is not None:
+        out_png = Path(out_png)
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_png, "PNG", compress_level=1)
+    if return_layout_meta:
+        return {
+            "out_png": out_png,
+            "left_label": clean_left,
+            "right_label": clean_right,
+            "left_box": boxes["left"],
+            "right_box": boxes["right"],
+            "divider_x": eff_div_x,
+        }
+    return out_png if out_png is not None else img
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +1421,64 @@ def render_live_telemetry_hud_series(
 # ---------------------------------------------------------------------------
 # Character Callout & Flashback Badges
 # ---------------------------------------------------------------------------
+_V2_PAREN_SPEED_WATT_RE = re.compile(
+    r"(?i)\s*\(\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b)(?:\s*[/·•,|—–\-]\s*[^()]*?)?\s*\)"
+)
+_V2_INLINE_DECIMAL_SPEED_RE = re.compile(
+    r"(?i)\b(\d+)[.,](\d+)\s*(mph|km/h|kph|км/ч)(?=\b|\s|$|[.,!?;:)\]])"
+)
+_V2_TELEMETRY_DUMP_CLAUSE_RE = re.compile(
+    r"(?i)(?:"
+    r"^\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч)\b.*$"
+    r"|^\s*(?:пик|peak(?:\s+power)?|avg(?:\s+power)?|max(?:\s+power)?|surge)?\s*\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)(?:\b|/).*$"
+    r"|\b\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)\s*(?:avg|surge|peak|max|ср\.?|рывок|пик)\b"
+    r"|\b(?:пик|peak(?:\s+power)?)\s+\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)\b"
+    r")"
+)
+_V2_SANITIZED_BADGE_KINDS: frozenset[str] = frozenset(
+    {"character_badge", "landmark_badge", "flashback_badge", "context_card", "coaching_card"}
+)
+
+
+def sanitize_v2_badge_text(raw_text: str) -> str:
+    """
+    Sanitize `V2` narrative badge titles & subtitles (`character_badge`, `landmark_badge`, `flashback_badge`):
+    - Strips redundant speed/watt telemetry suffixes (`· 29.2 MPH`, `· 47,0 КМ/Ч`, `· 262 W Avg / 450 W Surge`,
+      `· 262 Вт ср. / 450 Вт рывок`, parenthetical `(29.2 MPH)`), since `V4` HUD carries live telemetry.
+    - Rounds any remaining inline fractional speed (`29.2 MPH` -> `29 MPH`, `47,0 КМ/Ч` -> `47 КМ/Ч`).
+    - NEVER invoked on `V3` spoken speech cards!
+    """
+    if not raw_text:
+        return ""
+    s = strip_unicode_emojis(str(raw_text)).strip()
+    if not s:
+        return ""
+    s = _V2_PAREN_SPEED_WATT_RE.sub("", s)
+
+    clauses = [c.strip() for c in re.split(r"\s*[·•|]\s*", s) if c.strip()]
+    if len(clauses) >= 2:
+        kept: list[str] = []
+        for idx_c, cl in enumerate(clauses):
+            if idx_c > 0 and _V2_TELEMETRY_DUMP_CLAUSE_RE.search(cl):
+                continue
+            kept.append(cl)
+        s = " · ".join(kept) if kept else clauses[0]
+
+    # Also strip trailing em-dash pure speed/watt telemetry tails (`Title — 29.2 MPH`, `Subtitle — 262 W Avg`)
+    s = re.sub(
+        r"(?i)\s+[—–]\s*(?:\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b).*)$",
+        "",
+        s,
+    )
+
+    def _round_spd(m: re.Match[str]) -> str:
+        val = int(round(float(f"{m.group(1)}.{m.group(2)}")))
+        return f"{val} {m.group(3)}"
+
+    s = _V2_INLINE_DECIMAL_SPEED_RE.sub(_round_spd, s)
+    return re.sub(r"\s{2,}", " ", s).strip(" ·•|,:;")
+
+
 def render_character_callout_badge(
     name_line: str,
     role_line: str,
@@ -740,8 +1491,8 @@ def render_character_callout_badge(
     w, h = canvas_size
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
-    clean_name = strip_unicode_emojis(name_line)
-    clean_role = strip_unicode_emojis(role_line)
+    clean_name = sanitize_v2_badge_text(name_line)
+    clean_role = sanitize_v2_badge_text(role_line)
 
     font_name = load_apple_font("card_title", 84, text=clean_name)
     font_role = load_apple_font("card_subtitle", 60, text=clean_role)
@@ -834,8 +1585,8 @@ def render_flashback_memory_badge(
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
     clean_date = strip_unicode_emojis(date_event_line)
-    clean_title = strip_unicode_emojis(title_line)
-    clean_detail = strip_unicode_emojis(detail_line)
+    clean_title = sanitize_v2_badge_text(title_line)
+    clean_detail = sanitize_v2_badge_text(detail_line)
 
     f_pill = load_apple_font("section_header", 36, text=clean_date)
     f_title = load_apple_font("card_title", 84, text=clean_title)
@@ -965,8 +1716,68 @@ def composite_vintage_corner_stamp(
 
 
 # ---------------------------------------------------------------------------
-# Speech Translation Card ("Translation Is Always Primary")
+# Speech Translation Card (2-Line Bilingual Hierarchy & 48-Char Mobile Pagination)
 # ---------------------------------------------------------------------------
+def _wrap_balanced_card_lines(
+    text_str: str,
+    font_obj: ImageFont.FreeTypeFont,
+    d_measure: ImageDraw.ImageDraw,
+    max_w: int,
+) -> list[str]:
+    """Wrap `text_str` into crisp pixel-bounded lines, balancing 2-line splits to avoid orphan words."""
+    words = text_str.split()
+    if not words:
+        return []
+    full_bb = d_measure.textbbox((0, 0), text_str, font=font_obj)
+    if (full_bb[2] - full_bb[0]) <= max_w:
+        return [text_str]
+
+    lines: list[str] = []
+    cur = ""
+    for word in words:
+        cand = f"{cur} {word}".strip() if cur else word
+        cb = d_measure.textbbox((0, 0), cand, font=font_obj)
+        if (cb[2] - cb[0]) <= max_w or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+
+    if len(lines) == 2 and len(words) >= 3:
+        best_pair: list[str] | None = None
+        best_diff = 10**9
+        for split_idx in range(1, len(words)):
+            l1 = " ".join(words[:split_idx])
+            l2 = " ".join(words[split_idx:])
+            w1 = d_measure.textbbox((0, 0), l1, font=font_obj)[2] - d_measure.textbbox((0, 0), l1, font=font_obj)[0]
+            w2 = d_measure.textbbox((0, 0), l2, font=font_obj)[2] - d_measure.textbbox((0, 0), l2, font=font_obj)[0]
+            if w1 <= max_w and w2 <= max_w and abs(w1 - w2) < best_diff:
+                best_diff = abs(w1 - w2)
+                best_pair = [l1, l2]
+        if best_pair is not None:
+            return best_pair
+    return lines
+
+
+def _quote_speech_tier(raw_text: str, lang_hint: str = "") -> str:
+    cleaned = sanitize_whisper_spoken_text(raw_text, spoken_lang=lang_hint)
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("«", '"', "“", "'")) and cleaned.endswith(("»", '"', "”", "'")):
+        cleaned = cleaned[1:-1].strip()
+    is_cyr = bool(re.search(r"[\u0400-\u04FF]", cleaned))
+    has_speaker_quotes = bool(
+        re.match(r"^[A-ZА-ЯЁІЇЄ][A-Za-zА-Яа-яЁёІіЇїЄє'&\s\-]{1,32}:\s*[\"«'“]", cleaned)
+    )
+    if has_speaker_quotes:
+        return cleaned
+    if lang_hint.lower() in ("ru", "ua", "uk") or is_cyr:
+        return f"«{cleaned}»"
+    return f'"{cleaned}"'
+
+
 def render_translation_subtitle_card(
     spoken_text: str = "",
     english_translation: str | None = None,
@@ -975,90 +1786,89 @@ def render_translation_subtitle_card(
     translation_text: str | None = None,
     card_width: int | None = None,
     card_height: int | None = None,
-    single_language: bool = True,
+    single_language: bool | None = None,
     target_lang: str = "ru",
     return_layout_meta: bool = False,
 ) -> Path | dict[str, Any]:
     """
-    Render on-camera speech translation as a centered Warm Vintage Parchment Card.
-    - single_language=True: renders only the target-language translation in 76pt Bold Espresso.
-    - single_language=False: enforces 'Translation Is Always Primary' — renders primary translation
-      (76pt Bold Espresso) ABOVE the smaller dimmer spoken original (56pt Umber/Crimson).
+    Render on-camera speech as a deterministic 4K Warm Vintage Parchment Pillow PNG card:
+    - Bilingual mode (`single_language=False`, default whenever foreign `spoken_text` differs from
+      `translation_text`):
+        * Line 1 (Top):    60pt Crimson (`COLOR_CRIMSON`) spoken original
+        * Line 2 (Bottom): 76pt Espresso Bold (`COLOR_ESPRESSO_INK`) target-language translation
+    - Same-language clarity mode (`single_language=True`):
+        * 76pt Espresso Bold (`COLOR_ESPRESSO_INK`) crisp typography without shrinking.
     """
     w, h = canvas_size
+    sx = w / 3840.0
+    sy = h / 2160.0
+    sf = min(sx, sy)
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 
     raw_trans = translation_text if translation_text is not None else (english_translation or spoken_text or "")
-    clean_trans = strip_unicode_emojis(raw_trans)
+    raw_spoken = spoken_text or ""
+    norm_trans_cmp = strip_unicode_emojis(raw_trans).replace("\u0301", "").strip().strip('"\'«»“”').lower()
+    norm_spoken_cmp = strip_unicode_emojis(raw_spoken).replace("\u0301", "").strip().strip('"\'«»“”').lower()
 
-    if clean_trans.startswith(("«", '"', "“", "'")) and clean_trans.endswith(("»", '"', "”", "'")):
-        clean_trans = clean_trans[1:-1].strip()
+    if single_language is None:
+        eff_single = not (bool(norm_spoken_cmp) and bool(norm_trans_cmp) and norm_spoken_cmp != norm_trans_cmp)
+    else:
+        eff_single = bool(single_language)
 
-    is_cyrillic = bool(re.search(r"[\u0400-\u04FF]", clean_trans))
-    has_speaker_quotes = bool(
-        re.match(r"^[A-ZА-ЯЁІЇЄ][A-Za-zА-Яа-яЁёІіЇїЄє'&\s\-]{1,32}:\s*[\"«'“]", clean_trans)
-    )
-    if not has_speaker_quotes:
-        if target_lang in ("ru", "ua", "uk") or is_cyrillic:
-            clean_trans = f"«{clean_trans}»"
-        else:
-            clean_trans = f'"{clean_trans}"'
+    clean_trans = _quote_speech_tier(raw_trans, lang_hint=target_lang)
 
     dummy = Image.new("RGBA", (100, 100))
     d_measure = ImageDraw.Draw(dummy)
 
-    max_card_w = 3000
-    min_card_w = 2400
-    max_text_w = max_card_w - 200
+    max_card_w = int(round(3160 * sx))
+    min_card_w = int(round(2200 * sx))
+    max_text_w = max_card_w - int(round(200 * sx))
 
-    translation_font_pt = 76
+    translation_font_pt = max(24, int(round(76 * sf)))
     spoken_font_pt = 0
     translation_y = 0
     spoken_y: int | None = None
+    spoken_lines: list[str] = []
+    trans_lines: list[str] = []
 
-    if single_language:
+    if eff_single:
         f_trans = load_apple_font("card_title", translation_font_pt, text=clean_trans)
-        words = clean_trans.split()
-        trans_lines = []
-        cur = ""
-        for word in words:
-            cand = f"{cur} {word}".strip() if cur else word
-            cb = d_measure.textbbox((0, 0), cand, font=f_trans)
-            if cb[2] - cb[0] <= max_text_w:
-                cur = cand
-            else:
-                if cur:
-                    trans_lines.append(cur)
-                cur = word
-        if cur:
-            trans_lines.append(cur)
+        trans_lines = _wrap_balanced_card_lines(clean_trans, f_trans, d_measure, max_text_w) or [clean_trans]
 
         longest_trans_w = max(
             (d_measure.textbbox((0, 0), line, font=f_trans)[2] - d_measure.textbbox((0, 0), line, font=f_trans)[0])
             for line in trans_lines
         ) if trans_lines else 0
 
-        calc_w = max(min_card_w, min(max_card_w, longest_trans_w + 220))
+        calc_w = max(min_card_w, min(max_card_w, longest_trans_w + int(round(220 * sx))))
         card_w = max(calc_w, card_width) if card_width else calc_w
 
-        is_wrapped = len(trans_lines) > 1
-        calc_h = 280 if is_wrapped else 200
+        line_h = int(round(90 * sy))
+        pad_top = int(round(46 * sy))
+        pad_bot = int(round(38 * sy))
+        calc_h = max(int(round(200 * sy)), pad_top + len(trans_lines) * line_h + pad_bot)
         card_h = max(calc_h, card_height) if card_height else calc_h
 
         x0 = (w - card_w) // 2
-        y0 = 1680 if is_wrapped else 1750
+        y0 = min(int(round(1750 * sy)), max(int(round(1380 * sy)), h - int(round(108 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 
-        draw_vintage_card(img, (x0, y0, x1, y1), accent_side="top", radius=20, accent_color=COLOR_CRIMSON, accent_width=16)
+        draw_vintage_card(
+            img,
+            (x0, y0, x1, y1),
+            accent_side="top",
+            radius=max(10, int(round(20 * sf))),
+            accent_color=COLOR_CRIMSON,
+            accent_width=max(8, int(round(16 * sy))),
+        )
         draw = ImageDraw.Draw(img)
 
-        line_h = 88
-        if is_wrapped:
-            start_y = y0 + 44
+        if len(trans_lines) > 1:
+            start_y = y0 + pad_top
         else:
             first_bbox = d_measure.textbbox((0, 0), trans_lines[0], font=f_trans) if trans_lines else (0, 0, 0, 50)
             text_h = first_bbox[3] - first_bbox[1]
-            start_y = y0 + (card_h - text_h) // 2 - 4
+            start_y = y0 + (card_h - text_h) // 2 - int(round(4 * sy))
 
         translation_y = start_y
         for idx, line in enumerate(trans_lines):
@@ -1068,71 +1878,73 @@ def render_translation_subtitle_card(
             ly = start_y + idx * line_h
             draw.text((lx, ly), line, font=f_trans, fill=COLOR_ESPRESSO_INK)
     else:
-        # Bilingual stacked format: Primary Translation ABOVE dimmer Spoken Original
-        spoken_font_pt = 56
-        clean_spoken = strip_unicode_emojis(spoken_text)
-        spoken_is_cyrillic = bool(re.search(r"[\u0400-\u04FF]", clean_spoken))
-        if spoken_is_cyrillic:
-            if not (clean_spoken.startswith("«") and clean_spoken.endswith("»")):
-                clean_spoken = clean_spoken.strip('\'"')
-                clean_spoken = f"«{clean_spoken}»"
-        else:
-            if not (clean_spoken.startswith('"') and clean_spoken.endswith('"')):
-                clean_spoken = clean_spoken.strip('\'"«»')
-                clean_spoken = f'"{clean_spoken}"'
+        # 2-Line Bilingual Hierarchy (QA #05):
+        #   Line 1 (Top):    60pt Crimson spoken original
+        #   Line 2 (Bottom): 76pt Espresso Bold target-language translation
+        spoken_font_pt = max(20, int(round(60 * sf)))
+        clean_spoken = _quote_speech_tier(raw_spoken)
 
-        f_trans = load_apple_font("card_title", translation_font_pt, text=clean_trans)
         f_spoken = load_apple_font("card_subtitle", spoken_font_pt, text=clean_spoken)
+        f_trans = load_apple_font("card_title", translation_font_pt, text=clean_trans)
 
-        b1 = d_measure.textbbox((0, 0), clean_spoken, font=f_spoken)
-        w1 = b1[2] - b1[0]
+        spoken_lines = _wrap_balanced_card_lines(clean_spoken, f_spoken, d_measure, max_text_w) or [clean_spoken]
+        trans_lines = _wrap_balanced_card_lines(clean_trans, f_trans, d_measure, max_text_w) or [clean_trans]
 
-        words = clean_trans.split()
-        trans_lines = []
-        cur = ""
-        for word in words:
-            cand = f"{cur} {word}".strip() if cur else word
-            cb = d_measure.textbbox((0, 0), cand, font=f_trans)
-            if cb[2] - cb[0] <= max_text_w:
-                cur = cand
-            else:
-                if cur:
-                    trans_lines.append(cur)
-                cur = word
-        if cur:
-            trans_lines.append(cur)
-
+        longest_spoken_w = max(
+            (d_measure.textbbox((0, 0), line, font=f_spoken)[2] - d_measure.textbbox((0, 0), line, font=f_spoken)[0])
+            for line in spoken_lines
+        ) if spoken_lines else 0
         longest_trans_w = max(
             (d_measure.textbbox((0, 0), line, font=f_trans)[2] - d_measure.textbbox((0, 0), line, font=f_trans)[0])
             for line in trans_lines
         ) if trans_lines else 0
-        content_w = max(w1, longest_trans_w)
-        calc_w = max(min_card_w, min(max_card_w, content_w + 180))
+
+        content_w = max(longest_spoken_w, longest_trans_w)
+        calc_w = max(min_card_w, min(max_card_w, content_w + int(round(200 * sx))))
         card_w = max(calc_w, card_width) if card_width else calc_w
 
-        is_wrapped = len(trans_lines) > 1
-        calc_h = 350 if is_wrapped else 260
+        spoken_lh = int(round(74 * sy))
+        trans_lh = int(round(90 * sy))
+        pad_top = int(round(44 * sy))
+        tier_gap = int(round(16 * sy))
+        pad_bot = int(round(36 * sy))
+        calc_h = max(
+            int(round(264 * sy)),
+            pad_top + len(spoken_lines) * spoken_lh + tier_gap + len(trans_lines) * trans_lh + pad_bot,
+        )
         card_h = max(calc_h, card_height) if card_height else calc_h
 
         x0 = (w - card_w) // 2
-        y0 = 1640 if is_wrapped else 1710
+        y0 = min(int(round(1700 * sy)), max(int(round(1320 * sy)), h - int(round(104 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 
-        draw_vintage_card(img, (x0, y0, x1, y1), accent_side="top", radius=20, accent_color=COLOR_CRIMSON, accent_width=16)
+        draw_vintage_card(
+            img,
+            (x0, y0, x1, y1),
+            accent_side="top",
+            radius=max(10, int(round(20 * sf))),
+            accent_color=COLOR_CRIMSON,
+            accent_width=max(8, int(round(16 * sy))),
+        )
         draw = ImageDraw.Draw(img)
 
-        translation_y = y0 + 38
+        spoken_y = y0 + pad_top
+        cur_y = spoken_y
+        for s_line in spoken_lines:
+            sb = d_measure.textbbox((0, 0), s_line, font=f_spoken)
+            sw_px = sb[2] - sb[0]
+            sx_px = x0 + (card_w - sw_px) // 2
+            draw.text((sx_px, cur_y), s_line, font=f_spoken, fill=COLOR_CRIMSON)
+            cur_y += spoken_lh
+
+        translation_y = cur_y + tier_gap
         cur_trans_y = translation_y
-        for line in trans_lines:
-            lb = d_measure.textbbox((0, 0), line, font=f_trans)
+        for t_line in trans_lines:
+            lb = d_measure.textbbox((0, 0), t_line, font=f_trans)
             lw = lb[2] - lb[0]
             lx = x0 + (card_w - lw) // 2
-            draw.text((lx, cur_trans_y), line, font=f_trans, fill=COLOR_ESPRESSO_INK)
-            cur_trans_y += 86
-
-        spoken_y = cur_trans_y + 10
-        t1_x = x0 + (card_w - w1) // 2
-        draw.text((t1_x, spoken_y), clean_spoken, font=f_spoken, fill=COLOR_UMBER_INK)
+            draw.text((lx, cur_trans_y), t_line, font=f_trans, fill=COLOR_ESPRESSO_INK)
+            cur_trans_y += trans_lh
 
     if out_png:
         out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,11 +1954,15 @@ def render_translation_subtitle_card(
         return {
             "out_png": out_png,
             "card_box": (x0, y0, x1, y1),
-            "translation_y": translation_y,
             "spoken_y": spoken_y,
-            "translation_font_pt": translation_font_pt,
+            "translation_y": translation_y,
             "spoken_font_pt": spoken_font_pt,
-            "single_language": single_language,
+            "translation_font_pt": translation_font_pt,
+            "spoken_color": COLOR_CRIMSON if not eff_single else None,
+            "translation_color": COLOR_ESPRESSO_INK,
+            "spoken_lines": spoken_lines,
+            "translation_lines": trans_lines,
+            "single_language": eff_single,
         }
     return out_png
 
@@ -1697,69 +2513,215 @@ def render_biomechanical_vector_overlay(
 
 
 
+def _align_bilingual_sentence_pairs(
+    clean_spoken: str,
+    clean_primary: str,
+    *,
+    max_chars: int,
+    total_dur_s: float,
+) -> list[tuple[str, str]]:
+    """
+    Align `clean_spoken` and `clean_primary` into `(spoken_page, primary_page)` pairs locked strictly
+    to matching sentence boundaries (`[.!?…]+`) first so Line 1 and Line 2 ALWAYS translate the SAME
+    clause and never emit a 1.4s mismatched orphan flash page.
+    """
+    single_sent_cap = max(max_chars + 16, int(round(max_chars * 1.68)))
+    if len(clean_primary) <= single_sent_cap and len(clean_spoken) <= single_sent_cap:
+        sp_sents = _split_into_sentences(clean_spoken)
+        tr_sents = _split_into_sentences(clean_primary)
+        # Keep single-sentence <= ~81-char cards intact (2 crisp wrapped lines), while still paginating
+        # 2-sentence utterances totaling > max_chars (like Cut 35's 50+39 chars) into 2 sentence-aligned pages!
+        if len(sp_sents) <= 1 or len(tr_sents) <= 1 or (len(clean_primary) <= max_chars and len(clean_spoken) <= max_chars):
+            return [(clean_spoken, clean_primary)]
+
+    sp_sents = _split_into_sentences(clean_spoken)
+    tr_sents = _split_into_sentences(clean_primary)
+
+    raw_pairs: list[tuple[str, str]] = []
+    if len(sp_sents) == len(tr_sents) and len(sp_sents) >= 1:
+        raw_pairs = list(zip(sp_sents, tr_sents))
+    elif len(sp_sents) >= 2 and len(tr_sents) >= 2:
+        m = min(len(sp_sents), len(tr_sents))
+        sp_grouped = _split_text_into_n_aligned_parts(clean_spoken, m)
+        tr_grouped = _split_text_into_n_aligned_parts(clean_primary, m)
+        raw_pairs = list(zip(sp_grouped, tr_grouped))
+    else:
+        raw_pairs = [(clean_spoken, clean_primary)]
+
+    # Sub-split any individual sentence pair whose tier exceeds single_sent_cap (~81 chars for max_chars=48)
+    split_pairs: list[tuple[str, str]] = []
+    for sp_u, tr_u in raw_pairs:
+        max_len = max(len(sp_u), len(tr_u))
+        if max_len <= single_sent_cap:
+            split_pairs.append((sp_u, tr_u))
+        else:
+            k = max(2, math.ceil(max_len / max(1, int(round(max_chars * 1.42)))))
+            pref_p: str | None = None
+            if k == 2:
+                both_comma = ("," in sp_u and "," in tr_u)
+                both_dash = bool(re.search(r"[\u2014\u2013]", sp_u) and re.search(r"[\u2014\u2013]", tr_u))
+                if both_comma and both_dash:
+                    # Pick whichever punctuation sits closer to the 50% midpoint across BOTH languages
+                    sp_c = min(abs(m.end() - len(sp_u) / 2.0) for m in re.finditer(r",\s+", sp_u)) if re.search(r",\s+", sp_u) else 1e9
+                    tr_c = min(abs(m.end() - len(tr_u) / 2.0) for m in re.finditer(r",\s+", tr_u)) if re.search(r",\s+", tr_u) else 1e9
+                    sp_d = min(abs(m.end() - len(sp_u) / 2.0) for m in re.finditer(r"[\u2014\u2013]+\s*", sp_u))
+                    tr_d = min(abs(m.end() - len(tr_u) / 2.0) for m in re.finditer(r"[\u2014\u2013]+\s*", tr_u))
+                    pref_p = "comma" if (sp_c + tr_c) <= (sp_d + tr_d) else "dash"
+                elif both_dash:
+                    pref_p = "dash"
+                elif both_comma:
+                    pref_p = "comma"
+            sp_sub = _split_single_sentence_balanced(sp_u, k, prefer_punct=pref_p)
+            tr_sub = _split_single_sentence_balanced(tr_u, len(sp_sub), prefer_punct=pref_p)
+            if len(tr_sub) != len(sp_sub):
+                k_eff = min(len(sp_sub), len(tr_sub))
+                sp_sub = _split_single_sentence_balanced(sp_u, k_eff)
+                tr_sub = _split_single_sentence_balanced(tr_u, k_eff)
+            split_pairs.extend(zip(sp_sub, tr_sub))
+
+    if len(split_pairs) <= 1:
+        return split_pairs
+
+    # Merge adjacent short sentence pairs that fit comfortably <= max_chars OR prevent < 1.8s flash pages
+    tot_words = max(1, sum(max(1, len(tr.split())) for _sp, tr in split_pairs))
+    merged_pairs: list[tuple[str, str]] = []
+    for sp_u, tr_u in split_pairs:
+        if not merged_pairs:
+            merged_pairs.append((sp_u, tr_u))
+            continue
+        prev_sp, prev_tr = merged_pairs[-1]
+        cand_sp = f"{prev_sp} {sp_u}".strip()
+        cand_tr = f"{prev_tr} {tr_u}".strip()
+        est_prev_dur = total_dur_s * (max(1, len(prev_tr.split())) / tot_words)
+        est_cur_dur = total_dur_s * (max(1, len(tr_u.split())) / tot_words)
+        both_compact = len(cand_sp) <= max_chars and len(cand_tr) <= max_chars
+        flash_guard = (
+            total_dur_s >= 3.6
+            and min(est_prev_dur, est_cur_dur) < 1.8
+            and max(len(cand_sp), len(cand_tr)) <= int(round(max_chars * 1.85))
+        )
+        if both_compact or flash_guard:
+            merged_pairs[-1] = (cand_sp, cand_tr)
+        else:
+            merged_pairs.append((sp_u, tr_u))
+    return merged_pairs
+
+
 def _expand_auto_paginated_sub_items(ov: dict) -> list[dict]:
-    """Expand single-item translation_subtitle overlays exceeding max_chars_per_page into sequential pages."""
+    """Expand single-item translation_subtitle overlays exceeding max_chars_per_page into sentence-aligned pages."""
     if "pages" in ov:
         return list(ov["pages"])
 
-    max_chars = int(ov.get("max_chars_per_page", 95))
-    spoken = ov.get("spoken", "")
-    spoken_is_cyr = bool(re.search(r"[\u0400-\u04FF]", spoken))
-    spoken_lang = ov.get("spoken_lang", "ru" if spoken_is_cyr else "en")
+    max_chars = int(ov.get("max_chars_per_page", DEFAULT_SPEECH_MAX_CHARS_PER_PAGE))
+    raw_spoken = str(ov.get("spoken") or "")
+    spoken_is_cyr = bool(re.search(r"[\u0400-\u04FF]", raw_spoken))
+    spoken_lang = str(ov.get("spoken_lang") or ("ru" if spoken_is_cyr else "en"))
+    clean_spoken = sanitize_whisper_spoken_text(raw_spoken, spoken_lang=spoken_lang)
+
+    ov_base = dict(ov)
+    if raw_spoken:
+        ov_base["spoken"] = clean_spoken
 
     primary_text = (
-        (ov.get("russian") or ov.get("translation", ""))
+        (ov_base.get("russian") or ov_base.get("translation", ""))
         if spoken_lang == "en"
-        else (ov.get("english") or ov.get("translation", ""))
+        else (ov_base.get("english") or ov_base.get("translation", ""))
     )
-    if len(strip_unicode_emojis(primary_text)) <= max_chars:
-        return [ov]
+    clean_primary = strip_unicode_emojis(primary_text).strip()
+    if len(clean_primary) <= max_chars and len(clean_spoken) <= max(max_chars + 10, int(round(max_chars * 1.25))):
+        return [ov_base]
 
-    start_s = float(ov["start_s"])
-    total_dur_s = float(ov["dur_s"])
-    timed_phrases = ov.get("timed_phrases")
-    base_stem = Path(ov.get("file", "sub.png")).stem
-    pages = paginate_speech_segments(
-        primary_text,
-        start_s=start_s,
-        total_dur_s=total_dur_s,
-        max_chars_per_page=max_chars,
-        timed_phrases=timed_phrases,
-    )
-    if len(pages) <= 1:
-        return [ov]
+    start_s = float(ov_base["start_s"])
+    total_dur_s = float(ov_base["dur_s"])
+    timed_phrases = ov_base.get("timed_phrases")
+    base_stem = Path(ov_base.get("file", "sub.png")).stem
 
-    # If secondary language also exists (e.g. spoken_lang == "es"), paginate or slice proportionally
-    secondary_ru = ov.get("russian") or ov.get("translation_ru") or ""
-    ru_pages = (
-        paginate_speech_segments(
-            secondary_ru,
+    if clean_spoken and clean_primary:
+        aligned_pairs = _align_bilingual_sentence_pairs(
+            clean_spoken,
+            clean_primary,
+            max_chars=max_chars,
+            total_dur_s=total_dur_s,
+        )
+        if len(aligned_pairs) <= 1:
+            return [ov_base]
+        n_pages = len(aligned_pairs)
+        spoken_parts = [p[0] for p in aligned_pairs]
+        primary_parts = [p[1] for p in aligned_pairs]
+
+        # Compute word-proportional or timed_phrases-snapped page timings for `primary_parts`
+        word_counts = [max(1, len(p.split()) + len(s.split())) for s, p in aligned_pairs]
+        tot_w = max(1, sum(word_counts))
+        pages = []
+        norm_phrases = _normalize_timed_phrases_for_window(timed_phrases, start_s, total_dur_s)
+        if len(norm_phrases) >= n_pages:
+            # Reuse paginate_speech_segments phrase-snapping when phrase timestamps are explicitly supplied
+            probe_pages = paginate_speech_segments(
+                " ".join(primary_parts),
+                start_s=start_s,
+                total_dur_s=total_dur_s,
+                max_chars_per_page=max(12, max(len(x) for x in primary_parts)),
+                timed_phrases=timed_phrases,
+            )
+            if len(probe_pages) == n_pages:
+                pages = [
+                    {"text": primary_parts[i], "start_s": probe_pages[i]["start_s"], "dur_s": probe_pages[i]["dur_s"]}
+                    for i in range(n_pages)
+                ]
+        if not pages:
+            cur_st = round(start_s, 2)
+            alloc = 0.0
+            for i, wc in enumerate(word_counts):
+                if i == n_pages - 1:
+                    d_i = max(0.4, round(total_dur_s - alloc, 2))
+                else:
+                    d_i = max(0.8, round(total_dur_s * (wc / tot_w), 2))
+                    alloc = round(alloc + d_i, 2)
+                pages.append({"text": primary_parts[i], "start_s": cur_st, "dur_s": d_i})
+                cur_st = round(cur_st + d_i, 2)
+    else:
+        driver_text = clean_primary if clean_primary else clean_spoken
+        pages = paginate_speech_segments(
+            driver_text,
             start_s=start_s,
             total_dur_s=total_dur_s,
             max_chars_per_page=max_chars,
             timed_phrases=timed_phrases,
         )
+        if len(pages) <= 1:
+            return [ov_base]
+        n_pages = len(pages)
+        spoken_parts = ([pg["text"] for pg in pages] if not clean_primary else [""] * n_pages)
+        primary_parts = ([pg["text"] for pg in pages] if clean_primary else [""] * n_pages)
+
+    # If secondary language also exists (e.g. spoken_lang == "es"), paginate or slice proportionally
+    secondary_ru = ov_base.get("russian") or ov_base.get("translation_ru") or ""
+    ru_parts = (
+        _split_text_into_n_aligned_parts(secondary_ru, n_pages)
         if secondary_ru and spoken_lang not in ("en", "ru")
         else []
     )
 
     expanded: list[dict] = []
     for idx, pg in enumerate(pages):
-        item = dict(ov)
+        item = dict(ov_base)
         item["file"] = f"{base_stem}_p{idx + 1:02d}.png"
         item["start_s"] = pg["start_s"]
         item["dur_s"] = pg["dur_s"]
+        if clean_spoken:
+            item["spoken"] = spoken_parts[idx]
+        p_txt = primary_parts[idx]
         if spoken_lang == "en":
-            item["russian"] = pg["text"]
-            item["translation"] = pg["text"]
+            item["russian"] = p_txt
+            item["translation"] = p_txt
         elif spoken_lang == "ru":
-            item["english"] = pg["text"]
-            item["translation"] = pg["text"]
+            item["english"] = p_txt
+            item["translation"] = p_txt
         else:
-            item["english"] = pg["text"]
-            item["translation"] = pg["text"]
-            if ru_pages:
-                item["russian"] = ru_pages[min(idx, len(ru_pages) - 1)]["text"]
+            item["english"] = p_txt
+            item["translation"] = p_txt
+            if ru_parts:
+                item["russian"] = ru_parts[min(idx, len(ru_parts) - 1)]
         expanded.append(item)
     return expanded
 
@@ -2083,11 +3045,21 @@ def render_declarative_overlays(
             continue
 
         eff_ov_mode = str(ov.get("render_mode") or overlay_render_mode or "vector_graphics").strip().lower()
-        use_vector_gfx = eff_ov_mode != "png"
+        is_v3_track = str(ov.get("track", "V2")).strip().upper() == "V3"
+        # QA #05: Strictly force ALL V3 / translation_subtitle cards back to deterministic 4K Pillow PNG
+        # rendering (`use_vector_gfx = False` regardless of `overlay_render_mode`) so FilmCraft vector boxes
+        # NEVER shrink live speech / bilingual cards into tiny single lines!
+        use_vector_gfx = (eff_ov_mode != "png") and (not is_v3_track) and (kind != "translation_subtitle")
 
         if kind == "translation_subtitle":
+            orig_stem = Path(ov.get("file", "sub.png")).stem
             sub_items = _expand_auto_paginated_sub_items(ov)
             n_sub = len(sub_items)
+            if not skip_render and overlays_dir.exists():
+                for stale_p in overlays_dir.glob(f"{orig_stem}_p[0-9][0-9]*.png"):
+                    m_pg = re.match(rf"^{re.escape(orig_stem)}_p(\d+)", stale_p.stem)
+                    if m_pg and (n_sub <= 1 or int(m_pg.group(1)) > n_sub):
+                        stale_p.unlink(missing_ok=True)
             for p_idx, s_item in enumerate(sub_items):
                 base_name = Path(s_item.get("file", ov.get("file", f"sub_{p_idx+1:02d}.png"))).stem
                 start_s = float(s_item["start_s"])
@@ -2097,15 +3069,18 @@ def render_declarative_overlays(
                 spoken_lang = s_item.get("spoken_lang", "ru" if spoken_is_cyr else "en")
                 fade_in = float(s_item.get("fade_in_s", 0.25 if p_idx == 0 else 0.0))
                 fade_out = float(s_item.get("fade_out_s", 0.30 if p_idx == n_sub - 1 else 0.0))
+                same_lang_clarity = bool(s_item.get("same_language_clarity", ov.get("same_language_clarity", False)))
 
                 if spoken_lang == "en":
                     trans_ru = s_item.get("russian") or s_item.get("translation", "")
                     fname_ru = f"{base_name}_ru.png" if not base_name.endswith("_ru") else f"{base_name}.png"
-                    if not skip_render and not use_vector_gfx:
+                    if not skip_render:
                         render_translation_subtitle_card(
+                            spoken_text=spoken,
                             translation_text=trans_ru,
                             out_png=overlays_dir / fname_ru,
-                            single_language=True,
+                            canvas_size=canvas_size,
+                            single_language=None,
                             target_lang="ru",
                         )
                     sub_ru_entry = {
@@ -2115,24 +3090,39 @@ def render_declarative_overlays(
                         "track": s_item.get("track", ov.get("track", "V3")),
                         "fade_in_s": fade_in,
                         "fade_out_s": fade_out,
-                        "desc": s_item.get("desc", f"RU Translation Subtitle: {trans_ru[:30]}"),
+                        "desc": s_item.get("desc", f"RU Bilingual Speech Card: {trans_ru[:30]}"),
                     }
-                    if use_vector_gfx:
-                        sub_ru_entry["vector_graphic"] = {
-                            "kind": "translation_subtitle",
-                            "translation_text": trans_ru,
-                            "target_lang": "ru",
-                            "accent": accent_name,
-                        }
                     expanded_items_ru.append(sub_ru_entry)
+
+                    if same_lang_clarity and spoken:
+                        fname_en_same = f"{base_name}_en.png" if not base_name.endswith("_en") else f"{base_name}.png"
+                        if not skip_render:
+                            render_translation_subtitle_card(
+                                translation_text=spoken,
+                                out_png=overlays_dir / fname_en_same,
+                                canvas_size=canvas_size,
+                                single_language=True,
+                                target_lang="en",
+                            )
+                        expanded_items_en.append({
+                            "file": fname_en_same,
+                            "start_s": start_s,
+                            "dur_s": dur_s,
+                            "track": s_item.get("track", ov.get("track", "V3")),
+                            "fade_in_s": fade_in,
+                            "fade_out_s": fade_out,
+                            "desc": s_item.get("desc", f"EN Clarity Speech Card: {spoken[:30]}"),
+                        })
                 elif spoken_lang == "ru":
                     trans_en = s_item.get("english") or s_item.get("translation", "")
                     fname_en = f"{base_name}_en.png" if not base_name.endswith("_en") else f"{base_name}.png"
-                    if not skip_render and not use_vector_gfx:
+                    if not skip_render:
                         render_translation_subtitle_card(
+                            spoken_text=spoken,
                             translation_text=trans_en,
                             out_png=overlays_dir / fname_en,
-                            single_language=True,
+                            canvas_size=canvas_size,
+                            single_language=None,
                             target_lang="en",
                         )
                     sub_en_entry = {
@@ -2142,26 +3132,41 @@ def render_declarative_overlays(
                         "track": s_item.get("track", ov.get("track", "V3")),
                         "fade_in_s": fade_in,
                         "fade_out_s": fade_out,
-                        "desc": s_item.get("desc", f"EN Translation Subtitle: {trans_en[:30]}"),
+                        "desc": s_item.get("desc", f"EN Bilingual Speech Card: {trans_en[:30]}"),
                     }
-                    if use_vector_gfx:
-                        sub_en_entry["vector_graphic"] = {
-                            "kind": "translation_subtitle",
-                            "translation_text": trans_en,
-                            "target_lang": "en",
-                            "accent": accent_name,
-                        }
                     expanded_items_en.append(sub_en_entry)
+
+                    if same_lang_clarity and spoken:
+                        fname_ru_same = f"{base_name}_ru.png" if not base_name.endswith("_ru") else f"{base_name}.png"
+                        if not skip_render:
+                            render_translation_subtitle_card(
+                                translation_text=spoken,
+                                out_png=overlays_dir / fname_ru_same,
+                                canvas_size=canvas_size,
+                                single_language=True,
+                                target_lang="ru",
+                            )
+                        expanded_items_ru.append({
+                            "file": fname_ru_same,
+                            "start_s": start_s,
+                            "dur_s": dur_s,
+                            "track": s_item.get("track", ov.get("track", "V3")),
+                            "fade_in_s": fade_in,
+                            "fade_out_s": fade_out,
+                            "desc": s_item.get("desc", f"RU Clarity Speech Card: {spoken[:30]}"),
+                        })
                 else:
                     trans_en = s_item.get("english") or s_item.get("translation", "")
                     trans_ru = s_item.get("russian") or s_item.get("translation_ru") or trans_en
                     if trans_en:
                         fname_en = f"{base_name}_en.png" if not base_name.endswith("_en") else f"{base_name}.png"
-                        if not skip_render and not use_vector_gfx:
+                        if not skip_render:
                             render_translation_subtitle_card(
+                                spoken_text=spoken,
                                 translation_text=trans_en,
                                 out_png=overlays_dir / fname_en,
-                                single_language=True,
+                                canvas_size=canvas_size,
+                                single_language=None,
                                 target_lang="en",
                             )
                         sub_en_entry = {
@@ -2171,23 +3176,18 @@ def render_declarative_overlays(
                             "track": s_item.get("track", ov.get("track", "V3")),
                             "fade_in_s": fade_in,
                             "fade_out_s": fade_out,
-                            "desc": s_item.get("desc", f"EN Translation Subtitle: {trans_en[:30]}"),
+                            "desc": s_item.get("desc", f"EN Bilingual Speech Card: {trans_en[:30]}"),
                         }
-                        if use_vector_gfx:
-                            sub_en_entry["vector_graphic"] = {
-                                "kind": "translation_subtitle",
-                                "translation_text": trans_en,
-                                "target_lang": "en",
-                                "accent": accent_name,
-                            }
                         expanded_items_en.append(sub_en_entry)
                     if trans_ru:
                         fname_ru = f"{base_name}_ru.png" if not base_name.endswith("_ru") else f"{base_name}.png"
-                        if not skip_render and not use_vector_gfx:
+                        if not skip_render:
                             render_translation_subtitle_card(
+                                spoken_text=spoken,
                                 translation_text=trans_ru,
                                 out_png=overlays_dir / fname_ru,
-                                single_language=True,
+                                canvas_size=canvas_size,
+                                single_language=None,
                                 target_lang="ru",
                             )
                         sub_ru_entry = {
@@ -2197,34 +3197,32 @@ def render_declarative_overlays(
                             "track": s_item.get("track", ov.get("track", "V3")),
                             "fade_in_s": fade_in,
                             "fade_out_s": fade_out,
-                            "desc": s_item.get("desc", f"RU Translation Subtitle: {trans_ru[:30]}"),
+                            "desc": s_item.get("desc", f"RU Bilingual Speech Card: {trans_ru[:30]}"),
                         }
-                        if use_vector_gfx:
-                            sub_ru_entry["vector_graphic"] = {
-                                "kind": "translation_subtitle",
-                                "translation_text": trans_ru,
-                                "target_lang": "ru",
-                                "accent": accent_name,
-                            }
                         expanded_items_ru.append(sub_ru_entry)
 
                 if spoken_lang != "es":
                     trans_es = s_item.get("spanish") or ov.get("spanish") or ""
                     if trans_es and p_idx == 0:
+                        es_max_chars = int(ov.get("max_chars_per_page", DEFAULT_SPEECH_MAX_CHARS_PER_PAGE))
                         es_pages = paginate_speech_segments(
                             trans_es,
                             start_s=float(ov["start_s"]),
                             total_dur_s=float(ov["dur_s"]),
+                            max_chars_per_page=es_max_chars,
                             timed_phrases=ov.get("timed_phrases"),
                         )
+                        es_spoken_parts = _split_text_into_n_aligned_parts(ov.get("spoken", ""), len(es_pages))
                         ov_base = Path(ov.get("file", base_name)).stem
                         for es_idx, es_pg in enumerate(es_pages):
                             fname_es = f"{ov_base}_es_p{es_idx + 1:02d}.png" if len(es_pages) > 1 else f"{ov_base}_es.png"
-                            if not skip_render and not use_vector_gfx:
+                            if not skip_render:
                                 render_translation_subtitle_card(
+                                    spoken_text=es_spoken_parts[es_idx],
                                     translation_text=es_pg["text"],
                                     out_png=overlays_dir / fname_es,
-                                    single_language=True,
+                                    canvas_size=canvas_size,
+                                    single_language=None,
                                     target_lang="es",
                                 )
                             sub_es_entry = {
@@ -2234,15 +3232,8 @@ def render_declarative_overlays(
                                 "track": ov.get("track", "V3"),
                                 "fade_in_s": 0.25 if es_idx == 0 else 0.0,
                                 "fade_out_s": 0.30 if es_idx == len(es_pages) - 1 else 0.0,
-                                "desc": f"ES Translation Subtitle: {es_pg['text'][:30]}",
+                                "desc": f"ES Bilingual Speech Card: {es_pg['text'][:30]}",
                             }
-                            if use_vector_gfx:
-                                sub_es_entry["vector_graphic"] = {
-                                    "kind": "translation_subtitle",
-                                    "translation_text": es_pg["text"],
-                                    "target_lang": "es",
-                                    "accent": accent_name,
-                                }
                             expanded_items_es.append(sub_es_entry)
             continue
 
@@ -2261,8 +3252,25 @@ def render_declarative_overlays(
         has_ru_text = any(k.endswith("_ru") for k in ov.keys()) or kind == "corner_map" or is_animated_mov
         has_es_text = any(k.endswith("_es") for k in ov.keys())
 
-        is_vector_badge = use_vector_gfx and kind in (
+        if kind in _V2_SANITIZED_BADGE_KINDS and not is_v3_track:
+            ov = dict(ov)
+            for b_key in (
+                "title",
+                "title_ru",
+                "title_es",
+                "subtitle",
+                "subtitle_ru",
+                "subtitle_es",
+                "detail",
+                "detail_ru",
+                "detail_es",
+            ):
+                if ov.get(b_key):
+                    ov[b_key] = sanitize_v2_badge_text(str(ov[b_key]))
+
+        is_vector_badge = (not is_v3_track) and use_vector_gfx and kind in (
             "character_badge",
+            "landmark_badge",
             "context_card",
             "stat_callout",
             "flashback_badge",
@@ -2301,7 +3309,7 @@ def render_declarative_overlays(
             elif kind == "x3_split_dashboard":
                 render_x3_split_dashboard_overlay(ov, out_png_en, lang="en", canvas_size=canvas_size)
                 render_x3_split_dashboard_overlay(ov, out_png_ru, lang="ru", canvas_size=canvas_size)
-            elif kind in ("character_badge", "context_card", "stat_callout"):
+            elif kind in ("character_badge", "landmark_badge", "context_card", "stat_callout"):
                 render_character_callout_badge(
                     ov["title"],
                     ov["subtitle"],
@@ -2570,3 +3578,958 @@ def render_declarative_overlays(
     elif edition == "es":
         return expanded_items_es
     return {"en": expanded_items_en, "ru": expanded_items_ru, "es": expanded_items_es}
+
+
+# ---------------------------------------------------------------------------
+# QA #05: Foreign A1 Speech V3 Bilingual Card Detector, Expander & Validator
+# ---------------------------------------------------------------------------
+_WHISPER_HALLUCINATION_SUBSTRINGS = (
+    "dimatorzok",
+    "субтитры",
+    "продолжение следует",
+    "подписывайтесь",
+    "дякую за перегляд",
+    "thanks for watching",
+    "thank you for watching",
+    "[blank_audio]",
+    "[music]",
+    "[музыка]",
+    "[музика]",
+    "(wind",
+    "а.семкин",
+    "а.егорова",
+)
+
+_OFFLINE_PHRASE_TRANSLATIONS: list[tuple[str, str, str]] = [
+    ("новое место", "A new spot—just like in Mallorca!", "ru"),
+    ("как на майорке", "Just like in Mallorca, a new spot!", "ru"),
+    ("как в ново-йорке", "Just like in Mallorca, a new spot!", "ru"),
+    ("наблюдательное место", "An observation post!", "ru"),
+    ("не сильно хорошо видно", "Though you can't see very well from there.", "ru"),
+    ("плохо, хуже видно", "Yes, the view isn't as clear from there.", "ru"),
+    ("проездка болталка", "And by analogy I'm doing my 'Ride-and-Ramble'—20 miles, easy as pie!", "ru"),
+    ("проездку-болталку", "And by analogy I'm doing my 'Ride-and-Ramble'—20 miles, easy as pie!", "ru"),
+    ("как с куста", "Twenty miles, easy as pie!", "ru"),
+]
+
+
+def _normalize_lang_code(lang: str | None) -> str:
+    code = str(lang or "").strip().lower()
+    if code == "uk":
+        return "ua"
+    return code
+
+
+def _infer_segment_spoken_lang(text: str, declared_lang: str | None = None) -> str:
+    clean = strip_unicode_emojis(text or "").strip()
+    cyr_chars = re.findall(r"[\u0400-\u04FF]", clean)
+    lat_chars = re.findall(r"[A-Za-z]", clean)
+    decl = _normalize_lang_code(declared_lang)
+
+    if len(cyr_chars) >= 3 and len(cyr_chars) >= len(lat_chars) * 0.4:
+        if re.search(r"[іїєґІЇЄҐ]", clean) or decl == "ua":
+            return "ua"
+        return "ru"
+    if decl in ("ru", "ua", "es", "de", "fr", "it", "en"):
+        if decl == "ru" and len(cyr_chars) == 0 and len(lat_chars) >= 4:
+            return "en"
+        return decl
+    if len(lat_chars) >= 2:
+        return "en"
+    return decl or ""
+
+
+def _is_whisper_hallucination(text: str) -> bool:
+    t = strip_unicode_emojis(text or "").strip()
+    if not t:
+        return True
+    low = t.lower()
+    if low in {"thank you.", "thank you", "спасибо.", "спасибо", "хорошо.", "ладно."}:
+        return True
+    if any(sub in low for sub in _WHISPER_HALLUCINATION_SUBSTRINGS):
+        return True
+    alpha = re.findall(r"[A-Za-z\u0400-\u04FF]", t)
+    return len(alpha) < 2
+
+
+def _wav_int16_rms(wav_path: Path) -> float:
+    import array
+    import wave
+
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+        if not frames:
+            return 0.0
+        pcm = array.array("h", frames)
+        if not pcm:
+            return 0.0
+        step = max(1, len(pcm) // 8000)
+        vals = pcm[::step]
+        return math.sqrt(sum(float(v) * float(v) for v in vals) / max(1, len(vals)))
+    except Exception:
+        return 0.0
+
+
+def _translate_foreign_speech_text(
+    spoken_text: str,
+    spoken_lang: str,
+    target_lang: str,
+    *,
+    cache_dict: dict[str, Any] | None = None,
+    translator_fn: Callable[[str, str, str], str] | None = None,
+) -> str:
+    clean = strip_unicode_emojis(spoken_text or "").strip()
+    if not clean:
+        return ""
+    s_lang = _normalize_lang_code(spoken_lang) or "ru"
+    t_lang = _normalize_lang_code(target_lang) or "en"
+    if s_lang == t_lang:
+        return clean
+    if translator_fn is not None:
+        return strip_unicode_emojis(translator_fn(clean, s_lang, t_lang)).strip()
+
+    cache_key = f"tr:{s_lang}->{t_lang}:{clean}"
+    if isinstance(cache_dict, dict) and isinstance(cache_dict.get(cache_key), str) and cache_dict[cache_key].strip():
+        return str(cache_dict[cache_key]).strip()
+
+    # Check deterministic built-in phrase translations first for instant offline accuracy
+    low_clean = clean.lower()
+    if s_lang in ("ru", "ua") and t_lang == "en":
+        if "новое место" in low_clean and ("майорк" in low_clean or "ново-йорк" in low_clean):
+            res = "A new spot—just like in Mallorca, a new spot!"
+            if isinstance(cache_dict, dict):
+                cache_dict[cache_key] = res
+            return res
+        if "наблюдательное место" in low_clean and "видно" in low_clean:
+            res = "An observation post—though it's not very visible from there!"
+            if isinstance(cache_dict, dict):
+                cache_dict[cache_key] = res
+            return res
+        for needle, tr_en, src_l in _OFFLINE_PHRASE_TRANSLATIONS:
+            if src_l == s_lang and needle in low_clean:
+                if isinstance(cache_dict, dict):
+                    cache_dict[cache_key] = tr_en
+                return tr_en
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            unit_rule = "Use Imperial units (miles, mph, ft)." if t_lang == "en" else "Use Metric units (км, км/ч, м)."
+            lang_name = {"en": "English", "ru": "Russian", "ua": "Ukrainian", "es": "Spanish"}.get(t_lang, t_lang)
+            prompt = (
+                f"Translate this spoken cycling video line from {s_lang} into concise, natural conversational {lang_name}. "
+                f"{unit_rule} Output ONLY the translated text with no quotes or commentary:\n{clean}"
+            )
+            resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            out_txt = strip_unicode_emojis(getattr(resp, "text", "") or "").strip().strip('"\'«»')
+            if out_txt:
+                if isinstance(cache_dict, dict):
+                    cache_dict[cache_key] = out_txt
+                return out_txt
+        except Exception:
+            pass
+
+    # Local Ollama offline fallback
+    try:
+        payload = json.dumps(
+            {
+                "model": "gemma3:12b",
+                "prompt": f"Translate from {s_lang} to {t_lang} concisely (output translation only): {clean}",
+                "stream": False,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:11434/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        out_txt = strip_unicode_emojis(str(body.get("response") or "")).strip().strip('"\'«»')
+        if out_txt:
+            if isinstance(cache_dict, dict):
+                cache_dict[cache_key] = out_txt
+            return out_txt
+    except Exception:
+        pass
+
+    return clean
+
+
+def _load_sanitized_foreign_speech_cache(cache_file: Path | None) -> dict[str, Any]:
+    """Load `.foreign_speech_scan_cache.json`, automatically invalidating pre-v3.2.2 unsanitized Whisper entries."""
+    if not cache_file or not cache_file.exists():
+        return {"_cache_version": FOREIGN_SPEECH_SCAN_CACHE_VERSION}
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"_cache_version": FOREIGN_SPEECH_SCAN_CACHE_VERSION}
+    except Exception:
+        return {"_cache_version": FOREIGN_SPEECH_SCAN_CACHE_VERSION}
+
+    if raw.get("_cache_version") != FOREIGN_SPEECH_SCAN_CACHE_VERSION:
+        # Purge legacy `wh:...` keys and sanitize any cached `wh2:...` segments so stale `- Oh! - "Novое..."` entries vanish!
+        cleaned: dict[str, Any] = {"_cache_version": FOREIGN_SPEECH_SCAN_CACHE_VERSION}
+        for k, v in raw.items():
+            if k.startswith("wh:"):
+                continue
+            if k.startswith("tr:") and isinstance(v, str):
+                cleaned[k] = v
+        return cleaned
+    return raw
+
+
+def _scan_subwindow_whisper_auto(
+    video_path: Path,
+    ss_s: float,
+    dur_s: float,
+    *,
+    prompt_hint: str = "",
+    cache_dict: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run local `whisper-cli -l auto` on a `[ss_s, ss_s + dur_s]` sub-window to detect mixed-language code-switches."""
+    if dur_s < 0.8 or not video_path.exists():
+        return []
+    cache_key = f"wh2:{video_path.name}:{ss_s:.2f}:{dur_s:.2f}"
+    if isinstance(cache_dict, dict) and cache_key in cache_dict:
+        cached = cache_dict[cache_key]
+        if isinstance(cached, list):
+            out_cached: list[dict[str, Any]] = []
+            for entry in cached:
+                if isinstance(entry, dict):
+                    e_copy = dict(entry)
+                    e_copy["text"] = sanitize_whisper_spoken_text(
+                        str(e_copy.get("text") or ""), str(e_copy.get("language") or "")
+                    )
+                    if e_copy["text"]:
+                        out_cached.append(e_copy)
+            return out_cached
+
+    whisper_bin = shutil.which("whisper-cli") or find_binary("whisper-cli", required=False)
+    ffmpeg_bin = find_binary("ffmpeg", required=False) or "ffmpeg"
+    model_path = Path.home() / ".cache" / "whisper" / "ggml-large-v3-turbo.bin"
+    if not whisper_bin or not model_path.exists():
+        return []
+
+    found: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="agvs_v3_lang_") as tmp_s:
+        tmp = Path(tmp_s)
+        wav_p = tmp / "slice.wav"
+        out_prefix = tmp / "tr"
+        proc_ff = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{max(0.0, ss_s):.3f}",
+                "-t",
+                f"{dur_s:.3f}",
+                "-i",
+                str(video_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_p),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc_ff.returncode != 0 or not wav_p.exists() or wav_p.stat().st_size < 2048:
+            if isinstance(cache_dict, dict):
+                cache_dict[cache_key] = []
+            return []
+        if _wav_int16_rms(wav_p) < 115.0:
+            if isinstance(cache_dict, dict):
+                cache_dict[cache_key] = []
+            return []
+
+        ctx_prompt = (
+            "Майорка, как на Майорке, Палм-Спрингс, проездка-болталка, гулялка-болталка, Нина, Гармин. "
+            + strip_unicode_emojis(prompt_hint)
+        ).strip()[:220]
+        cmd = [
+            whisper_bin,
+            "-m",
+            str(model_path),
+            "-f",
+            str(wav_p),
+            "-l",
+            "auto",
+            "--prompt",
+            ctx_prompt,
+            "-oj",
+            "-of",
+            str(out_prefix),
+            "-np",
+        ]
+        subprocess.run(cmd, capture_output=True, text=True)
+        json_p = Path(f"{out_prefix}.json")
+        if json_p.exists():
+            try:
+                raw = json.loads(json_p.read_text(encoding="utf-8", errors="replace"))
+                res_lang = _normalize_lang_code(raw.get("result", {}).get("language"))
+                for item in raw.get("transcription", []):
+                    txt = str(item.get("text") or "").strip()
+                    if _is_whisper_hallucination(txt):
+                        continue
+                    # Contextual proper-noun repair when distant mic mishears "на Майорке" as "в Ново-Йорке"
+                    if "ново-йорк" in txt.lower() and ("mallorca" in prompt_hint.lower() or "майорк" in prompt_hint.lower()):
+                        txt = re.sub(r"(?i)в\s+ново-йорке", "на Майорке", txt)
+                    seg_lang = _infer_segment_spoken_lang(txt, res_lang)
+                    if not seg_lang:
+                        continue
+                    clean_seg_txt = sanitize_whisper_spoken_text(txt, spoken_lang=seg_lang)
+                    if not clean_seg_txt or _is_whisper_hallucination(clean_seg_txt):
+                        continue
+                    off = item.get("offsets") or {}
+                    rel_st = float(off.get("from", 0.0)) / 1000.0
+                    rel_ed = max(rel_st + 0.4, float(off.get("to", dur_s * 1000.0)) / 1000.0)
+                    found.append(
+                        {
+                            "start_s": round(ss_s + rel_st, 2),
+                            "end_s": round(min(ss_s + dur_s, ss_s + rel_ed), 2),
+                            "language": seg_lang,
+                            "text": clean_seg_txt,
+                        }
+                    )
+            except Exception:
+                pass
+
+    if isinstance(cache_dict, dict):
+        cache_dict[cache_key] = found
+    return found
+
+
+def detect_foreign_a1_speech_segments(
+    cuts_spec: list[dict[str, Any]],
+    *,
+    edition: str = "en",
+    overlays_spec: list[dict[str, Any]] | None = None,
+    raw_dir: Path | None = None,
+    proj_dir: Path | None = None,
+    overlays_dir: Path | None = None,
+    boosted_dialogs: list[dict[str, Any]] | None = None,
+    live_subtitles: list[dict[str, Any]] | None = None,
+    manifest: dict[str, Any] | None = None,
+    offline_transcripts: dict[str, Any] | None = None,
+    run_whisper: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Detect all non-edition-language `whisper-cli` / live speech segments on `A1` across `cuts_spec`
+    (including mixed-language cuts such as Cut 35 @ 332s & Cut 36 Nina @ 362s where clip-wide
+    `offline_transcripts.json` locked to English!).
+    """
+    ed = _normalize_lang_code(edition) or "en"
+    bd_by_cut: dict[int, dict[str, Any]] = {}
+    for bd in boosted_dialogs or []:
+        if "cut_num" in bd:
+            bd_by_cut[int(bd["cut_num"])] = bd
+
+    if manifest is None and proj_dir is not None and (Path(proj_dir) / "project_manifest.json").exists():
+        try:
+            manifest = json.loads((Path(proj_dir) / "project_manifest.json").read_text(encoding="utf-8"))
+        except Exception:
+            manifest = None
+
+    if offline_transcripts is None and raw_dir is not None:
+        ot_path = Path(raw_dir) / ".proxies" / "offline_transcripts.json"
+        if ot_path.exists():
+            try:
+                offline_transcripts = json.loads(ot_path.read_text(encoding="utf-8"))
+            except Exception:
+                offline_transcripts = None
+
+    manifest_by_file: dict[str, dict[str, Any]] = {}
+    for inv in (manifest or {}).get("media_inventory", []) or []:
+        if isinstance(inv, dict) and inv.get("filename"):
+            manifest_by_file[str(inv["filename"])] = inv
+
+    cache_dir = Path(overlays_dir) if overlays_dir is not None else (Path(proj_dir) if proj_dir is not None else None)
+    cache_file = (cache_dir / ".foreign_speech_scan_cache.json") if cache_dir and cache_dir.exists() else None
+    raw_cache_on_disk = cache_file.read_text(encoding="utf-8") if (cache_file and cache_file.exists()) else ""
+    scan_cache = _load_sanitized_foreign_speech_cache(cache_file)
+    cache_before = raw_cache_on_disk
+
+    cut_windows: list[dict[str, Any]] = []
+    tl_cursor = 0.0
+    for idx_c, cut in enumerate(cuts_spec or []):
+        dur = float(cut.get("dur", 0.0))
+        c_st = round(tl_cursor, 2)
+        c_ed = round(tl_cursor + dur, 2)
+        tl_cursor = c_ed
+        cnum = int(cut.get("cut_num", idx_c + 1))
+        src = str(cut.get("source", ""))
+        is_still = bool(cut.get("is_still", False))
+        a1_gain = float(cut.get("a1_gain", -14.0) if cut.get("a1_gain") is not None else -14.0)
+        is_a1_active = (
+            not is_still
+            and not bool(cut.get("silent_camera_audio", False))
+            and not src.startswith("bookend_")
+            and (cnum in bd_by_cut or a1_gain > -35.0)
+        )
+        cut_windows.append(
+            {
+                "cut": cut,
+                "cut_num": cnum,
+                "source": src,
+                "src_in": float(cut.get("src_in", 0.0)),
+                "dur": dur,
+                "tl_start": c_st,
+                "tl_end": c_ed,
+                "is_a1_active": is_a1_active,
+                "is_boosted": (cnum in bd_by_cut) or (a1_gain > -22.0),
+            }
+        )
+
+    boosted_cut_nums = [cw["cut_num"] for cw in cut_windows if cw["is_a1_active"] and cw["is_boosted"]]
+    closing_boosted_set = set(boosted_cut_nums[-2:]) if boosted_cut_nums else set()
+
+    raw_foreign: list[dict[str, Any]] = []
+
+    def _add_candidate(
+        *,
+        cut_num: int,
+        source: str,
+        tl_st: float,
+        tl_ed: float,
+        src_in_s: float,
+        src_out_s: float,
+        spoken_lang: str,
+        spoken_text: str,
+        tr_en: str = "",
+        tr_ru: str = "",
+    ) -> None:
+        s_lang = _normalize_lang_code(spoken_lang)
+        if not s_lang or s_lang == ed:
+            return
+        if (tl_ed - tl_st) < 0.55:
+            return
+        clean_sp = sanitize_whisper_spoken_text(spoken_text, spoken_lang=s_lang)
+        if not clean_sp:
+            return
+        raw_foreign.append(
+            {
+                "cut_num": int(cut_num),
+                "source": str(source),
+                "timeline_start_s": round(float(tl_st), 2),
+                "timeline_end_s": round(float(tl_ed), 2),
+                "dur_s": round(max(0.55, float(tl_ed) - float(tl_st)), 2),
+                "src_in_s": round(float(src_in_s), 2),
+                "src_out_s": round(float(src_out_s), 2),
+                "spoken_lang": s_lang,
+                "spoken_text": clean_sp,
+                "translation_en": strip_unicode_emojis(tr_en).strip(),
+                "translation_ru": strip_unicode_emojis(tr_ru).strip(),
+            }
+        )
+
+    # 1. Inspect per-cut / manifest / offline_transcripts + mixed-cut sub-window whisper-cli scans
+    for cw in cut_windows:
+        if not cw["is_a1_active"]:
+            continue
+        cut = cw["cut"]
+        cnum = cw["cut_num"]
+        src = cw["source"]
+        c_in = cw["src_in"]
+        c_out = c_in + cw["dur"]
+        tl_st0 = cw["tl_start"]
+
+        explicit_segs: list[dict[str, Any]] = []
+        for src_list in (
+            cut.get("whisper_segments"),
+            cut.get("speech_segments"),
+            manifest_by_file.get(src, {}).get("whisper_segments"),
+            manifest_by_file.get(src, {}).get("speech_segments"),
+        ):
+            if isinstance(src_list, list) and src_list:
+                explicit_segs.extend(s for s in src_list if isinstance(s, dict))
+
+        ot_entry = (offline_transcripts or {}).get(src) if isinstance(offline_transcripts, dict) else None
+        ot_lang = _normalize_lang_code((ot_entry or {}).get("language")) if isinstance(ot_entry, dict) else ""
+        ot_segs = [
+            s for s in ((ot_entry or {}).get("segments") or [])
+            if isinstance(s, dict)
+        ]
+
+        all_clip_segs = explicit_segs if explicit_segs else ot_segs
+        overlapping_ot: list[tuple[float, float, str, str]] = []
+        for seg in all_clip_segs:
+            st_raw = seg.get("start_s", seg.get("start", seg.get("src_in_s")))
+            ed_raw = seg.get("end_s", seg.get("end", seg.get("src_out_s")))
+            if st_raw is None and isinstance(seg.get("offsets"), dict):
+                st_raw = float(seg["offsets"].get("from", 0.0)) / 1000.0
+                ed_raw = float(seg["offsets"].get("to", 0.0)) / 1000.0
+            if st_raw is None:
+                continue
+            s0 = float(st_raw)
+            s1 = float(ed_raw) if ed_raw is not None else (s0 + 1.5)
+            ov0 = max(c_in, s0)
+            ov1 = min(c_out, s1)
+            if ov1 - ov0 < 0.55:
+                continue
+            txt = str(seg.get("text") or seg.get("spoken") or "").strip()
+            if _is_whisper_hallucination(txt):
+                continue
+            seg_lang = _infer_segment_spoken_lang(txt, seg.get("language") or seg.get("spoken_lang") or ot_lang)
+            overlapping_ot.append((ov0, ov1, seg_lang, txt))
+            if seg_lang and seg_lang != ed:
+                _add_candidate(
+                    cut_num=cnum,
+                    source=src,
+                    tl_st=tl_st0 + (ov0 - c_in),
+                    tl_ed=tl_st0 + (ov1 - c_in),
+                    src_in_s=ov0,
+                    src_out_s=ov1,
+                    spoken_lang=seg_lang,
+                    spoken_text=txt,
+                    tr_en=str(seg.get("english") or seg.get("translation_en") or ""),
+                    tr_ru=str(seg.get("russian") or seg.get("translation_ru") or ""),
+                )
+
+        # Sub-window mixed-language scan when clip-wide transcript may have locked to edition language
+        if run_whisper and cw["is_boosted"] and raw_dir is not None and (Path(raw_dir) / src).exists() and not explicit_segs:
+            video_p = Path(raw_dir) / src
+            desc_str = str(cut.get("desc") or "")
+            has_mixed_hint = (
+                cnum in closing_boosted_set
+                or bool(re.search(r"[\u0400-\u04FF]", desc_str))
+                or any(k in desc_str.lower() for k in ("boltalka", "proyezdka", "gulyalka", "nina", "mallorca", "russian", "window"))
+            )
+            sub_windows: list[tuple[float, float]] = []
+            if not overlapping_ot:
+                # No offline transcript entry for this boosted speech cut -> scan in ~8s windows
+                cur_w = c_in
+                while cur_w < c_out - 0.8:
+                    w_end = min(c_out, cur_w + 8.5)
+                    sub_windows.append((cur_w, w_end))
+                    cur_w = w_end
+            else:
+                overlapping_ot.sort(key=lambda x: x[0])
+                # (a) Un-transcribed gaps >= 2.4s inside the active dialogue cut (e.g. Nina speaking Russian!)
+                cursor = c_in
+                for ov0, ov1, _sl, _tx in overlapping_ot:
+                    if ov0 - cursor >= 2.4:
+                        sub_windows.append((cursor, ov0))
+                    cursor = max(cursor, ov1)
+                if c_out - cursor >= 1.2 and (has_mixed_hint or c_out - cursor >= 2.4):
+                    # Extend slightly (+0.8s) to detect trailing foreign phrases near cut tail
+                    sub_windows.append((max(c_in, cursor - 0.3), c_out + 0.6))
+
+                # (b) Long merged segments (>= 16s, or >= 10s with mixed-language hints) where speaker code-switches mid-take
+                for ov0, ov1, sl, tx in overlapping_ot:
+                    span = ov1 - ov0
+                    if sl == ed and (span >= 18.0 or (has_mixed_hint and span >= 10.0) or "gulaka" in tx.lower() or "balta" in tx.lower()):
+                        cur_w = ov0
+                        while cur_w < ov1 - 0.8:
+                            w_end = min(ov1, cur_w + 8.0)
+                            sub_windows.append((cur_w, w_end))
+                            cur_w = w_end
+
+            for w0, w1 in sub_windows:
+                w_res = _scan_subwindow_whisper_auto(
+                    video_p,
+                    w0,
+                    max(1.0, w1 - w0),
+                    prompt_hint=desc_str,
+                    cache_dict=scan_cache,
+                )
+                for ws in w_res:
+                    ws_lang = _normalize_lang_code(ws.get("language"))
+                    if ws_lang and ws_lang != ed:
+                        clip_s0 = max(c_in, float(ws["start_s"]))
+                        clip_s1 = min(c_out, float(ws["end_s"]))
+                        if clip_s1 - clip_s0 >= 0.55:
+                            _add_candidate(
+                                cut_num=cnum,
+                                source=src,
+                                tl_st=tl_st0 + (clip_s0 - c_in),
+                                tl_ed=tl_st0 + (clip_s1 - c_in),
+                                src_in_s=clip_s0,
+                                src_out_s=clip_s1,
+                                spoken_lang=ws_lang,
+                                spoken_text=str(ws.get("text") or ""),
+                            )
+
+    # 2. Cross-check declared `live_subtitles` & `overlays_spec` for foreign spoken_lang entries
+    def _find_cut_for_tl(t_mid: float) -> dict[str, Any] | None:
+        for cw in cut_windows:
+            if cw["tl_start"] - 0.2 <= t_mid <= cw["tl_end"] + 0.2:
+                return cw
+        return cut_windows[-1] if cut_windows else None
+
+    for ls in live_subtitles or []:
+        if not isinstance(ls, dict):
+            continue
+        ls_lang = _normalize_lang_code(ls.get("spoken_lang"))
+        if not ls_lang or ls_lang == ed:
+            continue
+        st = float(ls.get("start_s", 0.0))
+        et = float(ls.get("end_s", st + float(ls.get("dur_s", 0.0))))
+        txt_map = ls.get("text") if isinstance(ls.get("text"), dict) else {}
+        cw = _find_cut_for_tl(0.5 * (st + et))
+        cnum = cw["cut_num"] if cw else 0
+        src = cw["source"] if cw else ""
+        c_in = (cw["src_in"] + max(0.0, st - cw["tl_start"])) if cw else 0.0
+        _add_candidate(
+            cut_num=cnum,
+            source=src,
+            tl_st=st,
+            tl_ed=et,
+            src_in_s=c_in,
+            src_out_s=c_in + max(0.0, et - st),
+            spoken_lang=ls_lang,
+            spoken_text=str(txt_map.get(ls_lang) or ls.get("spoken") or txt_map.get("ru") or txt_map.get("en") or ""),
+            tr_en=str(txt_map.get("en") or ""),
+            tr_ru=str(txt_map.get("ru") or ""),
+        )
+
+    for ov in overlays_spec or []:
+        if not isinstance(ov, dict) or ov.get("kind") != "translation_subtitle":
+            continue
+        sp_txt = str(ov.get("spoken") or "")
+        ov_lang = _infer_segment_spoken_lang(sp_txt, ov.get("spoken_lang"))
+        if not ov_lang or ov_lang == ed:
+            continue
+        st = float(ov.get("start_s", 0.0))
+        et = st + float(ov.get("dur_s", 0.0))
+        cw = _find_cut_for_tl(0.5 * (st + et))
+        cnum = cw["cut_num"] if cw else 0
+        src = cw["source"] if cw else ""
+        c_in = (cw["src_in"] + max(0.0, st - cw["tl_start"])) if cw else 0.0
+        _add_candidate(
+            cut_num=cnum,
+            source=src,
+            tl_st=st,
+            tl_ed=et,
+            src_in_s=c_in,
+            src_out_s=c_in + max(0.0, et - st),
+            spoken_lang=ov_lang,
+            spoken_text=sp_txt,
+            tr_en=str(ov.get("english") or (ov.get("translation") if ed == "en" else "") or ""),
+            tr_ru=str(ov.get("russian") or (ov.get("translation") if ed == "ru" else "") or ""),
+        )
+
+    serialized_scan_cache = json.dumps(scan_cache, ensure_ascii=False, indent=2)
+    if cache_file and serialized_scan_cache != cache_before:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(serialized_scan_cache, encoding="utf-8")
+        except Exception:
+            pass
+
+    if not raw_foreign:
+        return []
+
+    # Sort and merge overlapping / adjacent (< 1.1s gap) same-language foreign segments within the same cut
+    raw_foreign.sort(key=lambda x: (x["timeline_start_s"], x["timeline_end_s"]))
+    merged: list[dict[str, Any]] = []
+    for seg in raw_foreign:
+        if merged:
+            prev = merged[-1]
+            same_lang = prev["spoken_lang"] == seg["spoken_lang"]
+            same_cut = prev["cut_num"] == seg["cut_num"] or abs(seg["timeline_start_s"] - prev["timeline_end_s"]) < 0.25
+            overlaps = seg["timeline_start_s"] <= prev["timeline_end_s"] + 1.1
+            if same_lang and same_cut and overlaps:
+                # Prefer richer explicit/declared overlay text when overlapping a whisper detection
+                if seg["translation_en"] and not prev["translation_en"]:
+                    prev["translation_en"] = seg["translation_en"]
+                if seg["translation_ru"] and not prev["translation_ru"]:
+                    prev["translation_ru"] = seg["translation_ru"]
+                if seg["timeline_start_s"] < prev["timeline_end_s"] - 0.35:
+                    # Overlapping duplicate detection of the same utterance -> keep more complete text
+                    if len(seg["spoken_text"]) > len(prev["spoken_text"]) and (seg["translation_en"] or seg["translation_ru"] or not (prev["translation_en"] or prev["translation_ru"])):
+                        prev["spoken_text"] = seg["spoken_text"]
+                else:
+                    if seg["spoken_text"] and seg["spoken_text"].lower() not in prev["spoken_text"].lower():
+                        prev["spoken_text"] = f"{prev['spoken_text']} {seg['spoken_text']}".strip()
+                prev["timeline_start_s"] = round(min(prev["timeline_start_s"], seg["timeline_start_s"]), 2)
+                prev["timeline_end_s"] = round(max(prev["timeline_end_s"], seg["timeline_end_s"]), 2)
+                prev["dur_s"] = round(prev["timeline_end_s"] - prev["timeline_start_s"], 2)
+                prev["src_in_s"] = round(min(prev["src_in_s"], seg["src_in_s"]), 2)
+                prev["src_out_s"] = round(max(prev["src_out_s"], seg["src_out_s"]), 2)
+                continue
+        merged.append(dict(seg))
+
+    return merged
+
+
+def _v3_overlay_renders_in_edition(ov: dict[str, Any], edition: str) -> bool:
+    if not isinstance(ov, dict) or ov.get("kind") != "translation_subtitle":
+        return False
+    ed = _normalize_lang_code(edition) or "en"
+    sp_txt = str(ov.get("spoken") or "")
+    ov_lang = _infer_segment_spoken_lang(sp_txt, ov.get("spoken_lang")) or _normalize_lang_code(ov.get("spoken_lang")) or "en"
+    if ov_lang != ed:
+        return True
+    return bool(ov.get("same_language_clarity", False))
+
+
+def ensure_foreign_speech_v3_cards(
+    overlays_spec: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]],
+    *,
+    edition: str = "en",
+    raw_dir: Path | None = None,
+    proj_dir: Path | None = None,
+    overlays_dir: Path | None = None,
+    boosted_dialogs: list[dict[str, Any]] | None = None,
+    live_subtitles: list[dict[str, Any]] | None = None,
+    manifest: dict[str, Any] | None = None,
+    offline_transcripts: dict[str, Any] | None = None,
+    run_whisper: bool = True,
+    translator_fn: Callable[[str, str, str], str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Ensure EVERY non-edition-language `whisper-cli` speech segment on `A1` has an explicit,
+    non-overlapping `V3` bilingual `translation_subtitle` overlay in `overlays_spec`.
+    Automatically splits blanket same-language overlays (like Cut 36 where mixed EN+RU speech occurred)
+    so foreign utterances (e.g. Nina's Russian window greeting @ 362s) always render a 2-line bilingual V3 card!
+    """
+    ed = _normalize_lang_code(edition) or "en"
+    updated_overlays: list[dict[str, Any]] = []
+    for ov in overlays_spec or []:
+        ov_copy = dict(ov)
+        if ov_copy.get("kind") == "translation_subtitle" and ov_copy.get("spoken"):
+            sp_raw = str(ov_copy.get("spoken") or "")
+            sp_lang_hint = str(
+                ov_copy.get("spoken_lang") or ("ru" if re.search(r"[\u0400-\u04FF]", sp_raw) else "en")
+            )
+            ov_copy["spoken"] = sanitize_whisper_spoken_text(sp_raw, spoken_lang=sp_lang_hint)
+        updated_overlays.append(ov_copy)
+
+    foreign_segs = detect_foreign_a1_speech_segments(
+        cuts_spec,
+        edition=ed,
+        overlays_spec=updated_overlays,
+        raw_dir=raw_dir,
+        proj_dir=proj_dir,
+        overlays_dir=overlays_dir,
+        boosted_dialogs=boosted_dialogs,
+        live_subtitles=live_subtitles,
+        manifest=manifest,
+        offline_transcripts=offline_transcripts,
+        run_whisper=run_whisper,
+    )
+    if not foreign_segs:
+        return updated_overlays
+
+    cache_dir = Path(overlays_dir) if overlays_dir is not None else (Path(proj_dir) if proj_dir is not None else None)
+    cache_file = (cache_dir / ".foreign_speech_scan_cache.json") if cache_dir and cache_dir.exists() else None
+    tr_cache = _load_sanitized_foreign_speech_cache(cache_file)
+    cache_before = json.dumps(tr_cache, sort_keys=True)
+
+    for seg in foreign_segs:
+        f_st = float(seg["timeline_start_s"])
+        f_ed = float(seg["timeline_end_s"])
+        f_dur = max(0.8, round(f_ed - f_st, 2))
+        s_lang = seg["spoken_lang"]
+
+        # Check if already covered by a V3 translation_subtitle that renders in `ed`
+        already_covered = False
+        for ov in updated_overlays:
+            if not _v3_overlay_renders_in_edition(ov, ed):
+                continue
+            ov_st = float(ov.get("start_s", 0.0))
+            ov_ed = ov_st + float(ov.get("dur_s", 0.0))
+            inter = min(f_ed, ov_ed) - max(f_st, ov_st)
+            if inter >= min(0.6, 0.45 * (f_ed - f_st)):
+                # Ensure `spoken` and target translation are populated for 2-line bilingual rendering
+                if not ov.get("spoken") and seg.get("spoken_text"):
+                    ov["spoken"] = seg["spoken_text"]
+                if ed == "en" and not (ov.get("english") or ov.get("translation")):
+                    ov["english"] = seg.get("translation_en") or _translate_foreign_speech_text(
+                        str(ov.get("spoken") or seg["spoken_text"]),
+                        s_lang,
+                        "en",
+                        cache_dict=tr_cache,
+                        translator_fn=translator_fn,
+                    )
+                elif ed == "ru" and not (ov.get("russian") or ov.get("translation")):
+                    ov["russian"] = seg.get("translation_ru") or _translate_foreign_speech_text(
+                        str(ov.get("spoken") or seg["spoken_text"]),
+                        s_lang,
+                        "ru",
+                        cache_dict=tr_cache,
+                        translator_fn=translator_fn,
+                    )
+                already_covered = True
+                break
+        if already_covered:
+            continue
+
+        # Trim/split any overlapping same-edition-language V3 translation_subtitle so V3 never overlaps
+        carved_overlays: list[dict[str, Any]] = []
+        pad = 0.08
+        for ov in updated_overlays:
+            if ov.get("kind") == "translation_subtitle" and not _v3_overlay_renders_in_edition(ov, ed):
+                ov_st = float(ov.get("start_s", 0.0))
+                ov_ed = ov_st + float(ov.get("dur_s", 0.0))
+                if ov_st < (f_ed + pad) and ov_ed > (f_st - pad):
+                    stem = Path(str(ov.get("file", "sub.png"))).stem
+                    left_dur = round((f_st - pad) - ov_st, 2)
+                    right_st = round(f_ed + pad, 2)
+                    right_dur = round(ov_ed - right_st, 2)
+                    if left_dur >= 0.85 and right_dur >= 0.85:
+                        sp_parts = _split_text_into_n_aligned_parts(str(ov.get("spoken") or ""), 2)
+                        ru_parts = _split_text_into_n_aligned_parts(str(ov.get("russian") or ov.get("translation") or ""), 2)
+                        en_parts = _split_text_into_n_aligned_parts(str(ov.get("english") or ""), 2)
+                        left_ov = dict(ov)
+                        left_ov["file"] = f"{stem}_a.png"
+                        left_ov["start_s"] = round(ov_st, 2)
+                        left_ov["dur_s"] = left_dur
+                        if ov.get("spoken"):
+                            left_ov["spoken"] = sp_parts[0]
+                        if ov.get("russian"):
+                            left_ov["russian"] = ru_parts[0]
+                        if ov.get("english"):
+                            left_ov["english"] = en_parts[0]
+                        carved_overlays.append(left_ov)
+
+                        right_ov = dict(ov)
+                        right_ov["file"] = f"{stem}_b.png"
+                        right_ov["start_s"] = right_st
+                        right_ov["dur_s"] = right_dur
+                        if ov.get("spoken"):
+                            right_ov["spoken"] = sp_parts[1]
+                        if ov.get("russian"):
+                            right_ov["russian"] = ru_parts[1]
+                        if ov.get("english"):
+                            right_ov["english"] = en_parts[1]
+                        carved_overlays.append(right_ov)
+                    elif left_dur >= 0.85:
+                        left_ov = dict(ov)
+                        left_ov["dur_s"] = left_dur
+                        carved_overlays.append(left_ov)
+                    elif right_dur >= 0.85:
+                        right_ov = dict(ov)
+                        right_ov["start_s"] = right_st
+                        right_ov["dur_s"] = right_dur
+                        carved_overlays.append(right_ov)
+                    continue
+            carved_overlays.append(ov)
+        updated_overlays = carved_overlays
+
+        spoken_txt = seg["spoken_text"]
+        new_ov: dict[str, Any] = {
+            "kind": "translation_subtitle",
+            "file": f"sub_auto_cut{int(seg['cut_num']):02d}_{int(round(f_st * 10)):04d}_{s_lang}.png",
+            "start_s": round(f_st, 2),
+            "dur_s": f_dur,
+            "spoken_lang": s_lang,
+            "track": "V3",
+            "spoken": spoken_txt,
+            "max_chars_per_page": DEFAULT_SPEECH_MAX_CHARS_PER_PAGE,
+        }
+        if s_lang != "en":
+            tr_en = seg.get("translation_en") or _translate_foreign_speech_text(
+                spoken_txt, s_lang, "en", cache_dict=tr_cache, translator_fn=translator_fn
+            )
+            new_ov["english"] = tr_en
+            if ed == "en":
+                new_ov["translation"] = tr_en
+        if s_lang != "ru":
+            tr_ru = seg.get("translation_ru") or _translate_foreign_speech_text(
+                spoken_txt, s_lang, "ru", cache_dict=tr_cache, translator_fn=translator_fn
+            )
+            new_ov["russian"] = tr_ru
+            if ed == "ru":
+                new_ov["translation"] = tr_ru
+        updated_overlays.append(new_ov)
+
+    if cache_file and json.dumps(tr_cache, sort_keys=True) != cache_before:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(tr_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    updated_overlays.sort(key=lambda o: float(o.get("start_s", 0.0)))
+    return updated_overlays
+
+
+def assert_foreign_speech_v3_coverage(
+    overlays_spec: list[dict[str, Any]],
+    cuts_spec: list[dict[str, Any]],
+    *,
+    edition: str = "en",
+    expanded_overlays: list[dict[str, Any]] | None = None,
+    raw_dir: Path | None = None,
+    proj_dir: Path | None = None,
+    overlays_dir: Path | None = None,
+    boosted_dialogs: list[dict[str, Any]] | None = None,
+    live_subtitles: list[dict[str, Any]] | None = None,
+    manifest: dict[str, Any] | None = None,
+    offline_transcripts: dict[str, Any] | None = None,
+    run_whisper: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Assert that EVERY non-edition-language `whisper-cli` speech segment on `A1` is covered by a
+    `V3` bilingual `translation_subtitle` card (and, when `expanded_overlays` is passed, that zero
+    `V3` cards use shrinking vector graphics!). Raises `ForeignSpeechCoverageError` on any violation.
+    """
+    ed = _normalize_lang_code(edition) or "en"
+
+    if expanded_overlays is not None:
+        for it in expanded_overlays:
+            if str(it.get("track", "")).upper() == "V3" and isinstance(it.get("vector_graphic"), dict):
+                raise ForeignSpeechCoverageError(
+                    f"[V3-VECTOR-BAN] V3 speech card {it.get('file')!r} @ {it.get('start_s')}s must render "
+                    f"as a deterministic 4K Pillow PNG (`use_vector_gfx=False`), never a vector graphic!"
+                )
+
+    foreign_segs = detect_foreign_a1_speech_segments(
+        cuts_spec,
+        edition=ed,
+        overlays_spec=overlays_spec,
+        raw_dir=raw_dir,
+        proj_dir=proj_dir,
+        overlays_dir=overlays_dir,
+        boosted_dialogs=boosted_dialogs,
+        live_subtitles=live_subtitles,
+        manifest=manifest,
+        offline_transcripts=offline_transcripts,
+        run_whisper=run_whisper,
+    )
+
+    active_v3_windows: list[tuple[float, float]] = []
+    if expanded_overlays is not None:
+        for it in expanded_overlays:
+            if str(it.get("track", "")).upper() == "V3":
+                st = float(it.get("start_s", 0.0))
+                active_v3_windows.append((st, st + float(it.get("dur_s", 0.0))))
+    else:
+        for ov in overlays_spec or []:
+            if _v3_overlay_renders_in_edition(ov, ed):
+                st = float(ov.get("start_s", 0.0))
+                active_v3_windows.append((st, st + float(ov.get("dur_s", 0.0))))
+
+    uncovered: list[str] = []
+    for seg in foreign_segs:
+        f_st = float(seg["timeline_start_s"])
+        f_ed = float(seg["timeline_end_s"])
+        covered_s = 0.0
+        for w0, w1 in active_v3_windows:
+            inter = min(f_ed, w1) - max(f_st, w0)
+            if inter > 0:
+                covered_s += inter
+        min_req = min(0.6, 0.45 * max(0.6, f_ed - f_st))
+        if covered_s < min_req:
+            uncovered.append(
+                f"Cut {seg['cut_num']} ({seg['source']}) [{f_st:.2f}s–{f_ed:.2f}s] "
+                f"lang={seg['spoken_lang']!r}: {seg['spoken_text']!r}"
+            )
+
+    if uncovered:
+        raise ForeignSpeechCoverageError(
+            f"[FOREIGN-SPEECH-V3-COVERAGE] Missing V3 bilingual card(s) in {ed.upper()} edition for "
+            f"{len(uncovered)} foreign A1 speech segment(s): " + "; ".join(uncovered)
+        )
+    return foreign_segs

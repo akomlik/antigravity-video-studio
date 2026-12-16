@@ -24,7 +24,12 @@ from typing import Sequence
 from PIL import Image, ImageDraw
 
 from agvs_core.config import find_binary, get_exports_dir, get_hot_media_dir
-from agvs_core.vintage_cards import load_apple_font
+from agvs_core.vintage_cards import (
+    DEFAULT_SPLIT_LEFT_LABEL,
+    DEFAULT_SPLIT_RIGHT_LABEL,
+    load_apple_font,
+    render_split_screen_labels_png,
+)
 
 
 def correlate_audio_offset_s(
@@ -95,6 +100,8 @@ def render_lab_overlay_png(
     active_audio_label: str,
     bottom_note: str,
     draw_center_divider: bool = True,
+    left_corner_label: str | None = None,
+    right_corner_label: str | None = None,
 ) -> Path:
     """Render a 3840x2160 RGBA broadcast HUD overlay for a split-screen lab phase."""
     w, h = 3840, 2160
@@ -132,16 +139,34 @@ def render_lab_overlay_png(
     d.text((100, 202), left_cam, font=f_cam, fill=emerald if left_active else (252, 249, 242, 255))
     d.text((100, 264), left_spec, font=f_spec, fill=(212, 218, 226, 240))
 
-    # Right camera badge
+    # Right camera badge (left-aligned inside right panel `[1988..3480]` to match per-panel corner geometry)
     r_outline = crimson if wav_active else (emerald if right_active else (216, 207, 192, 150))
-    d.rounded_rectangle([2280, 184, 3772, 326], radius=18, fill=slate, outline=r_outline, width=5 if (right_active or wav_active) else 2)
+    d.rounded_rectangle([1988, 184, 3480, 326], radius=18, fill=slate, outline=r_outline, width=5 if (right_active or wav_active) else 2)
     d.text(
-        (2312, 202),
+        (2020, 202),
         right_cam,
         font=f_cam,
         fill=crimson if wav_active else (emerald if right_active else (252, 249, 242, 255)),
     )
-    d.text((2312, 264), right_spec, font=f_spec, fill=(212, 218, 226, 240))
+    d.text((2020, 264), right_spec, font=f_spec, fill=(212, 218, 226, 240))
+
+    # Crisp per-panel corner labels (QA #10 / #11: e.g. `HB · LOCKED` vs `WIDE · LEAN`)
+    eff_left_lbl = left_corner_label
+    eff_right_lbl = right_corner_label
+    if draw_center_divider and eff_left_lbl is None and eff_right_lbl is None:
+        eff_left_lbl = left_cam.split("(")[0].strip()[:22] or DEFAULT_SPLIT_LEFT_LABEL
+        eff_right_lbl = right_cam.split("(")[0].strip()[:22] or DEFAULT_SPLIT_RIGHT_LABEL
+
+    if eff_left_lbl or eff_right_lbl:
+        lbl_im = render_split_screen_labels_png(
+            None,
+            left_label=eff_left_lbl or DEFAULT_SPLIT_LEFT_LABEL,
+            right_label=eff_right_lbl or DEFAULT_SPLIT_RIGHT_LABEL,
+            y_offset=348,
+        )
+        if isinstance(lbl_im, Image.Image):
+            img = Image.alpha_composite(img, lbl_im.convert("RGBA"))
+        d = ImageDraw.Draw(img)
 
     # Bottom audio switcher & oscilloscope frame
     pill_color = crimson if wav_active else (emerald if (left_active or right_active) else amber)
@@ -157,7 +182,7 @@ def render_lab_overlay_png(
     d.text((2524, 1884), "LIVE AUDIO WAVEFORM (48 kHz)", font=f_wave, fill=(160, 178, 196, 220))
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_png)
+    img.save(out_png, "PNG", compress_level=1)
     return out_png
 
 
@@ -235,6 +260,8 @@ def _encode_split_subsegment(
         f"{dur_s:.3f}",
         "-i",
         str(audio_source),
+        "-framerate",
+        "30",
         "-loop",
         "1",
         "-t",
@@ -458,7 +485,7 @@ def build_hwy74_multicam_lab_reel(
             "left_cam": "BLEEQUP ROVER (RIDER GAZE)",
             "left_spec": "Follows Head Down to Garmin '40.01 mi' Save Button!",
             "right_cam": "DJI ACTION 5 PRO (FIXED MOUNT)",
-            "right_spec": "Watches Casa de Oro #373 — Catching the Same Finger at 0:08!",
+            "right_spec": "Watches Casa de Oro Patio — Catching the Same Finger at 0:08!",
             "active_side": "left",
             "active_label": "FRAME-SYNC PROOF: WATCH YOUR HAND AT 48s CROSS BOTH CAMERAS!",
             "note": "Why Rover + DJI complement each other: Rover sees what you look at; DJI holds the wide scene",

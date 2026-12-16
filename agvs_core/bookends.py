@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
 import re
 import subprocess
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
 
 from agvs_core.config import find_binary, get_hot_media_dir, get_map_tile_cache_dir, get_studio_root
 from agvs_core.telemetry_gpx import select_primary_ride_gpx
-from agvs_core.vintage_cards import load_apple_font, strip_unicode_emojis
+from agvs_core.vintage_cards import (
+    load_apple_font,
+    render_shaded_topo_relief_fallback,
+    strip_unicode_emojis,
+)
 
 # ---------------------------------------------------------------------------
 # Color Palette: "Warm Mediterranean Parchment & Postage Ink"
@@ -37,9 +43,29 @@ COLOR_MAP_WATER = (202, 216, 216, 255)         # #CAD8D8
 OUTRO_CREDITS_SUBLINE_EN = "0% GRAVITY GUARANTEED ON DESCENTS ONLY   •   CRAFTED IN 4K · ZERO SCRIPTS HARMED"
 OUTRO_CREDITS_SUBLINE_RU = "0% ГРАВИТАЦИИ ТОЛЬКО НА СПУСКАХ   •   СНЯТО И СОБРАНО В 4K · БЕЗ РУЧНЫХ СКРИПТОВ"
 
+BOOKENDS_CACHE_VERSION = "v3.2.4_no_decimal_speed_telemetry"
+DEFAULT_INTRO_DURATION_S = 3.5
+DEFAULT_OUTRO_DURATION_S = 5.5  # >= 4.5s 100% readable credit hold even before 0.8s dip_to_black
+MAX_OUTRO_CREDIT_BULLETS = 6
+OUTRO_CREDIT_FONT_MIN_PT = 44
+OUTRO_CREDIT_FONT_MAX_PT = 50
+
+
+def compute_bookends_cache_hash(bookends_cfg: dict[str, Any] | None) -> str:
+    """Compute deterministic cache hash for bookend MP4s (auto-invalidating pre-v3.2 cached bookends)."""
+    payload = f"{BOOKENDS_CACHE_VERSION}:" + json.dumps(bookends_cfg or {}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+_PARCHMENT_CANVAS_CACHE: dict[tuple[int, int], Image.Image] = {}
+
 
 def create_warm_parchment_canvas(w: int = 3840, h: int = 2160) -> Image.Image:
     """Generate a 4K Mediterranean parchment canvas with radial vignette and subtle paper grain."""
+    cached = _PARCHMENT_CANVAS_CACHE.get((w, h))
+    if cached is not None:
+        return cached.copy()
+
     sw, sh = 480, 270
     low_img = Image.new("RGBA", (sw, sh), (*COLOR_PARCHMENT_CENTER, 255))
     d = ImageDraw.Draw(low_img)
@@ -70,7 +96,10 @@ def create_warm_parchment_canvas(w: int = 3840, h: int = 2160) -> Image.Image:
         noise_draw.point((nx, ny), fill=clr)
 
     noise_full = noise_img.resize((w, h), resample=Image.Resampling.BILINEAR)
-    return Image.alpha_composite(parchment, noise_full)
+    composed = Image.alpha_composite(parchment, noise_full)
+    if len(_PARCHMENT_CANVAS_CACHE) < 4:
+        _PARCHMENT_CANVAS_CACHE[(w, h)] = composed
+    return composed.copy()
 
 
 def parse_gpx_points(gpx_path: Path) -> list[tuple[float, float, float]]:
@@ -120,29 +149,41 @@ def fetch_and_render_vintage_basemap(
     pts: list[tuple[float, float, float]],
     map_w: int = 1420,
     map_h: int = 1390,
-    margin: float = 0.22,
+    margin: float = 0.30,
     cache_dir: Path | None = None,
     target_latlon: tuple[float, float] | None = None,
     use_farthest: bool = False,
     start_latlon: tuple[float, float] | None = None,
+    *,
+    allow_network_fetch: bool = True,
+    min_pin_inset_px: int | None = None,
 ) -> tuple[Image.Image, list[tuple[float, float]], tuple[float, float], tuple[float, float]]:
-    """Fetch and stitch basemap tiles cached in local working cache (never inside Google Drive)."""
+    """
+    Fetch and stitch basemap tiles cached in local working cache (never inside Google Drive),
+    falling back to shaded topographic relief + contour isolines when offline/uncached, and
+    enforcing generous inset pin padding so start/turnaround pins & route polylines never clip!
+    """
     if cache_dir is None:
         cache_dir = get_map_tile_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if pts:
-        lats = [p[0] for p in pts]
-        lons = [p[1] for p in pts]
-        min_lat, max_lat = min(lats), max(lats)
-        min_lon, max_lon = min(lons), max(lons)
+        lats = [float(p[0]) for p in pts]
+        lons = [float(p[1]) for p in pts]
         if target_latlon is not None:
             summit_pt = (float(target_latlon[0]), float(target_latlon[1]), 0.0)
+            lats.append(summit_pt[0])
+            lons.append(summit_pt[1])
         elif use_farthest:
             p0 = pts[0]
             summit_pt = max(pts, key=lambda p: (p[0] - p0[0]) ** 2 + ((p[1] - p0[1]) * 0.77) ** 2)
         else:
             summit_pt = max(pts, key=lambda p: p[2])
+        if start_latlon is not None:
+            lats.append(float(start_latlon[0]))
+            lons.append(float(start_latlon[1]))
+        min_lat, max_lat = min(lats), max(lats)
+        min_lon, max_lon = min(lons), max(lons)
     else:
         s_pt = (float(start_latlon[0]), float(start_latlon[1]), 0.0) if start_latlon else None
         summit_pt = (float(target_latlon[0]), float(target_latlon[1]), 0.0) if target_latlon else (39.852, 3.122, 20.0)
@@ -155,12 +196,20 @@ def fetch_and_render_vintage_basemap(
             min_lat, max_lat = min(39.75, summit_pt[0]), max(39.95, summit_pt[0])
             min_lon, max_lon = min(2.80, summit_pt[1]), max(3.15, summit_pt[1])
 
+    eff_inset = (
+        int(min_pin_inset_px)
+        if min_pin_inset_px is not None
+        else max(96, int(round(min(map_w, map_h) * 0.115)))
+    )
+    min_margin_x = max(float(margin), (eff_inset + 24) / max(80.0, map_w - 2.0 * eff_inset))
+    min_margin_y = max(float(margin), (eff_inset + 24) / max(80.0, map_h - 2.0 * eff_inset))
+
     lat_span = max(max_lat - min_lat, 0.04)
     lon_span = max(max_lon - min_lon, 0.04)
-    b_min_lat = min_lat - margin * lat_span
-    b_max_lat = max_lat + margin * lat_span
-    b_min_lon = min_lon - margin * lon_span
-    b_max_lon = max_lon + margin * lon_span
+    b_min_lat = min_lat - min_margin_y * lat_span
+    b_max_lat = max_lat + min_margin_y * lat_span
+    b_min_lon = min_lon - min_margin_x * lon_span
+    b_max_lon = max_lon + min_margin_x * lon_span
 
     if max(lat_span, lon_span) <= 0.05:
         zoom = 14
@@ -183,33 +232,35 @@ def fetch_and_render_vintage_basemap(
 
     tx0, ty0 = latlon_to_tile(b_max_lat, b_min_lon, zoom)
     tx1, ty1 = latlon_to_tile(b_min_lat, b_max_lon, zoom)
+    max_t = max(0, (1 << zoom) - 1)
     tx0 = max(0, tx0 - 1)
-    tx1 = tx1 + 1
+    tx1 = min(max_t, tx1 + 1)
     ty0 = max(0, ty0 - 1)
-    ty1 = ty1 + 1
+    ty1 = min(max_t, ty1 + 1)
 
     cols = tx1 - tx0 + 1
     rows = ty1 - ty0 + 1
 
     stitched = Image.new("RGBA", (cols * 256, rows * 256), (*COLOR_MAP_LAND[:3], 255))
-    tile_fetched = False
+    tiles_loaded = 0
+    total_tiles = max(1, cols * rows)
 
     for ix, x in enumerate(range(tx0, tx1 + 1)):
         for iy, y in enumerate(range(ty0, ty1 + 1)):
             tile_file = cache_dir / f"esri_topo_{zoom}_{x}_{y}.jpg"
-            if not tile_file.exists():
+            if not tile_file.exists() and allow_network_fetch:
                 url = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{zoom}/{y}/{x}"
-                req = urllib.request.Request(url, headers={"User-Agent": "AntigravityVideoStudio/3.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": "AntigravityVideoStudio/3.2"})
                 try:
-                    with urllib.request.urlopen(req, timeout=5) as resp:
+                    with urllib.request.urlopen(req, timeout=4) as resp:
                         tile_file.write_bytes(resp.read())
                 except Exception:
                     pass
             if tile_file.exists():
                 try:
-                    t_img = Image.open(tile_file).convert("RGBA")
-                    stitched.paste(t_img, (ix * 256, iy * 256))
-                    tile_fetched = True
+                    with Image.open(tile_file) as t_img:
+                        stitched.paste(t_img.convert("RGBA"), (ix * 256, iy * 256))
+                    tiles_loaded += 1
                 except Exception:
                     pass
 
@@ -219,11 +270,11 @@ def fetch_and_render_vintage_basemap(
 
     crop_x0, crop_y0 = to_stitch_px(b_max_lat, b_min_lon)
     crop_x1, crop_y1 = to_stitch_px(b_min_lat, b_max_lon)
-    cw = crop_x1 - crop_x0
-    ch = crop_y1 - crop_y0
+    cw = max(1.0, crop_x1 - crop_x0)
+    ch = max(1.0, crop_y1 - crop_y0)
 
-    target_aspect = map_w / map_h
-    cur_aspect = cw / max(ch, 1.0)
+    target_aspect = map_w / max(1.0, float(map_h))
+    cur_aspect = cw / ch
     if cur_aspect > target_aspect:
         new_ch = cw / target_aspect
         diff = new_ch - ch
@@ -235,51 +286,90 @@ def fetch_and_render_vintage_basemap(
         crop_x0 -= diff / 2.0
         crop_x1 += diff / 2.0
 
-    cw = crop_x1 - crop_x0
-    ch = crop_y1 - crop_y0
+    cw = max(1.0, crop_x1 - crop_x0)
+    ch = max(1.0, crop_y1 - crop_y0)
 
-    if tile_fetched:
+    # Guarantee that all GPX track vertices + start + summit pins respect `eff_inset` inside `(map_w, map_h)`
+    anchor_latlons: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in pts]
+    if start_latlon is not None:
+        anchor_latlons.append((float(start_latlon[0]), float(start_latlon[1])))
+    anchor_latlons.append((float(summit_pt[0]), float(summit_pt[1])))
+
+    if anchor_latlons:
+        raw_st = [to_stitch_px(la, lo) for la, lo in anchor_latlons]
+        min_ax = min(p[0] for p in raw_st)
+        max_ax = max(p[0] for p in raw_st)
+        min_ay = min(p[1] for p in raw_st)
+        max_ay = max(p[1] for p in raw_st)
+        safe_frac_x = max(0.25, (map_w - 2.0 * eff_inset) / max(1.0, float(map_w)))
+        safe_frac_y = max(0.25, (map_h - 2.0 * eff_inset) / max(1.0, float(map_h)))
+        req_cw = (max_ax - min_ax) / safe_frac_x
+        req_ch = (max_ay - min_ay) / safe_frac_y
+        if req_cw > cw or req_ch > ch:
+            mid_cx = 0.5 * (min_ax + max_ax)
+            mid_cy = 0.5 * (min_ay + max_ay)
+            eff_cw = max(cw, req_cw, req_ch * target_aspect)
+            eff_ch = eff_cw / target_aspect
+            crop_x0, crop_x1 = mid_cx - eff_cw / 2.0, mid_cx + eff_cw / 2.0
+            crop_y0, crop_y1 = mid_cy - eff_ch / 2.0, mid_cy + eff_ch / 2.0
+            cw, ch = eff_cw, eff_ch
+
+    # Only use stitched tiles when enough tiles were loaded AND crop falls within stitched bounds
+    tile_ok = (
+        tiles_loaded >= max(1, total_tiles // 2)
+        and crop_x0 >= 0.0
+        and crop_y0 >= 0.0
+        and crop_x1 <= float(stitched.width)
+        and crop_y1 <= float(stitched.height)
+    )
+    if tile_ok:
         crop_box = (
-            int(max(0, crop_x0)),
-            int(max(0, crop_y0)),
-            int(min(stitched.width, crop_x1)),
-            int(min(stitched.height, crop_y1)),
+            int(max(0, round(crop_x0))),
+            int(max(0, round(crop_y0))),
+            int(min(stitched.width, round(crop_x1))),
+            int(min(stitched.height, round(crop_y1))),
         )
         cropped_map = stitched.crop(crop_box).resize((map_w, map_h), resample=Image.Resampling.BICUBIC)
         parchment_tint = Image.new("RGB", (map_w, map_h), (244, 236, 222))
         map_rgb = ImageChops.multiply(cropped_map.convert("RGB"), parchment_tint)
         map_img = map_rgb.convert("RGBA")
     else:
-        map_img = Image.new("RGBA", (map_w, map_h), (*COLOR_MAP_LAND[:3], 255))
-        d_off = ImageDraw.Draw(map_img)
-        d_off.polygon(
-            [(map_w * 0.55, 0), (map_w, 0), (map_w, map_h * 0.45), (map_w * 0.65, map_h * 0.35)],
-            fill=(*COLOR_MAP_WATER[:3], 255),
-        )
-        d_off.polygon(
-            [(map_w * 0.70, map_h * 0.40), (map_w, map_h * 0.35), (map_w, map_h), (map_w * 0.85, map_h)],
-            fill=(*COLOR_MAP_WATER[:3], 255),
+        map_img = render_shaded_topo_relief_fallback(
+            map_w,
+            map_h,
+            min_lat=b_min_lat,
+            max_lat=b_max_lat,
+            min_lon=b_min_lon,
+            max_lon=b_max_lon,
+            elev_samples=pts if pts else None,
         )
 
-    projected = []
-    for p in pts:
-        px, py = to_stitch_px(p[0], p[1])
+    def _proj_xy(lat: float, lon: float) -> tuple[float, float]:
+        px, py = to_stitch_px(lat, lon)
         mx = (px - crop_x0) / cw * map_w
         my = (py - crop_y0) / ch * map_h
-        projected.append((mx, my))
+        # Final clamp safety net keeping pin centers >= eff_inset inside [0..map_w, 0..map_h]
+        return (
+            max(float(eff_inset), min(float(map_w - eff_inset), mx)),
+            max(float(eff_inset), min(float(map_h - eff_inset), my)),
+        )
+
+    projected = [_proj_xy(p[0], p[1]) for p in pts]
 
     if projected:
         start_px = projected[0]
     elif start_latlon is not None:
-        s_raw = to_stitch_px(float(start_latlon[0]), float(start_latlon[1]))
-        start_px = ((s_raw[0] - crop_x0) / cw * map_w, (s_raw[1] - crop_y0) / ch * map_h)
+        start_px = _proj_xy(float(start_latlon[0]), float(start_latlon[1]))
     else:
-        start_px = (map_w * 0.72, map_h * 0.78)
-    summit_raw = to_stitch_px(summit_pt[0], summit_pt[1])
-    summit_px = ((summit_raw[0] - crop_x0) / cw * map_w, (summit_raw[1] - crop_y0) / ch * map_h)
+        start_px = (
+            max(float(eff_inset), min(float(map_w - eff_inset), map_w * 0.72)),
+            max(float(eff_inset), min(float(map_h - eff_inset), map_h * 0.78)),
+        )
+    summit_px = _proj_xy(summit_pt[0], summit_pt[1])
 
     d_map = ImageDraw.Draw(map_img)
     font_grat = load_apple_font("body_regular", 18)
+
     def _pick_grid_step(span_deg: float) -> float:
         for cand in (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0):
             if span_deg / cand <= 6.5:
@@ -291,7 +381,7 @@ def fetch_and_render_vintage_basemap(
     while start_lat_grid <= b_max_lat:
         _, gy = to_stitch_px(start_lat_grid, b_min_lon)
         g_my = (gy - crop_y0) / ch * map_h
-        if 20 <= g_my <= map_h - 20:
+        if 24 <= g_my <= map_h - 24:
             d_map.line([(18, g_my), (map_w - 18, g_my)], fill=(180, 168, 150, 75), width=1)
             hemi_ns = "N" if start_lat_grid >= 0 else "S"
             lat_fmt = f"{abs(start_lat_grid):.0f}° {hemi_ns}" if lat_step >= 1.0 else f"{abs(start_lat_grid):.2f}° {hemi_ns}"
@@ -303,7 +393,7 @@ def fetch_and_render_vintage_basemap(
     while start_lon_grid <= b_max_lon:
         gx, _ = to_stitch_px(b_max_lat, start_lon_grid)
         g_mx = (gx - crop_x0) / cw * map_w
-        if 20 <= g_mx <= map_w - 20:
+        if 24 <= g_mx <= map_w - 24:
             d_map.line([(g_mx, 18), (g_mx, map_h - 18)], fill=(180, 168, 150, 75), width=1)
             hemi_ew = "E" if start_lon_grid >= 0 else "W"
             lon_fmt = f"{abs(start_lon_grid):.0f}° {hemi_ew}" if lon_step >= 1.0 else f"{abs(start_lon_grid):.2f}° {hemi_ew}"
@@ -424,15 +514,90 @@ def _resolve_project_raw_dir(project_dir: Path) -> Path:
     return project_dir
 
 
+_MALLORCA_DEFAULT_FUEL_EN = "Mallorca Espresso & Mediterranean Sunshine"
+_MALLORCA_DEFAULT_FUEL_RU = "Майоркинский эспрессо и средиземноморское солнце"
+
+
+def _is_mallorca_locality(spec: dict[str, Any], project_name: str = "") -> bool:
+    """
+    Return True ONLY when the project's coordinates or configured locality explicitly belong to Mallorca.
+    Enforces the Constitutional Locality Law (`GEMINI.md`: never stamp `"Mallorca"` onto non-Mallorca films!).
+    """
+    pts = parse_gpx_points(spec.get("gpx_file")) if spec.get("gpx_file") else []
+    if pts:
+        lat, lon = float(pts[0][0]), float(pts[0][1])
+        return 39.0 <= lat <= 40.2 and 2.0 <= lon <= 3.8
+
+    for lat_k, lon_k in (("turnaround_lat", "turnaround_lon"), ("start_lat", "start_lon")):
+        la, lo = spec.get(lat_k), spec.get(lon_k)
+        if la is not None and lo is not None:
+            try:
+                lat_f, lon_f = float(la), float(lo)
+                return 39.0 <= lat_f <= 40.2 and 2.0 <= lon_f <= 3.8
+            except (TypeError, ValueError):
+                pass
+
+    wps = spec.get("waypoints")
+    if isinstance(wps, list) and wps and isinstance(wps[0], (list, tuple)) and len(wps[0]) >= 2:
+        try:
+            lat_f, lon_f = float(wps[0][0]), float(wps[0][1])
+            return 39.0 <= lat_f <= 40.2 and 2.0 <= lon_f <= 3.8
+        except (TypeError, ValueError):
+            pass
+
+    loc_blob = " ".join(
+        str(spec.get(k) or "")
+        for k in ("place_name", "place_name_ru", "location_badge", "route_subtitle", "route_subtitle_ru", "short_title")
+    )
+    loc_upper = f"{loc_blob} {project_name}".upper()
+    non_mallorca_markers = (
+        "PALM SPRINGS",
+        "ПАЛМ-СПРИНГС",
+        "COACHELLA",
+        "КОАЧЕЛЛ",
+        "CV LINK",
+        "WHITEWATER",
+        "УАЙТУОТЕР",
+        "LAS PALMAS",
+        "LITTLE TUSCANY",
+        "INDIAN CANYONS",
+        "HWY 74",
+        "SAN JOSE",
+        "САН-ХОСЕ",
+        "CALIFORNIA",
+        "КАЛИФОРНИ",
+        "SANTA CRUZ",
+        "BAY AREA",
+    )
+    if any(m in loc_upper for m in non_mallorca_markers):
+        return False
+
+    mallorca_markers = (
+        "MALLORCA",
+        "МАЙОРК",
+        "POLLEN",
+        "ПОЙЕНС",
+        "BONAIRE",
+        "БОНАЙРЕ",
+        "ALCÚDIA",
+        "ALCUDIA",
+        "АЛЬКУД",
+        "FORMENTOR",
+        "CALOBRA",
+        "TRAMUNTANA",
+    )
+    return any(m in loc_upper for m in mallorca_markers)
+
+
 def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
     """Extract bookend metadata and tuning knobs from Storyboard.md and timeline_spec.json."""
     spec: dict[str, Any] = {
         "enabled": True,
-        "intro_duration_s": 3.5,
-        "outro_duration_s": 4.5,
+        "intro_duration_s": DEFAULT_INTRO_DURATION_S,
+        "outro_duration_s": DEFAULT_OUTRO_DURATION_S,
         "studio_motto": "Discipline · Data · Gratitude",
         "studio_motto_ru": "Дисциплина · Данные · Благодарность",
-        "location_badge": "MALLORCA // BONAIRE ➔ BAY OF POLLENÇA & ALCÚDIA",
+        "location_badge": "",
         "place_name": "MALLORCA",
         "place_name_ru": "МАЙОРКА",
         "route_subtitle": "BONAIRE  ➔  BAY OF POLLENÇA & ALCÚDIA",
@@ -453,10 +618,10 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
         ],
         "steed_credit": "Trek Madone 7 (Personal build on 2016 Craigslist frame · Stationed on island since June 2022)",
         "steed_credit_ru": "Trek Madone 7 (Сборка на раме с Craigslist 2016 · На острове с июня 2022)",
-        "main_hero": "Antigravity Video Studio (AGVS v3.0)",
+        "main_hero": "Antigravity Video Studio (AGVS v3.2)",
         "github_repo": "github.com/akomlik/antigravity-video-studio",
-        "fuel_sponsors": "Mallorca Espresso & Mediterranean Sunshine",
-        "fuel_sponsors_ru": "Майоркинский эспрессо и средиземноморское солнце",
+        "fuel_sponsors": _MALLORCA_DEFAULT_FUEL_EN,
+        "fuel_sponsors_ru": _MALLORCA_DEFAULT_FUEL_RU,
         "date_str": "2026-11-10",
         "short_title": "MALLORCA RIDE & MEMORIES",
         "short_title_ru": "МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ",
@@ -466,6 +631,7 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
         "first_clip": None,
         "last_clip": None,
     }
+    explicit_keys: set[str] = set()
 
     raw_dir = _resolve_project_raw_dir(project_dir)
     storyboard_path = project_dir / "Storyboard.md"
@@ -502,6 +668,7 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
             if " · " in cleaned_t:
                 cleaned_t = cleaned_t.split(" · ")[-1].strip()
             spec["short_title"] = strip_unicode_emojis(cleaned_t).upper()
+            explicit_keys.add("short_title")
 
         m_dist = re.search(r"([\d.]+)\s*mi\b", text, re.IGNORECASE)
         if m_dist:
@@ -533,29 +700,36 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
                             spec["studio_motto"] = bl.split(":", 1)[1].strip().strip("\"'")
                         elif bl.startswith("location_badge:"):
                             spec["location_badge"] = bl.split(":", 1)[1].strip().strip("\"'")
+                            explicit_keys.add("location_badge")
                         elif bl.startswith("place_name:"):
                             spec["place_name"] = bl.split(":", 1)[1].strip().strip("\"'")
+                            explicit_keys.add("place_name")
                         elif bl.startswith("route_subtitle:"):
                             spec["route_subtitle"] = bl.split(":", 1)[1].strip().strip("\"'")
+                            explicit_keys.add("route_subtitle")
                         elif bl.startswith("steed_credit:"):
                             val = bl.split(":", 1)[1].strip()
                             if (val.startswith("'") and val.endswith("'")) or (val.startswith('"') and val.endswith('"')):
                                 val = val[1:-1]
                             spec["steed_credit"] = val.replace('\\"', '"')
+                            explicit_keys.add("steed_credit")
                         elif bl.startswith("cast_credits:"):
                             val = bl.split(":", 1)[1].strip().strip("\"'")
                             if val:
                                 spec["cast_credits"] = [p.strip() for p in val.split(" · ")] if " · " in val else [val]
+                                explicit_keys.add("cast_credits")
                         elif bl.startswith("cast_credits_ru:"):
                             val = bl.split(":", 1)[1].strip().strip("\"'")
                             if val:
                                 spec["cast_credits_ru"] = [p.strip() for p in val.split(" · ")] if " · " in val else [val]
+                                explicit_keys.add("cast_credits_ru")
                         elif bl.startswith("main_hero:"):
                             spec["main_hero"] = bl.split(":", 1)[1].strip().strip("\"'")
                         elif bl.startswith("github_repo:"):
                             spec["github_repo"] = bl.split(":", 1)[1].strip().strip("\"'")
                         elif bl.startswith("fuel_sponsors:"):
                             spec["fuel_sponsors"] = bl.split(":", 1)[1].strip().strip("\"'")
+                            explicit_keys.add("fuel_sponsors")
             except Exception:
                 pass
 
@@ -565,6 +739,7 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
             subparts = parts[0].split("//")
             spec["place_name"] = subparts[0].strip()
             spec["route_subtitle"] = f"{subparts[1].strip()}  ➔  {parts[1].strip()}"
+            explicit_keys.update({"place_name", "route_subtitle"})
 
     tspec_path = project_dir / "timeline_spec.json"
     if tspec_path.exists():
@@ -574,10 +749,503 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
             for k, v in bcfg.items():
                 if v is not None:
                     spec[k] = v
+                    explicit_keys.add(k)
         except Exception:
             pass
 
+    # Constitutional Locality Law (`GEMINI.md`): NEVER stamp Mallorca defaults onto non-Mallorca projects!
+    if not _is_mallorca_locality(spec, project_name=project_dir.name):
+        if "fuel_sponsors" not in explicit_keys:
+            spec["fuel_sponsors"] = ""
+        if "fuel_sponsors_ru" not in explicit_keys:
+            spec["fuel_sponsors_ru"] = ""
+        if "place_name" not in explicit_keys:
+            pm_loc, _ = infer_postmark_stamp({**spec, "place_name": "", "route_subtitle": "", "short_title": project_dir.name})
+            spec["place_name"] = pm_loc
+        if "place_name_ru" not in explicit_keys:
+            spec["place_name_ru"] = spec["place_name"]
+        if "route_subtitle" not in explicit_keys:
+            spec["route_subtitle"] = ""
+        if "route_subtitle_ru" not in explicit_keys:
+            spec["route_subtitle_ru"] = spec.get("route_subtitle", "")
+        if "start_label" not in explicit_keys:
+            spec["start_label"] = "START"
+        if "start_label_ru" not in explicit_keys:
+            spec["start_label_ru"] = "СТАРТ"
+        if "short_title" not in explicit_keys:
+            spec["short_title"] = strip_unicode_emojis(project_dir.name).upper()
+        if "short_title_ru" not in explicit_keys:
+            spec["short_title_ru"] = spec.get("short_title", "AGVS 4K")
+        if "cast_credits" not in explicit_keys:
+            spec["cast_credits"] = ["Nina Komlik — Co-Producer & Adventure Partner"]
+        if "cast_credits_ru" not in explicit_keys:
+            spec["cast_credits_ru"] = ["Нина Комлик — Главный вдохновитель и спутница"]
+        if "steed_credit" not in explicit_keys:
+            spec["steed_credit"] = "2021 Trek Émonda SLR 9 Di2"
+        if "steed_credit_ru" not in explicit_keys:
+            spec["steed_credit_ru"] = spec["steed_credit"]
+
+    # Sanitize bookend display labels & credits (ban `.X MPH` / `,X КМ/Ч` decimals & redundant peak-watt dumps)
+    for disp_key in (
+        "short_title",
+        "short_title_ru",
+        "short_title_es",
+        "turnaround_label",
+        "turnaround_label_ru",
+        "turnaround_label_es",
+        "studio_motto",
+        "studio_motto_ru",
+        "studio_motto_es",
+    ):
+        if spec.get(disp_key):
+            spec[disp_key] = sanitize_bookend_display_text(str(spec[disp_key]))
+    for steed_k in ("steed_credit", "steed_credit_ru", "steed_credit_es"):
+        if spec.get(steed_k):
+            spec[steed_k] = sanitize_credit_text(str(spec[steed_k]))
+    for list_k in ("cast_credits", "cast_credits_ru", "cast_credits_es", "tech_credits", "tech_credits_ru", "tech_credits_es"):
+        if isinstance(spec.get(list_k), list):
+            spec[list_k] = [c for c in (sanitize_credit_text(str(x)) for x in spec[list_k]) if c]
+
+    # QA #10/#11: Enforce >= 5.5s outro duration so closing credits stay 100% legible for >= 4.5s
+    # even when a <= 0.8s closing dip_to_black is applied at timeline EOF!
+    spec["outro_duration_s"] = max(
+        DEFAULT_OUTRO_DURATION_S,
+        float(spec.get("outro_duration_s") or spec.get("outro_dur_s") or DEFAULT_OUTRO_DURATION_S),
+    )
     return spec
+
+
+# ---------------------------------------------------------------------------
+# QA #10 / #11: Mobile Credit Sanitizer & <= 6 Single-Line Bullet Cap (44–50pt)
+# ---------------------------------------------------------------------------
+_VERBOSE_WEATHER_AERO_RE = re.compile(
+    r"(?i)(?:mywindsock|\bcda\b|c_da|w/cda|drag\s+area|aero\s+(?:drag|model|data|report|dump)|"
+    r"air\s+density|\brho\s*=|headwind\s+yaw|yaw\s+angle|verified\s+.*?(?:weather|wind)|"
+    r"погода\s+mywindsock|weather\s+report|metar|thermistor)"
+)
+
+
+_DANGLING_CREDIT_TAIL_WORDS: frozenset[str] = frozenset(
+    {
+        "at",
+        "in",
+        "on",
+        "of",
+        "with",
+        "and",
+        "or",
+        "the",
+        "a",
+        "an",
+        "for",
+        "to",
+        "from",
+        "by",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "across",
+        "along",
+        "against",
+        "through",
+        "near",
+        "as",
+        "via",
+        "на",
+        "в",
+        "во",
+        "с",
+        "со",
+        "и",
+        "да",
+        "по",
+        "из",
+        "от",
+        "до",
+        "за",
+        "к",
+        "ко",
+        "у",
+        "о",
+        "об",
+        "при",
+        "для",
+        "без",
+        "под",
+        "над",
+        "через",
+        "или",
+        "та",
+        "із",
+        "з",
+        "en",
+        "con",
+        "de",
+        "del",
+        "por",
+        "para",
+        "y",
+        "el",
+        "la",
+    }
+)
+
+
+def _strip_dangling_credit_tail(text: str, *, preserve_ellipsis: bool = False) -> str:
+    """
+    Strip dangling trailing prepositions/conjunctions/articles (`at`, `in`, `on`, `of`, `with`,
+    `and`, `the`, `for`, `to`, `на`, `в`, `с`, `и`, `по`, etc.) before `...`/`…` or line end.
+    Also drops a dangling `-ing` participle modifier left orphaned when its prepositional complement was removed
+    (e.g. `6 Pacesetters Banking at...` -> `6 Pacesetters`).
+    """
+    s = text.strip()
+    if not s:
+        return ""
+    had_ellipsis = bool(re.search(r"(?:\.{2,}|…)\s*$", s))
+    s_core = re.sub(r"(?:\.{2,}|…)\s*$", "", s).rstrip(" ·•-,:;—–&")
+    words = s_core.split()
+    stripped_prep = False
+    while len(words) > 2:
+        tail_norm = words[-1].strip("·•-,:;—–&….\"'«»()").lower()
+        if tail_norm in _DANGLING_CREDIT_TAIL_WORDS:
+            words.pop()
+            stripped_prep = True
+        else:
+            break
+    # If we stripped a trailing preposition (like `at` from `6 Pacesetters Banking at`), also drop an
+    # orphaned trailing `-ing` participle modifier when preceded by a complete noun phrase (`>= 4` words remain)
+    if stripped_prep and len(words) >= 4:
+        last_clean = words[-1].strip("·•-,:;—–&….\"'«»()")
+        if len(last_clean) >= 5 and last_clean.lower().endswith("ing"):
+            words.pop()
+    res = " ".join(words).rstrip(" ·•-,:;—–&")
+    if (preserve_ellipsis or (had_ellipsis and not stripped_prep)) and res:
+        return res + "…"
+    return res
+
+
+_DANGLING_WEATHER_STUB_CLAUSE_RE = re.compile(
+    r"(?i)^(?:погода|weather|verified|проверено|wind|ветер|forecast|прогноз)$"
+)
+
+
+def _strip_unmatched_parens(text: str) -> str:
+    """Remove unmatched `(` or `)` characters (e.g. `Garmin Edge 1040)` -> `Garmin Edge 1040`) while keeping balanced pairs intact."""
+    if "(" not in text and ")" not in text:
+        return text
+    open_indices: list[int] = []
+    drop_indices: set[int] = set()
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            open_indices.append(idx)
+        elif ch == ")":
+            if open_indices:
+                open_indices.pop()
+            else:
+                drop_indices.add(idx)
+    drop_indices.update(open_indices)
+    if not drop_indices:
+        return text
+    return "".join(ch for idx, ch in enumerate(text) if idx not in drop_indices)
+
+
+_PAREN_SPEED_WATT_TAG_RE = re.compile(
+    r"(?i)\s*\(\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b)(?:\s*[/·•,|—–\-]\s*[^()]*?)?\s*\)"
+)
+_INLINE_DECIMAL_SPEED_RE = re.compile(
+    r"(?i)\b(\d+)[.,](\d+)\s*(mph|km/h|kph|км/ч)(?=\b|\s|$|[.,!?;:)\]])"
+)
+_REDUNDANT_CREDIT_TELEMETRY_CLAUSE_RE = re.compile(
+    r"(?i)(?:"
+    r"^\s*(?:пик|peak(?:\s+power)?|avg(?:\s+power)?|max(?:\s+power)?|surge)?\s*\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)\b.*$"
+    r"|^\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч)\b.*$"
+    r"|\b\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)\s+(?:peak(?:\s+power)?|avg|surge|max|пик|рывок|ср\.?)\b"
+    r"|\b(?:пик|peak(?:\s+power)?)\s+\d+(?:[.,]\d+)?\s*(?:w|вт|watts?)\b"
+    r")"
+)
+_TRAILING_CREDIT_SPEED_WATT_TAIL_RE = re.compile(
+    r"(?i)(?:"
+    r"\s+(?:banking\s+|cruising\s+|sprinting\s+|riding\s+|flying\s+|racing\s+)?(?:at|@)\s+\d+(?:[.,]\d+)?(?:\s*(?:mph|km/h|kph)\b|\s*(?:\.{2,}|…))?\s*$"
+    r"|\s+на\s+скорости\s+\d+(?:[.,]\d+)?(?:\s*(?:км/ч|km/h|mph)|(?:\s*(?:\.{2,}|…)))?\s*$"
+    r")"
+)
+
+
+def round_inline_decimal_speeds(text: str) -> str:
+    """Round silly fractional prose speeds (`29.2 MPH` -> `29 MPH`, `47,0 КМ/Ч` -> `47 КМ/Ч`)."""
+    if not text:
+        return ""
+
+    def _repl(m: re.Match[str]) -> str:
+        rounded = int(round(float(f"{m.group(1)}.{m.group(2)}")))
+        return f"{rounded} {m.group(3)}"
+
+    return _INLINE_DECIMAL_SPEED_RE.sub(_repl, text)
+
+
+def sanitize_bookend_display_text(raw_text: str) -> str:
+    """
+    Sanitize bookend display labels (`turnaround_label`, `short_title`, `studio_motto`):
+    - Strips parenthetical speed/watt telemetry tags like `(29.2 MPH)`, `(47 КМ/Ч)`, `(47,0 КМ/Ч)`,
+    - Strips trailing `· 29.2 MPH` / `· 450 W` telemetry tags,
+    - Rounds any remaining inline prose decimal speeds (`29.2 MPH` -> `29 MPH`, `47,0 КМ/Ч` -> `47 КМ/Ч`).
+    """
+    if not raw_text:
+        return ""
+    s = strip_unicode_emojis(str(raw_text)).strip()
+    if not s:
+        return ""
+    s = _PAREN_SPEED_WATT_TAG_RE.sub("", s)
+    s = re.sub(
+        r"(?i)\s*[·•|]\s*\d+(?:[.,]\d+)?\s*(?:mph|km/h|kph|км/ч|w\b|вт\b|watts?\b).*$",
+        "",
+        s,
+    )
+    s = round_inline_decimal_speeds(s)
+    s = re.sub(r"\s{2,}", " ", s).strip(" ·•|,:;")
+    return s
+
+
+def sanitize_credit_text(raw_text: str) -> str:
+    """
+    Strip verbose `myWindsock` / `CdA` / weather / aero dumps, redundant peak-watt / fractional-speed
+    telemetry suffixes (`· 743 W Peak Power`, `· пик 743 Вт`, `Banking at 29.2 MPH`, `на скорости 47 км/ч`),
+    unmatched parentheses, TTS combining accents, Unicode emojis, and dangling trailing prepositions.
+    """
+    if not raw_text:
+        return ""
+    cleaned = strip_unicode_emojis(str(raw_text)).replace("\u0301", "").strip()
+    cleaned = re.sub(r"^[•·\-\*]+\s*", "", cleaned).strip()
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"\s+[–—]\s+", " — ", cleaned)
+    cleaned = _PAREN_SPEED_WATT_TAG_RE.sub("", cleaned)
+
+    # Scrub parenthetical blocks: drop weather/aero blocks or filter out inner peak-watt/speed sub-clauses
+    def _scrub_paren(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if not inner or _VERBOSE_WEATHER_AERO_RE.search(inner):
+            return ""
+        sub_clauses = [sc.strip(" ·•-—–,:;") for sc in re.split(r"\s*(?:[·•|;])\s*", inner) if sc.strip(" ·•-—–,:;")]
+        kept_sub = [
+            sc
+            for sc in sub_clauses
+            if not _VERBOSE_WEATHER_AERO_RE.search(sc)
+            and not _REDUNDANT_CREDIT_TELEMETRY_CLAUSE_RE.search(sc)
+            and not _DANGLING_WEATHER_STUB_CLAUSE_RE.match(sc)
+        ]
+        if not kept_sub:
+            return ""
+        return f"({' · '.join(kept_sub)})"
+
+    cleaned = re.sub(r"\(([^()]*)\)", _scrub_paren, cleaned)
+    cleaned = _strip_unmatched_parens(cleaned)
+
+    # Split on middle-dot / bullet / pipe / semicolon clauses and drop verbose aero/weather/telemetry or orphaned stub clauses
+    clauses = [c.strip(" ·•-—–,:;") for c in re.split(r"\s*(?:[·•|;])\s*", cleaned) if c.strip(" ·•-—–,:;")]
+    kept = [
+        c
+        for c in clauses
+        if not _VERBOSE_WEATHER_AERO_RE.search(c)
+        and not _REDUNDANT_CREDIT_TELEMETRY_CLAUSE_RE.search(c)
+        and not _DANGLING_WEATHER_STUB_CLAUSE_RE.match(c)
+    ]
+    out = " · ".join(kept).strip(" ·•-—–,:;")
+    out = _TRAILING_CREDIT_SPEED_WATT_TAIL_RE.sub("", out)
+    out = round_inline_decimal_speeds(out)
+    out = re.sub(r"\s{2,}", " ", _strip_unmatched_parens(out))
+    return _strip_dangling_credit_tail(out, preserve_ellipsis=False)
+
+
+def _fit_single_line_credit_bullet(text: str, font_obj: Any, max_w: int) -> str:
+    """Compress a sanitized credit string so `• <text>` fits strictly on ONE single line (`<= max_w`)."""
+    cand = _strip_dangling_credit_tail(text.strip(), preserve_ellipsis=False)
+    if not cand:
+        return ""
+
+    def _w(s: str) -> int:
+        bb = font_obj.getbbox(f"• {s}")
+        return int(bb[2] - bb[0])
+
+    if _w(cand) <= max_w:
+        return cand
+
+    # 1. Strip secondary parenthetical technical dumps first (e.g. `(180° Post-Rotated 4K30 + Mic Mini)`, `(95 Mbps)`)
+    no_parens = re.sub(r"\s*\([^()]*\)", "", cand).strip(" ·•,:;")
+    no_parens = re.sub(r"\s{2,}", " ", no_parens)
+    no_parens = _strip_dangling_credit_tail(no_parens, preserve_ellipsis=False)
+    if no_parens and _w(no_parens) <= max_w:
+        return no_parens
+    if no_parens:
+        cand = no_parens
+
+    # 2. Trim trailing ` · ` sub-clauses while keeping core subject
+    while " · " in cand and _w(cand) > max_w:
+        head = _strip_dangling_credit_tail(cand.rsplit(" · ", 1)[0].strip(), preserve_ellipsis=False)
+        if len(head) >= 12:
+            cand = head
+        else:
+            break
+    if _w(cand) <= max_w:
+        return cand
+
+    # 3. Trim trailing comma / ampersand / prepositional modifiers after an em-dash (`Name — Core Role [at/in/on ...]`)
+    if " — " in cand:
+        lhs, rhs = cand.split(" — ", 1)
+        for sep in (", ", " & ", " и "):
+            if sep in rhs:
+                short_rhs = _strip_dangling_credit_tail(rhs.split(sep, 1)[0].strip(), preserve_ellipsis=False)
+                trial = f"{lhs.strip()} — {short_rhs}"
+                if len(short_rhs) >= 4 and _w(trial) <= max_w:
+                    return trial
+        # Clean phrase-boundary trim before a trailing prepositional/participle tail (`6 Pacesetters Banking at 29.2 MPH` -> `6 Pacesetters`)
+        m_prep = re.search(
+            r"\s+(?:[A-Za-z]+ing\s+)?(?:at|in|on|with|for|to|from|across|along|against|на|в|во|с|по|под|над)\s+.+$",
+            rhs,
+            flags=re.IGNORECASE,
+        )
+        if m_prep:
+            short_rhs = _strip_dangling_credit_tail(rhs[: m_prep.start()].strip(), preserve_ellipsis=False)
+            trial = f"{lhs.strip()} — {short_rhs}"
+            if len(short_rhs) >= 4 and _w(trial) <= max_w:
+                return trial
+
+    # 4. Deterministic word-boundary ellipsis guard (stripping ALL dangling prepositions/conjunctions/articles before `…`!)
+    words = cand.split()
+    while len(words) > 2:
+        words.pop()
+        cleaned_head = _strip_dangling_credit_tail(" ".join(words), preserve_ellipsis=False)
+        if not cleaned_head:
+            break
+        words = cleaned_head.split()
+        trial = cleaned_head + "…"
+        if _w(trial) <= max_w:
+            return trial
+    return _strip_dangling_credit_tail(cand, preserve_ellipsis=False)
+
+
+def sanitize_and_cap_outro_credits(
+    spec: dict[str, Any],
+    *,
+    is_ru: bool = False,
+    is_es: bool = False,
+    max_bullets: int = MAX_OUTRO_CREDIT_BULLETS,
+    max_width_px: int = 1410,
+    preferred_font_pt: int = 46,
+) -> dict[str, Any]:
+    """
+    Sanitize, compress, and cap closing receipt credits to `<= 6` concise single-line bullets
+    at `44–50pt` mobile-legible typography (stripping all `myWindsock` / `CdA` / aero / weather dumps).
+    """
+    eff_max = max(1, min(MAX_OUTRO_CREDIT_BULLETS, int(max_bullets)))
+    font_pt = max(OUTRO_CREDIT_FONT_MIN_PT, min(OUTRO_CREDIT_FONT_MAX_PT, int(preferred_font_pt)))
+
+    raw_cast = spec.get(
+        "cast_credits_ru" if (is_ru and spec.get("cast_credits_ru")) else ("cast_credits_es" if (is_es and spec.get("cast_credits_es")) else "cast_credits"),
+        [],
+    )
+    if isinstance(raw_cast, str):
+        raw_cast = [raw_cast]
+    cast_clean = [s for s in (sanitize_credit_text(c) for c in (raw_cast or [])) if s]
+
+    steed_key = "steed_credit_ru" if (is_ru and spec.get("steed_credit_ru")) else ("steed_credit_es" if (is_es and spec.get("steed_credit_es")) else "steed_credit")
+    steed_s = sanitize_credit_text(str(spec.get(steed_key) or spec.get("steed_credit") or ""))
+
+    raw_tech = spec.get(
+        "tech_credits_ru" if (is_ru and spec.get("tech_credits_ru")) else ("tech_credits_es" if (is_es and spec.get("tech_credits_es")) else "tech_credits")
+    )
+    tech_clean: list[str] = []
+    if steed_s:
+        tech_clean.append(steed_s)
+    if isinstance(raw_tech, list) and raw_tech:
+        for tc in raw_tech:
+            sc = sanitize_credit_text(str(tc))
+            if sc:
+                tech_clean.append(sc)
+    elif isinstance(raw_tech, str) and raw_tech.strip():
+        sc = sanitize_credit_text(raw_tech)
+        if sc:
+            tech_clean.append(sc)
+    elif not raw_tech:
+        garmin_unit = sanitize_credit_text(str(spec.get("garmin_model", "Garmin Edge 1040")))
+        default_tech = (
+            f"Очки BleeqUP Rover AI · iPhone 15 Pro · {garmin_unit}"
+            if is_ru
+            else f"BleeqUP Rover AI Glasses · iPhone 15 Pro · {garmin_unit}"
+        )
+        tech_clean.append(default_tech)
+
+    is_mallorca = _is_mallorca_locality(spec)
+    if is_ru:
+        raw_fuel = spec.get("fuel_sponsors_ru") if "fuel_sponsors_ru" in spec else spec.get("fuel_sponsors")
+    elif is_es:
+        raw_fuel = spec.get("fuel_sponsors_es") if "fuel_sponsors_es" in spec else spec.get("fuel_sponsors")
+    else:
+        raw_fuel = spec.get("fuel_sponsors")
+    if isinstance(raw_fuel, list):
+        fuel_clean = [s for s in (sanitize_credit_text(str(f)) for f in raw_fuel) if s]
+    elif raw_fuel:
+        fs = sanitize_credit_text(str(raw_fuel))
+        fuel_clean = [fs] if fs else []
+    else:
+        fuel_clean = []
+
+    if not is_mallorca:
+        fuel_clean = [
+            f
+            for f in fuel_clean
+            if "mallorca espresso" not in f.lower() and "майоркинский эспрессо" not in f.lower()
+        ]
+
+    # Merge ultra-short standalone device items (e.g. "Garmin Edge 1040" left over after stripping myWindsock)
+    if len(tech_clean) >= 3:
+        merged_tech: list[str] = []
+        for item in tech_clean:
+            if merged_tech and len(item) <= 22 and len(merged_tech[-1]) <= 56:
+                merged_tech[-1] = f"{merged_tech[-1]} · {item}"
+            else:
+                merged_tech.append(item)
+        tech_clean = merged_tech
+
+    # Allocate <= eff_max (6) slots cleanly across cast, tech, and fuel
+    fuel_keep = min(len(fuel_clean), 1 if eff_max >= 3 else 0)
+    rem = max(0, eff_max - fuel_keep)
+    if len(cast_clean) + len(tech_clean) <= rem:
+        cast_sel = cast_clean
+        tech_sel = tech_clean
+    else:
+        tech_min = min(len(tech_clean), max(1, rem // 2) if len(cast_clean) <= 2 else 2)
+        cast_keep = min(len(cast_clean), max(1, rem - tech_min))
+        tech_keep = min(len(tech_clean), max(0, rem - cast_keep))
+        cast_sel = cast_clean[:cast_keep]
+        tech_sel = tech_clean[:tech_keep]
+    fuel_sel = fuel_clean[:fuel_keep]
+
+    sample_probe = " ".join(cast_sel + tech_sel + fuel_sel) + (" АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ" if is_ru else "")
+    # Pick largest font in [44..font_pt] where most bullets fit without heavy truncation, clamped strictly to 44..50pt
+    chosen_pt = font_pt
+    for cand_pt in range(font_pt, OUTRO_CREDIT_FONT_MIN_PT - 1, -2):
+        f_try = load_apple_font("body_bold", cand_pt, text=sample_probe)
+        chosen_pt = cand_pt
+        if all((f_try.getbbox(f"• {b}")[2] - f_try.getbbox(f"• {b}")[0]) <= max_width_px for b in (cast_sel + tech_sel + fuel_sel)):
+            break
+
+    f_final = load_apple_font("body_bold", chosen_pt, text=sample_probe)
+    cast_out = [_fit_single_line_credit_bullet(b, f_final, max_width_px) for b in cast_sel if b]
+    tech_out = [_fit_single_line_credit_bullet(b, f_final, max_width_px) for b in tech_sel if b]
+    fuel_out = [_fit_single_line_credit_bullet(b, f_final, max_width_px) for b in fuel_sel if b]
+    all_bullets = (cast_out + tech_out + fuel_out)[:eff_max]
+
+    return {
+        "cast": cast_out,
+        "tech": tech_out,
+        "fuel": fuel_out,
+        "all_bullets": all_bullets,
+        "total_bullets": len(all_bullets),
+        "font_pt": chosen_pt,
+        "font": f_final,
+    }
 
 
 def create_cinema_slate_canvas(w: int = 3840, h: int = 2160) -> Image.Image:
@@ -822,52 +1490,25 @@ def render_course_outro_canvas_4k(spec: dict[str, Any], out_png: Path, project_d
     cat3 = spec.get("credits_cat_3_ru" if is_ru else "credits_cat_3") or ("ЛОКАЦИИ ПАЛМ-СПРИНГС" if is_ru else "FEATURED LANDMARKS")
 
     f_cat = load_apple_font("section_header", 46, text=cat1 + cat2 + cat3)
-    f_item = load_apple_font("body_bold", 44, text=str(spec.get("steed_credit", "")) + "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ")
+    cred = sanitize_and_cap_outro_credits(
+        spec,
+        is_ru=is_ru,
+        max_bullets=MAX_OUTRO_CREDIT_BULLETS,
+        max_width_px=rw - 148,
+        preferred_font_pt=46,
+    )
+    f_item = cred["font"]
 
-    def draw_wrapped(x: int, y: int, text: str, max_w: int = rw - 130, line_h: int = 54) -> int:
-        words = strip_unicode_emojis(text).split()
-        lines, cur = [], ""
-        for wd in words:
-            cand = f"{cur} {wd}".strip() if cur else wd
-            bb = f_item.getbbox(cand)
-            if bb[2] - bb[0] <= max_w:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = f"  {wd}"
-        if cur:
-            lines.append(cur)
-        for ln in lines:
-            draw.text((x, y), ln, font=f_item, fill=muted_silver)
-            y += line_h
-        return y
-
-    cur_y = div_y + 30
-    draw.text((rx0 + 56, cur_y), cat1, font=f_cat, fill=cinema_yellow)
-    cur_y += 58
-    cast_list = spec.get("cast_credits_ru" if (is_ru and spec.get("cast_credits_ru")) else "cast_credits", [])
-    for c in cast_list[:3]:
-        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {c}")
-    cur_y += 28
-
-    draw.text((rx0 + 56, cur_y), cat2, font=f_cat, fill=cinema_yellow)
-    cur_y += 58
-    if spec.get("steed_credit"):
-        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {spec.get('steed_credit')}")
-    custom_tech = spec.get("tech_credits_ru" if (is_ru and spec.get("tech_credits_ru")) else "tech_credits", [])
-    for tc in (custom_tech or [])[:2]:
-        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {tc}")
-    cur_y += 28
-
-    draw.text((rx0 + 56, cur_y), cat3, font=f_cat, fill=cinema_yellow)
-    cur_y += 58
-    fuel_val = spec.get("fuel_sponsors")
-    if isinstance(fuel_val, list):
-        for fv in fuel_val[:3]:
-            cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {fv}")
-    elif fuel_val:
-        cur_y = draw_wrapped(rx0 + 72, cur_y, f"• {fuel_val}")
+    cur_y = div_y + 34
+    for sec_title, bullets in ((cat1, cred["cast"]), (cat2, cred["tech"]), (cat3, cred["fuel"])):
+        if not bullets:
+            continue
+        draw.text((rx0 + 56, cur_y), sec_title, font=f_cat, fill=cinema_yellow)
+        cur_y += 60
+        for b_txt in bullets:
+            draw.text((rx0 + 72, cur_y), f"• {b_txt}", font=f_item, fill=muted_silver)
+            cur_y += 66
+        cur_y += 34
 
     tx0, ty0, tx1, ty1 = 130, 1920, 3690, 2060
     draw.rounded_rectangle([tx0, ty0, tx1, ty1], radius=10, fill=slate_panel)
@@ -895,7 +1536,12 @@ def render_course_outro_canvas_4k(spec: dict[str, Any], out_png: Path, project_d
     return out_png
 
 
-def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
+def render_intro_canvas_4k(
+    spec: dict[str, Any],
+    out_png: Path | None,
+    *,
+    return_layout_meta: bool = False,
+) -> Path | Image.Image | dict[str, Any]:
     """Render the split-stage 4K Opening Postcard Canvas."""
     w, h = 3840, 2160
     canvas = create_warm_parchment_canvas(w, h)
@@ -907,14 +1553,15 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     sx = int(2670 - sw / 2 + 18)
     sy = int(1025 - sh / 2 + 24)
 
-    shadow_mask = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    shadow_mask.paste(shadow_card_rot, (sx, sy), shadow_card_rot)
-    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(36))
-    canvas = Image.alpha_composite(canvas, shadow_mask)
+    spad = 96
+    shadow_patch = Image.new("RGBA", (sw + spad * 2, sh + spad * 2), (0, 0, 0, 0))
+    shadow_patch.paste(shadow_card_rot, (spad, spad), shadow_card_rot)
+    shadow_patch = shadow_patch.filter(ImageFilter.GaussianBlur(36))
+    canvas.alpha_composite(shadow_patch, (max(0, sx - spad), max(0, sy - spad)))
 
     draw = ImageDraw.Draw(canvas)
 
-    motto_text = strip_unicode_emojis(spec.get("studio_motto", "")).upper()
+    motto_text = sanitize_bookend_display_text(spec.get("studio_motto", "")).upper()
     f_stamp = load_apple_font("stamp_typewriter", 38)
 
     f_motto_size = 36
@@ -1001,8 +1648,17 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
             s_latlon = (36.7783, -119.4179)
             t_latlon = (34.0522, -118.2437)
     use_farthest = bool(spec.get("elevation_ft", 1000) < 1000)
+    custom_cache_dir = Path(spec["map_cache_dir"]) if spec.get("map_cache_dir") else None
+    allow_net = bool(spec.get("allow_network_fetch", True))
     basemap_img, projected_pts, start_px, summit_px = fetch_and_render_vintage_basemap(
-        pts, map_w, map_h, target_latlon=t_latlon, use_farthest=use_farthest, start_latlon=s_latlon
+        pts,
+        map_w,
+        map_h,
+        target_latlon=t_latlon,
+        use_farthest=use_farthest,
+        start_latlon=s_latlon,
+        cache_dir=custom_cache_dir,
+        allow_network_fetch=allow_net,
     )
 
     b_draw = ImageDraw.Draw(basemap_img)
@@ -1010,22 +1666,26 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
         b_draw.line(projected_pts, fill=(252, 249, 242, 240), width=12, joint="curve")
         b_draw.line(projected_pts, fill=COLOR_POSTMARK_CRIMSON, width=6, joint="curve")
 
+    pill_inset = 44  # Generous inset inside 15px double cartographic neatline
     spx, spy = int(start_px[0]), int(start_px[1])
     b_draw.ellipse([spx - 20, spy - 20, spx + 20, spy + 20], fill=COLOR_FOREST_GREEN, outline=(252, 249, 242, 255), width=4)
     b_draw.ellipse([spx - 7, spy - 7, spx + 7, spy + 7], fill=(252, 249, 242, 255))
     st_label = spec.get("start_label_ru", "СТАРТ: БОНАЙРЕ") if spec.get("lang") == "ru" else spec.get("start_label", "START: BONAIRE")
     st_label = strip_unicode_emojis(st_label)
-    pill_fs = 48
+    pill_fs = 46
     f_pill = load_apple_font("section_header", pill_fs, text=st_label)
     s_bbox = b_draw.textbbox((0, 0), st_label, font=f_pill)
-    while (s_bbox[2] - s_bbox[0] + 36) > (map_w - 48) and pill_fs > 26:
+    while (s_bbox[2] - s_bbox[0] + 36) > (map_w - pill_inset * 2) and pill_fs > 26:
         pill_fs -= 2
         f_pill = load_apple_font("section_header", pill_fs, text=st_label)
         s_bbox = b_draw.textbbox((0, 0), st_label, font=f_pill)
     sw_p = s_bbox[2] - s_bbox[0] + 36
     sh_p = s_bbox[3] - s_bbox[1] + 24
-    slx = max(24, min(map_w - sw_p - 24, spx - sw_p // 2))
-    sly = max(24, min(map_h - sh_p - 24, spy - 48 - sh_p))
+    slx = max(pill_inset, min(map_w - sw_p - pill_inset, spx - sw_p // 2))
+    pref_sly_above = spy - 34 - sh_p
+    sly = pref_sly_above if pref_sly_above >= pill_inset else min(map_h - sh_p - pill_inset, spy + 34)
+    if slx + sw_p > (map_w - 140) and sly < 148:
+        slx = max(pill_inset, min(slx, map_w - 146 - sw_p))
     b_draw.rounded_rectangle([slx, sly, slx + sw_p, sly + sh_p], radius=12, fill=COLOR_POLAROID_PAPER, outline=COLOR_POSTMARK_CRIMSON, width=3)
     b_draw.text((slx + 18 - s_bbox[0], sly + 12 - s_bbox[1]), st_label, font=f_pill, fill=COLOR_ESPRESSO_INK)
 
@@ -1033,18 +1693,27 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     b_draw.ellipse([sum_px[0] - 20, sum_px[1] - 20, sum_px[0] + 20, sum_px[1] + 20], fill=COLOR_POSTMARK_CRIMSON, outline=(252, 249, 242, 255), width=4)
     b_draw.ellipse([sum_px[0] - 7, sum_px[1] - 7, sum_px[0] + 7, sum_px[1] + 7], fill=(252, 249, 242, 255))
     sum_label = spec.get("turnaround_label_ru", "РАЗВОРОТ") if spec.get("lang") == "ru" else spec.get("turnaround_label", "TURNAROUND")
-    sum_label = strip_unicode_emojis(sum_label)
-    sum_fs = 48
+    sum_label = sanitize_bookend_display_text(sum_label) or ("РАЗВОРОТ" if spec.get("lang") == "ru" else "TURNAROUND")
+    sum_fs = 46
     f_pill_sum = load_apple_font("section_header", sum_fs, text=sum_label)
     sm_bbox = b_draw.textbbox((0, 0), sum_label, font=f_pill_sum)
-    while (sm_bbox[2] - sm_bbox[0] + 36) > (map_w - 48) and sum_fs > 26:
+    while (sm_bbox[2] - sm_bbox[0] + 36) > (map_w - pill_inset * 2) and sum_fs > 26:
         sum_fs -= 2
         f_pill_sum = load_apple_font("section_header", sum_fs, text=sum_label)
         sm_bbox = b_draw.textbbox((0, 0), sum_label, font=f_pill_sum)
     smw = sm_bbox[2] - sm_bbox[0] + 36
     smh = sm_bbox[3] - sm_bbox[1] + 24
-    smlx = max(24, min(map_w - smw - 24, sum_px[0] - smw // 2))
-    smly = max(24, min(map_h - smh - 24, sum_px[1] + 32))
+    smlx = max(pill_inset, min(map_w - smw - pill_inset, sum_px[0] - smw // 2))
+    place_above = (sum_px[1] + 34 + smh > map_h - pill_inset) or (sum_px[1] > int(map_h * 0.68))
+    smly = (sum_px[1] - 34 - smh) if place_above else (sum_px[1] + 34)
+    smly = max(pill_inset, min(map_h - smh - pill_inset, smly))
+    # Avoid colliding with START pill when start & turnaround pins sit nearby
+    if not (smlx + smw + 8 < slx or slx + sw_p + 8 < smlx or smly + smh + 8 < sly or sly + sh_p + 8 < smly):
+        alt_smly = (sum_px[1] + 34) if place_above else (sum_px[1] - 34 - smh)
+        if pill_inset <= alt_smly <= (map_h - smh - pill_inset):
+            smly = alt_smly
+    if smlx + smw > (map_w - 140) and smly < 148:
+        smlx = max(pill_inset, min(smlx, map_w - 146 - smw))
     b_draw.rounded_rectangle([smlx, smly, smlx + smw, smly + smh], radius=12, fill=COLOR_POLAROID_PAPER, outline=COLOR_POSTMARK_CRIMSON, width=3)
     b_draw.text((smlx + 18 - sm_bbox[0], smly + 12 - sm_bbox[1]), sum_label, font=f_pill_sum, fill=COLOR_ESPRESSO_INK)
 
@@ -1067,21 +1736,21 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     show_stats = bool(spec.get("show_workout_stats", True))
     custom_ticket = spec.get("ticket_line_ru" if spec.get("lang") == "ru" else ("ticket_line_es" if spec.get("lang") == "es" else "ticket_line"))
     if custom_ticket:
-        ticket_str = strip_unicode_emojis(str(custom_ticket)).upper()
+        ticket_str = round_inline_decimal_speeds(strip_unicode_emojis(str(custom_ticket))).upper()
     elif spec.get("lang") == "ru":
         dist_km = round(float(spec.get("distance_mi", 32.6)) * 1.60934, 1)
         ele_m = int(round(float(spec.get("elevation_ft", 640)) * 0.3048))
-        base_ru = f"ДАТА: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ'))}"
+        base_ru = f"ДАТА: {spec.get('date_str', '2026-11-10')}     •     {sanitize_bookend_display_text(spec.get('short_title', 'МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ'))}"
         ticket_str = f"{base_ru}     •     {dist_km} КМ  |  {ele_m} М ПОДЪЕМ" if show_stats else base_ru
     elif spec.get("lang") == "es":
         dist_km = round(float(spec.get("distance_mi", 32.6)) * 1.60934, 1)
         ele_m = int(round(float(spec.get("elevation_ft", 640)) * 0.3048))
-        base_es = f"FECHA: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'MALLORCA: RUTA Y RECUERDOS'))}"
+        base_es = f"FECHA: {spec.get('date_str', '2026-11-10')}     •     {sanitize_bookend_display_text(spec.get('short_title', 'MALLORCA: RUTA Y RECUERDOS'))}"
         ticket_str = f"{base_es}     •     {dist_km} KM  |  {ele_m} M DESNIVEL" if show_stats else base_es
     else:
         dist_val = f"{float(spec.get('distance_mi', 32.6)):.1f}"
         ele_val = f"{int(spec.get('elevation_ft', 640)):,}"
-        base_en = f"DATE: {spec.get('date_str', '2026-11-10')}     •     {strip_unicode_emojis(spec.get('short_title', 'MALLORCA RIDE & MEMORIES'))}"
+        base_en = f"DATE: {spec.get('date_str', '2026-11-10')}     •     {sanitize_bookend_display_text(spec.get('short_title', 'MALLORCA RIDE & MEMORIES'))}"
         ticket_str = f"{base_en}     •     {dist_val} MI  |  {ele_val} FT CLIMBING" if show_stats else base_en
 
     f_ticket = load_apple_font("stamp_typewriter", 46, text=ticket_str)
@@ -1091,13 +1760,32 @@ def render_intro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     ty_pos = ty0 + (ty1 - ty0 - (t_bbox[3] - t_bbox[1])) // 2 - 2
     draw.text((tx_pos, ty_pos), ticket_str, font=f_ticket, fill=COLOR_ESPRESSO_INK)
 
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_png)
-    return out_png
+    if out_png is not None:
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(out_png, "PNG", compress_level=1)
+    if return_layout_meta:
+        return {
+            "out_png": out_png,
+            "canvas": canvas if out_png is None else None,
+            "map_box": (map_box_x, map_box_y, map_box_x + map_w, map_box_y + map_h),
+            "map_w": map_w,
+            "map_h": map_h,
+            "pill_inset_px": pill_inset,
+            "start_px": (spx, spy),
+            "summit_px": sum_px,
+            "start_pill_box": (slx, sly, slx + sw_p, sly + sh_p),
+            "summit_pill_box": (smlx, smly, smlx + smw, smly + smh),
+        }
+    return out_png if out_png is not None else canvas
 
 
-def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
-    """Render the 4K Closing Bookend Canvas with Warm Mediterranean Parchment and localized credits."""
+def render_outro_canvas_4k(
+    spec: dict[str, Any],
+    out_png: Path | None,
+    *,
+    return_layout_meta: bool = False,
+) -> Path | Image.Image | dict[str, Any]:
+    """Render the 4K Closing Bookend Canvas with Warm Mediterranean Parchment and `<= 6` single-line `44–50pt` mobile credits."""
     w, h = 3840, 2160
     canvas = create_warm_parchment_canvas(w, h)
 
@@ -1108,10 +1796,11 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     sx = int(1075 - sw / 2 + 18)
     sy = int(1030 - sh / 2 + 24)
 
-    shadow_mask = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    shadow_mask.paste(shadow_card_rot, (sx, sy), shadow_card_rot)
-    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(36))
-    canvas = Image.alpha_composite(canvas, shadow_mask)
+    spad = 96
+    shadow_patch = Image.new("RGBA", (sw + spad * 2, sh + spad * 2), (0, 0, 0, 0))
+    shadow_patch.paste(shadow_card_rot, (spad, spad), shadow_card_rot)
+    shadow_patch = shadow_patch.filter(ImageFilter.GaussianBlur(36))
+    canvas.alpha_composite(shadow_patch, (max(0, sx - spad), max(0, sy - spad)))
 
     draw = ImageDraw.Draw(canvas)
 
@@ -1158,65 +1847,35 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     steed_title = "ТЕХНИКА И ТЕЛЕМЕТРИЯ" if is_ru else ("EQUIPO Y MEMORIAS" if is_es else "MACHINERY & TELEMETRY")
     fuel_title = "ПИТАНИЕ И ЭНЕРГИЯ" if is_ru else ("MESA Y GASTRONOMÍA" if is_es else "FUEL & CATERING")
 
-    f_cat = load_apple_font("section_header", 52, text=cast_title + steed_title + fuel_title)
-    f_item = load_apple_font("body_bold", 50, text=str(spec.get("steed_credit", "")) + (spec.get("cast_credits", [""])[0] if spec.get("cast_credits") else ""))
-
-    def draw_wrapped_line(x: int, y: int, text: str, font: Any, fill: tuple[int, int, int, int], max_w: int = rw - 130, line_h: int = 58) -> int:
-        words = strip_unicode_emojis(text).split()
-        lines = []
-        cur = ""
-        for wd in words:
-            cand = f"{cur} {wd}".strip() if cur else wd
-            bb = font.getbbox(cand)
-            if bb[2] - bb[0] <= max_w:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = f"  {wd}"
-        if cur:
-            lines.append(cur)
-        for ln in lines:
-            draw.text((x, y), ln, font=font, fill=fill)
-            y += line_h
-        return y
-
-    cur_y = div_y + 36
-    draw.text((rx0 + 56, cur_y), cast_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
-    cur_y += 62
-    cast_list = spec.get(
-        "cast_credits_ru" if (is_ru and spec.get("cast_credits_ru")) else ("cast_credits_es" if (is_es and spec.get("cast_credits_es")) else "cast_credits"),
-        [],
+    f_cat = load_apple_font("section_header", 50, text=cast_title + steed_title + fuel_title)
+    cred = sanitize_and_cap_outro_credits(
+        spec,
+        is_ru=is_ru,
+        is_es=is_es,
+        max_bullets=MAX_OUTRO_CREDIT_BULLETS,
+        max_width_px=rw - 152,
+        preferred_font_pt=48,
     )
-    for c in cast_list[:4]:
-        cur_y = draw_wrapped_line(rx0 + 76, cur_y, f"• {c}", f_item, COLOR_ESPRESSO_INK, line_h=58)
-    cur_y += 32
+    f_item = cred["font"]
 
-    draw.text((rx0 + 56, cur_y), steed_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
-    cur_y += 62
-    steed_str = f"• {spec.get('steed_credit')}"
-    cur_y = draw_wrapped_line(rx0 + 76, cur_y, steed_str, f_item, COLOR_ESPRESSO_INK, line_h=58)
-    custom_tech = spec.get(
-        "tech_credits_ru" if (is_ru and spec.get("tech_credits_ru")) else ("tech_credits_es" if (is_es and spec.get("tech_credits_es")) else "tech_credits")
-    )
-    if isinstance(custom_tech, list) and custom_tech:
-        for tc in custom_tech[:3]:
-            cur_y = draw_wrapped_line(rx0 + 76, cur_y, f"• {tc}", f_item, COLOR_ESPRESSO_INK, line_h=58)
-    else:
-        tech_line1 = (
-            "• Очки BleeqUP Ranger AI (100% живые повороты головы) • iPhone 15 Pro"
-            if is_ru
-            else "• BleeqUP Ranger AI Glasses (100% Organic Head-Turns) • iPhone 15 Pro"
-        )
-        garmin_unit = spec.get("garmin_model", "Garmin Edge 1040")
-        tech_line2 = f"• {garmin_unit} • my_digital_brain.md • AGVS Engine v3.0"
-        cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line1, f_item, COLOR_ESPRESSO_INK, line_h=58)
-        cur_y = draw_wrapped_line(rx0 + 76, cur_y, tech_line2, f_item, COLOR_ESPRESSO_INK, line_h=58)
-    cur_y += 32
-
-    draw.text((rx0 + 56, cur_y), fuel_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
-    cur_y += 62
-    cur_y = draw_wrapped_line(rx0 + 76, cur_y, f"• {spec.get('fuel_sponsors')}", f_item, COLOR_ESPRESSO_INK, line_h=58)
+    bullet_boxes: list[tuple[int, int, int, int]] = []
+    cur_y = div_y + 38
+    for sec_title, sec_bullets in (
+        (cast_title, cred["cast"]),
+        (steed_title, cred["tech"]),
+        (fuel_title, cred["fuel"]),
+    ):
+        if not sec_bullets:
+            continue
+        draw.text((rx0 + 56, cur_y), sec_title, font=f_cat, fill=COLOR_POSTMARK_CRIMSON)
+        cur_y += 64
+        for b_txt in sec_bullets:
+            line_str = f"• {b_txt}"
+            bb = draw.textbbox((rx0 + 76, cur_y), line_str, font=f_item)
+            draw.text((rx0 + 76, cur_y), line_str, font=f_item, fill=COLOR_ESPRESSO_INK)
+            bullet_boxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
+            cur_y += 68
+        cur_y += 40
 
     tx0, ty0 = 130, 1920
     tx1, ty1 = 3690, 2060
@@ -1248,9 +1907,22 @@ def render_outro_canvas_4k(spec: dict[str, Any], out_png: Path) -> Path:
     tw2 = fb2[2] - fb2[0]
     draw.text((tx0 + (tx1 - tx0 - tw2) // 2, ty0 + 78), foot_line2, font=f_strip, fill=COLOR_POSTMARK_CRIMSON)
 
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_png)
-    return out_png
+    if out_png is not None:
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(out_png, "PNG", compress_level=1)
+    if return_layout_meta:
+        return {
+            "out_png": out_png,
+            "bullets": cred["all_bullets"],
+            "total_bullets": cred["total_bullets"],
+            "font_pt": cred["font_pt"],
+            "cast": cred["cast"],
+            "tech": cred["tech"],
+            "fuel": cred["fuel"],
+            "bullet_boxes": bullet_boxes,
+            "receipt_box": (rx0, ry0, rx1, ry1),
+        }
+    return out_png if out_png is not None else canvas
 
 
 def render_polaroid_border_png(
@@ -1269,26 +1941,150 @@ def render_polaroid_border_png(
     """Create a warm Polaroid paper frame with transparent center for video."""
     img = Image.new("RGBA", (width, height), COLOR_POLAROID_PAPER)
     d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, width - 1, height - 1], outline=COLOR_POLAROID_BORDER, width=2)
+    scale = min(1.0, width / 1664.0)
+    border_w = max(1, int(round(2 * scale)))
+    d.rectangle([0, 0, width - 1, height - 1], outline=COLOR_POLAROID_BORDER, width=border_w)
     d.rectangle([margin_side, margin_top, margin_side + video_w, margin_top + video_h], fill=(0, 0, 0, 0))
 
     if script_text:
         clean_script = strip_unicode_emojis(script_text)
-        f_script = load_apple_font("postcard_script", 52, text=clean_script)
+        script_pt = max(12, int(round(52 * scale)))
+        f_script = load_apple_font("postcard_script", script_pt, text=clean_script)
         bbox = d.textbbox((0, 0), clean_script, font=f_script)
         th = bbox[3] - bbox[1]
-        tx = margin_side + 40
-        ty = height - margin_bottom + (margin_bottom - th) // 2 - 6
+        tx = margin_side + max(8, int(round(40 * scale)))
+        ty = height - margin_bottom + (margin_bottom - th) // 2 - max(1, int(round(6 * scale)))
         d.text((tx, ty), clean_script, font=f_script, fill=COLOR_ESPRESSO_INK)
 
-    cx = width - margin_side - 84
-    cy = height - margin_bottom // 2
-    draw_postmark_watermark(d, cx, cy, line1=postmark_line1, line2=postmark_line2)
+    if scale >= 0.65:
+        cx = width - margin_side - 84
+        cy = height - margin_bottom // 2
+        draw_postmark_watermark(d, cx, cy, line1=postmark_line1, line2=postmark_line2)
 
     if out_png:
         out_png.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out_png)
+        img.save(out_png, "PNG", compress_level=1)
     return out_png
+
+
+def _probe_video_duration_s(clip_path: Path) -> float:
+    """Probe real video stream duration in seconds (returns 0.0 on failure)."""
+    ffprobe_bin = find_binary("ffprobe") or "ffprobe"
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=duration:format=duration",
+                "-of",
+                "json",
+                str(clip_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode != 0:
+            return 0.0
+        payload = json.loads(res.stdout or "{}")
+        for stream in payload.get("streams") or []:
+            d = stream.get("duration")
+            if d not in (None, "", "N/A"):
+                val = float(d)
+                if val > 0:
+                    return val
+        fmt_d = (payload.get("format") or {}).get("duration")
+        if fmt_d not in (None, "", "N/A"):
+            val = float(fmt_d)
+            if val > 0:
+                return val
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def measure_bookend_polaroid_motion(
+    mp4_path: Path,
+    *,
+    kind: str = "intro",
+    sample_times_s: tuple[float, float] | None = None,
+) -> float:
+    """
+    Measure frame-to-frame RGB pixel difference (`mean |frame_b - frame_a|`) inside the bookend's
+    Polaroid video window across two timestamps, verifying live moving video (NEVER a frozen still!).
+    """
+    mp4_path = Path(mp4_path)
+    if not mp4_path.exists():
+        raise FileNotFoundError(f"Bookend MP4 not found: {mp4_path}")
+
+    ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+    dur = _probe_video_duration_s(mp4_path)
+    if sample_times_s is None:
+        t0 = min(0.20, max(0.03, dur * 0.12)) if dur > 0 else 0.15
+        t1 = min(max(t0 + 0.18, dur * 0.72), max(t0 + 0.18, dur - 0.12)) if dur > 0 else 1.25
+    else:
+        t0, t1 = float(sample_times_s[0]), float(sample_times_s[1])
+
+    # 4K interior Polaroid window coordinates (inset well inside tilted white Polaroid frame)
+    if str(kind).lower() == "outro":
+        ref_box = (360, 630, 1790, 1400)
+    else:
+        ref_box = (1860, 570, 3470, 1450)
+
+    with tempfile.TemporaryDirectory(prefix="agvs_bookend_motion_") as td:
+        td_path = Path(td)
+        dt = max(0.05, t1 - t0)
+        pattern = str(td_path / "f_%02d.bmp")
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{max(0.0, t0):.3f}",
+                "-t",
+                f"{dt + 0.08:.3f}",
+                "-i",
+                str(mp4_path),
+                "-vf",
+                f"select='eq(n\\,0)+gte(t\\,{dt - 0.015:.3f})'",
+                "-fps_mode",
+                "vfr",
+                "-frames:v",
+                "2",
+                pattern,
+                "-loglevel",
+                "error",
+            ],
+            check=True,
+        )
+        frames = sorted(td_path.glob("f_*.bmp"))
+        if len(frames) < 2:
+            f0 = td_path / "f_01.bmp"
+            f1 = td_path / "f_02.bmp"
+            for ts, dst in ((t0, f0), (t1, f1)):
+                subprocess.run(
+                    [ffmpeg_bin, "-y", "-ss", f"{max(0.0, ts):.3f}", "-i", str(mp4_path), "-frames:v", "1", str(dst), "-loglevel", "error"],
+                    check=True,
+                )
+            frames = [f0, f1]
+        with Image.open(frames[0]) as im0, Image.open(frames[-1]) as im1:
+            rgb0 = im0.convert("RGB")
+            rgb1 = im1.convert("RGB")
+            fw, fh = rgb0.size
+            sx, sy = fw / 3840.0, fh / 2160.0
+            crop_box = (
+                max(0, int(round(ref_box[0] * sx))),
+                max(0, int(round(ref_box[1] * sy))),
+                min(fw, max(1, int(round(ref_box[2] * sx)))),
+                min(fh, max(1, int(round(ref_box[3] * sy)))),
+            )
+            diff = ImageChops.difference(rgb0.crop(crop_box), rgb1.crop(crop_box))
+            means = ImageStat.Stat(diff).mean
+            return round(float(sum(means) / max(1, len(means))), 4)
 
 
 def _composite_bookend_mp4(
@@ -1309,14 +2105,34 @@ def _composite_bookend_mp4(
     postmark_line2: str = "AGVS '26",
     clip_rotation_deg: float = 0.0,
 ) -> Path:
+    static_exts = {".jpg", ".jpeg", ".png", ".heic", ".webp", ".bmp", ".tif", ".tiff"}
+    if Path(clip_path).suffix.lower() in static_exts:
+        raise ValueError(
+            f"Bookend Polaroid window requires a live moving video clip, got static image: {clip_path}"
+        )
+
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
 
-    margin_top = 32
-    margin_side = 32
-    margin_bottom = 140
-    pw = vw + margin_side * 2
-    ph = vh + margin_top + margin_bottom
+    with Image.open(canvas_png) as c_im:
+        canvas_w, canvas_h = c_im.size
+    sx = canvas_w / 3840.0
+    sy = canvas_h / 2160.0
+    if canvas_w == 3840 and canvas_h == 2160:
+        eff_vw, eff_vh = vw, vh
+        margin_top, margin_side, margin_bottom = 32, 32, 140
+        eff_cx, eff_cy = center_xy
+    else:
+        eff_vw = max(32, int(round(vw * sx)) & ~1)
+        eff_vh = max(24, int(round(vh * sy)) & ~1)
+        margin_top = max(4, int(round(32 * sy)))
+        margin_side = max(4, int(round(32 * sx)))
+        margin_bottom = max(16, int(round(140 * sy)))
+        eff_cx = int(round(center_xy[0] * sx))
+        eff_cy = int(round(center_xy[1] * sy))
+
+    pw = eff_vw + margin_side * 2
+    ph = eff_vh + margin_top + margin_bottom
 
     is_ru = "_RU" in out_mp4.name or "_ru" in out_mp4.name
     border_png = out_mp4.parent / (f"{border_stem}_ru.png" if is_ru else f"{border_stem}.png")
@@ -1324,8 +2140,8 @@ def _composite_bookend_mp4(
     render_polaroid_border_png(
         width=pw,
         height=ph,
-        video_w=vw,
-        video_h=vh,
+        video_w=eff_vw,
+        video_h=eff_vh,
         margin_top=margin_top,
         margin_side=margin_side,
         margin_bottom=margin_bottom,
@@ -1335,36 +2151,81 @@ def _composite_bookend_mp4(
         postmark_line2=postmark_line2,
     )
 
-    pos_x = int(center_xy[0] - pw / 2)
-    pos_y = int(center_xy[1] - ph / 2)
+    pos_x = int(eff_cx - pw / 2)
+    pos_y = int(eff_cy - ph / 2)
+
+    # Ensure Polaroid video never hits clip EOF early (which caused FFmpeg overlay eof_action=repeat freezes!)
+    eff_dur = max(0.2, float(duration_s))
+    clip_dur = _probe_video_duration_s(clip_path)
+    eff_start = max(0.0, float(clip_start_s or 0.0))
+    loop_clip = False
+    if clip_dur > 0.0:
+        if clip_dur >= eff_dur + 0.08:
+            if eff_start + eff_dur > clip_dur - 0.05:
+                eff_start = max(0.0, clip_dur - eff_dur - 0.05)
+        else:
+            eff_start = 0.0
+            loop_clip = True
+
+    pre_ss = 0.0 if loop_clip else max(0.0, eff_start - 2.0)
+    post_ss = 0.0 if loop_clip else max(0.0, eff_start - pre_ss)
 
     rot_norm = float(clip_rotation_deg or 0.0) % 360.0
     rot_filter = "hflip,vflip," if abs(rot_norm - 180.0) < 1.0 else (
         f"rotate={rot_norm}*PI/180:fillcolor=black," if abs(rot_norm) > 0.05 and abs(rot_norm - 360.0) > 0.05 else ""
     )
     filtergraph = (
-        f"[1:v]trim=start=0:duration={duration_s},setpts=PTS-STARTPTS,"
-        f"{rot_filter}scale={vw}:{vh}:force_original_aspect_ratio=increase,crop={vw}:{vh},"
+        f"[1:v]trim=start={post_ss:.3f}:duration={eff_dur:.3f},setpts=PTS-STARTPTS,fps=30,"
+        f"{rot_filter}scale={eff_vw}:{eff_vh}:force_original_aspect_ratio=increase,crop={eff_vw}:{eff_vh},"
         f"pad={pw}:{ph}:{margin_side}:{margin_top}:color=0x00000000[v_padded];"
-        f"[v_padded][2:v]overlay=0:0:format=auto[card];"
+        f"[v_padded][2:v]overlay=0:0:shortest=1:format=auto[card];"
         f"[card]rotate={tilt_deg}*PI/180:c=none:ow=rotw({tilt_deg}*PI/180):oh=roth({tilt_deg}*PI/180):bilinear=1[card_rot];"
-        f"[0:v][card_rot]overlay={pos_x}:{pos_y}:format=auto[v_out];"
-        f"anullsrc=r=48000:cl=stereo:d={duration_s}[a_out]"
+        f"[0:v][card_rot]overlay={pos_x}:{pos_y}:shortest=1:format=auto[v_out];"
+        f"anullsrc=r=48000:cl=stereo:d={eff_dur:.3f}[a_out]"
     )
 
+    clip_in_args = (
+        ["-fflags", "+genpts", "-stream_loop", "-1", "-t", f"{eff_dur + 0.25:.3f}", "-i", str(clip_path)]
+        if loop_clip
+        else ["-ss", f"{pre_ss:.3f}", "-t", f"{post_ss + eff_dur + 0.35:.3f}", "-i", str(clip_path)]
+    )
     base_inputs = [
-        ffmpeg_bin, "-y",
-        "-loop", "1", "-t", str(duration_s), "-i", str(canvas_png),
-        "-ss", str(clip_start_s), "-t", str(duration_s), "-i", str(clip_path),
-        "-i", str(border_png),
-        "-filter_complex", filtergraph,
-        "-map", "[v_out]",
-        "-map", "[a_out]",
+        ffmpeg_bin,
+        "-y",
+        "-framerate",
+        "30",
+        "-loop",
+        "1",
+        "-t",
+        f"{eff_dur:.3f}",
+        "-i",
+        str(canvas_png),
+        *clip_in_args,
+        "-framerate",
+        "30",
+        "-loop",
+        "1",
+        "-t",
+        f"{eff_dur:.3f}",
+        "-i",
+        str(border_png),
+        "-filter_complex",
+        filtergraph,
+        "-map",
+        "[v_out]",
+        "-map",
+        "[a_out]",
+        "-r",
+        "30",
     ]
-    cmd = [*base_inputs, "-c:v", "h264_videotoolbox", "-b:v", "38M", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out_mp4)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    use_vt = canvas_w >= 1280
+    if use_vt:
+        cmd = [*base_inputs, "-c:v", "h264_videotoolbox", "-b:v", "38M", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out_mp4)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    else:
+        res = subprocess.CompletedProcess(args=[], returncode=1)
     if res.returncode != 0:
-        cmd_fallback = [*base_inputs, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out_mp4)]
+        cmd_fallback = [*base_inputs, "-c:v", "libx264", "-preset", "ultrafast" if not use_vt else "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out_mp4)]
         res = subprocess.run(cmd_fallback, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg bookend compositing failed: {res.stderr[-400:]}")
@@ -1407,7 +2268,7 @@ def composite_outro_bookend_mp4(
     canvas_png: Path,
     last_clip_path: Path,
     out_mp4: Path,
-    duration_s: float = 4.5,
+    duration_s: float = DEFAULT_OUTRO_DURATION_S,
     clip_start_s: float = 0.0,
     spec: dict[str, Any] | None = None,
 ) -> Path:
@@ -1541,18 +2402,33 @@ def generate_project_bookends(
         render_intro_canvas_4k(spec, intro_canvas)
         render_outro_canvas_4k(spec, outro_canvas)
 
+    is_mallorca_proj = _is_mallorca_locality(spec, project_name=project_dir.name)
     spec_ru = dict(spec)
     spec_ru["lang"] = "ru"
-    spec_ru["place_name"] = spec.get("place_name_ru", "МАЙОРКА")
-    spec_ru["route_subtitle"] = spec.get("route_subtitle_ru", "БОНАЙРЕ  ➔  ЗАЛИВ ПОЙЕНСА И АЛЬКУДИЯ")
+    spec_ru["place_name"] = spec.get("place_name_ru") or ("МАЙОРКА" if is_mallorca_proj else spec.get("place_name", ""))
+    spec_ru["route_subtitle"] = spec.get("route_subtitle_ru") or (
+        "БОНАЙРЕ  ➔  ЗАЛИВ ПОЙЕНСА И АЛЬКУДИЯ" if is_mallorca_proj else spec.get("route_subtitle", "")
+    )
     spec_ru["studio_motto"] = spec.get("studio_motto_ru", "ДИСЦИПЛИНА · ДАННЫЕ · БЛАГОДАРНОСТЬ")
-    spec_ru["short_title"] = spec.get("short_title_ru", "МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ")
-    spec_ru["cast_credits"] = spec.get("cast_credits_ru", [
-        "Нина Комлик — Главный вдохновитель и спутница",
-        "Друзья на Майорке — Островная команда",
-    ])
-    spec_ru["steed_credit"] = spec.get("steed_credit_ru", "Trek Madone 7 (Сборка на раме с Craigslist 2016 · На острове с июня 2022)")
-    spec_ru["fuel_sponsors"] = spec.get("fuel_sponsors_ru", "Майоркинский эспрессо и средиземноморское солнце")
+    spec_ru["short_title"] = spec.get("short_title_ru") or (
+        "МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ" if is_mallorca_proj else spec.get("short_title", "AGVS 4K")
+    )
+    spec_ru["cast_credits"] = spec.get("cast_credits_ru") or (
+        [
+            "Нина Комлик — Главный вдохновитель и спутница",
+            "Друзья на Майорке — Островная команда",
+        ]
+        if is_mallorca_proj
+        else spec.get("cast_credits", ["Нина Комлик — Главный вдохновитель и спутница"])
+    )
+    spec_ru["steed_credit"] = spec.get("steed_credit_ru") or (
+        "Trek Madone 7 (Сборка на раме с Craigslist 2016 · На острове с июня 2022)"
+        if is_mallorca_proj
+        else spec.get("steed_credit", "2021 Trek Émonda SLR 9 Di2")
+    )
+    default_fuel_ru = _MALLORCA_DEFAULT_FUEL_RU if is_mallorca_proj else ""
+    spec_ru["fuel_sponsors"] = spec.get("fuel_sponsors_ru") if spec.get("fuel_sponsors_ru") is not None else default_fuel_ru
+    spec_ru["fuel_sponsors_ru"] = spec_ru["fuel_sponsors"]
 
     intro_canvas_ru = out_dir / "bookend_intro_canvas_4K_RU.png"
     outro_canvas_ru = out_dir / "bookend_outro_canvas_4K_RU.png"
@@ -1566,15 +2442,18 @@ def generate_project_bookends(
     raw_dir = _resolve_project_raw_dir(project_dir)
     intro_clip, outro_clip = _select_bookend_video_clips(project_dir, raw_dir, spec, first_clip=first_clip, last_clip=last_clip)
 
+    intro_dur_s = float(spec.get("intro_duration_s", DEFAULT_INTRO_DURATION_S))
+    outro_dur_s = max(DEFAULT_OUTRO_DURATION_S, float(spec.get("outro_duration_s", DEFAULT_OUTRO_DURATION_S)))
+
     intro_mp4 = out_dir / "bookend_intro_4K.mp4"
     outro_mp4 = out_dir / "bookend_outro_4K.mp4"
-    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec)
-    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec)
+    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=intro_dur_s, clip_start_s=0.0, spec=spec)
+    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=outro_dur_s, clip_start_s=2.0, spec=spec)
 
     intro_mp4_ru = out_dir / "bookend_intro_4K_RU.mp4"
     outro_mp4_ru = out_dir / "bookend_outro_4K_RU.mp4"
-    composite_intro_bookend_mp4(intro_canvas_ru, intro_clip, intro_mp4_ru, duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec_ru)
-    composite_outro_bookend_mp4(outro_canvas_ru, outro_clip, outro_mp4_ru, duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec_ru)
+    composite_intro_bookend_mp4(intro_canvas_ru, intro_clip, intro_mp4_ru, duration_s=intro_dur_s, clip_start_s=0.0, spec=spec_ru)
+    composite_outro_bookend_mp4(outro_canvas_ru, outro_clip, outro_mp4_ru, duration_s=outro_dur_s, clip_start_s=2.0, spec=spec_ru)
 
     if any(k.endswith("_es") for k in spec.keys()):
         spec_es = dict(spec)
@@ -1596,9 +2475,10 @@ def generate_project_bookends(
         else:
             render_intro_canvas_4k(spec_es, intro_canvas_es)
             render_outro_canvas_4k(spec_es, outro_canvas_es)
-        composite_intro_bookend_mp4(intro_canvas_es, intro_clip, out_dir / "bookend_intro_4K_ES.mp4", duration_s=float(spec.get("intro_duration_s", 3.5)), clip_start_s=0.0, spec=spec_es)
-        composite_outro_bookend_mp4(outro_canvas_es, outro_clip, out_dir / "bookend_outro_canvas_4K_ES.mp4", duration_s=float(spec.get("outro_duration_s", 4.5)), clip_start_s=2.0, spec=spec_es)
+        composite_intro_bookend_mp4(intro_canvas_es, intro_clip, out_dir / "bookend_intro_4K_ES.mp4", duration_s=intro_dur_s, clip_start_s=0.0, spec=spec_es)
+        composite_outro_bookend_mp4(outro_canvas_es, outro_clip, out_dir / "bookend_outro_4K_ES.mp4", duration_s=outro_dur_s, clip_start_s=2.0, spec=spec_es)
 
+    (out_dir / ".bookends_hash").write_text(compute_bookends_cache_hash(spec), encoding="utf-8")
     return intro_mp4, outro_mp4
 
 

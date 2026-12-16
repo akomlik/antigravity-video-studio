@@ -67,7 +67,7 @@ def test_auto_speech_pagination_primary_translation_and_emoji_ban(tmp_path: Path
     assert pages[0]["start_s"] == pytest.approx(10.0, abs=0.01)
     assert pages[1]["start_s"] == pytest.approx(10.0 + pages[0]["dur_s"], abs=0.02)
 
-    # 3. Bilingual card: Primary translation is rendered ABOVE dimmer spoken original
+    # 3. Bilingual card (QA #05 v3.2): Line 1 (60pt Crimson spoken original) is rendered ABOVE Line 2 (76pt Espresso Bold translation)
     bi_png = tmp_path / "bilingual_card.png"
     layout_meta = render_translation_subtitle_card(
         spoken_text="¡Hola amigos, buen viaje!",
@@ -77,8 +77,9 @@ def test_auto_speech_pagination_primary_translation_and_emoji_ban(tmp_path: Path
         target_lang="en",
         return_layout_meta=True,
     )
-    assert layout_meta["translation_y"] < layout_meta["spoken_y"]
-    assert layout_meta["translation_font_pt"] > layout_meta["spoken_font_pt"]
+    assert layout_meta["spoken_y"] < layout_meta["translation_y"]
+    assert layout_meta["spoken_font_pt"] == 60
+    assert layout_meta["translation_font_pt"] == 76
 
     # 4. Localized RU metric corner map header & Google AI Ultra bookend credits
     pts = [

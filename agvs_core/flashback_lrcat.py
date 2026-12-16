@@ -748,7 +748,7 @@ def index_lrcat(lrcat_path: Path, out_json: Path) -> dict[str, Any]:
 
 
 def fetch_clip(video_id: str, start_sec: float, end_sec: float, out_dir: Path, label: str = "broll") -> Path:
-    """Surgically downloads a specific timestamp window from a YouTube archival video via yt-dlp."""
+    """Surgically downloads a frame-accurate, IDR-keyframe-clean timestamp window from a YouTube archival video."""
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"YT_{video_id}_{label}_{int(start_sec)}s_{int(end_sec)}s"
     out_template = str(out_dir / f"{stem}.%(ext)s")
@@ -770,8 +770,45 @@ def fetch_clip(video_id: str, start_sec: float, end_sec: float, out_dir: Path, l
         url,
     ]
     subprocess.run(cmd, check=True)
+    out_mp4 = out_dir / f"{stem}.mp4"
+    ffmpeg_bin = find_binary("ffmpeg", required=False)
+    if out_mp4.exists() and ffmpeg_bin:
+        chk = subprocess.run(
+            [ffmpeg_bin, "-v", "error", "-i", str(out_mp4), "-t", "3.0", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.stderr.strip():
+            clean_tmp = out_mp4.with_suffix(".idr_clean.mp4")
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(out_mp4),
+                    "-vf",
+                    "setpts=PTS-STARTPTS,format=yuv420p",
+                    "-af",
+                    "asetpts=PTS-STARTPTS",
+                    "-c:v",
+                    "h264_videotoolbox",
+                    "-b:v",
+                    "25M",
+                    "-g",
+                    "30",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    str(clean_tmp),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            clean_tmp.replace(out_mp4)
     print(f"Downloaded archival B-roll slice from {url} ({section_arg}) -> {out_dir}")
-    return out_dir / f"{stem}.mp4"
+    return out_mp4
 
 
 def relink_json_file(file_path: Path, old_prefix: str, new_prefix: str) -> bool:
