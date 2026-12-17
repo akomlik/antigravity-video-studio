@@ -2184,6 +2184,62 @@ def generate_srt_subtitles(proj_dir: Path, vo_cues: list[dict[str, Any]], live_s
             (proj_dir / "captions.en_US.srt").write_text(srt_text, encoding="utf-8")
 
 
+def _convert_heic_master_to_scratch_jpeg(
+    stem: str,
+    *,
+    search_dirs: Sequence[Path],
+    overlays_dir: Path,
+) -> Path | None:
+    """
+    Locate a case-insensitive `<stem>.HEIC` master across `search_dirs` and convert it once via `/usr/bin/sips`
+    into `overlays_dir / '<stem>.jpg'` so `.HEIC`-only folders (after Stage A duplicate-JPEG cleanup) build cleanly.
+    """
+    target_low = f"{stem.lower()}.heic"
+    heic_master: Path | None = None
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        direct = d / f"{stem}.HEIC"
+        direct_low = d / f"{stem}.heic"
+        if direct.exists():
+            heic_master = direct
+            break
+        if direct_low.exists():
+            heic_master = direct_low
+            break
+        for entry in d.iterdir():
+            if entry.name.lower() == target_low and entry.is_file():
+                heic_master = entry
+                break
+        if heic_master is not None:
+            break
+
+    if heic_master is None:
+        return None
+
+    overlays_dir.mkdir(parents=True, exist_ok=True)
+    out_jpg = overlays_dir / f"{stem}.jpg"
+    if not out_jpg.exists() or out_jpg.stat().st_size == 0:
+        subprocess.run(
+            [
+                "/usr/bin/sips",
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                "95",
+                str(heic_master),
+                "--out",
+                str(out_jpg),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return out_jpg
+
+
 def resolve_cut_media_path(
     src: str,
     *,
@@ -2191,7 +2247,18 @@ def resolve_cut_media_path(
     overlays_dir: Path,
     raw_dir: Path,
 ) -> Path:
-    """Resolves a cut source filename across generated AI restore assets, overlays, raw media, and archival folders."""
+    """Resolves a cut source filename across generated AI restore assets, overlays, raw media, archival folders, and `.HEIC` masters."""
+    src_p = Path(src)
+    ext_low = src_p.suffix.lower()
+    if ext_low == ".heic":
+        converted = _convert_heic_master_to_scratch_jpeg(
+            src_p.stem,
+            search_dirs=(raw_dir, raw_dir / "archival", proj_dir, proj_dir / "archival"),
+            overlays_dir=overlays_dir,
+        )
+        if converted is not None:
+            return converted
+
     candidates = (
         overlays_dir / src,
         proj_dir / "overlays" / src,
@@ -2205,6 +2272,16 @@ def resolve_cut_media_path(
     for cand in candidates:
         if cand.exists():
             return cand
+
+    if ext_low in (".jpg", ".jpeg"):
+        converted = _convert_heic_master_to_scratch_jpeg(
+            src_p.stem,
+            search_dirs=(raw_dir, raw_dir / "archival", proj_dir, proj_dir / "archival"),
+            overlays_dir=overlays_dir,
+        )
+        if converted is not None:
+            return converted
+
     return raw_dir / src
 
 
@@ -4593,8 +4670,16 @@ def build_project_timeline(
             and intro_mp4.stat().st_size > 100_000 and outro_mp4.stat().st_size > 100_000
         )
         if not all_valid:
-            first_c = raw_dir / bookends_cfg["first_clip"] if bookends_cfg.get("first_clip") else None
-            last_c = raw_dir / bookends_cfg["last_clip"] if bookends_cfg.get("last_clip") else None
+            first_c = (
+                resolve_cut_media_path(str(bookends_cfg["first_clip"]), proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
+                if bookends_cfg.get("first_clip")
+                else None
+            )
+            last_c = (
+                resolve_cut_media_path(str(bookends_cfg["last_clip"]), proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
+                if bookends_cfg.get("last_clip")
+                else None
+            )
             generate_project_bookends(proj_dir, overlays_dir, first_clip=first_c, last_clip=last_c)
             bookends_hash_file.write_text(bookends_hash, encoding="utf-8")
 

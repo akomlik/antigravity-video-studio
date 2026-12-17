@@ -3533,6 +3533,29 @@ def render_declarative_overlays(
                     cand_paths.extend([raw_dir / src_rel, raw_dir / "archival" / src_rel])
                 cand_paths.extend([overlays_dir.parent / src_rel, overlays_dir / src_rel, Path(src_rel).expanduser()])
                 src_img_p = next((p for p in cand_paths if src_rel and p.exists()), None)
+                if src_img_p is None and src_rel and raw_dir and Path(src_rel).suffix.lower() in (".jpg", ".jpeg", ".heic"):
+                    stem = Path(src_rel).stem
+                    heic_cand = next(
+                        (
+                            entry
+                            for d in (raw_dir, raw_dir / "archival")
+                            if d.is_dir()
+                            for entry in d.iterdir()
+                            if entry.is_file() and entry.name.lower() == f"{stem.lower()}.heic"
+                        ),
+                        None,
+                    )
+                    if heic_cand is not None:
+                        overlays_dir.mkdir(parents=True, exist_ok=True)
+                        conv_jpg = overlays_dir / f"{stem}.jpg"
+                        if not conv_jpg.exists() or conv_jpg.stat().st_size == 0:
+                            subprocess.run(
+                                ["/usr/bin/sips", "-s", "format", "jpeg", "-s", "formatOptions", "95", str(heic_cand), "--out", str(conv_jpg)],
+                                check=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        src_img_p = conv_jpg
                 if src_img_p is not None:
                     pop_pos = str(ov.get("position") or "top_right").strip().lower()
                     pop_ang = float(ov["angle_deg"]) if ov.get("angle_deg") is not None else None

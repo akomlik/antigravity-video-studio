@@ -1108,6 +1108,72 @@ def test_link_cold_repairs_crashplan_symlinks_and_skips_incomplete_restores(tmp_
     assert (hot_inc / "IMG_9580.HEIC").exists()
 
 
+def test_stage_a_preserves_fcproj_heic_duplicate_jpg_in_scratch_and_resolver_converts_heic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from agvs_core.timeline_builder import resolve_cut_media_path
+
+    env = _create_mock_studio(tmp_path)
+    proj_name = "2026-12-13_Rear_Mount_Test"
+    cat_d = env["studio_root"] / "04_Project_Catalog" / "2026" / proj_name
+    raw_d = env["hot_root"] / "2026" / proj_name
+    cat_d.mkdir(parents=True)
+    raw_d.mkdir(parents=True)
+
+    heic_p = raw_d / "IMG_0044.heic"
+    jpg_p = raw_d / "IMG_0044.jpg"
+    heic_p.write_bytes(b"FAKE_HEIC_MASTER" * 40)
+    jpg_p.write_bytes(b"DERIVED_JPEG" * 30)
+
+    rel_jpg = os.path.relpath(str(jpg_p), str(cat_d))
+    fc_p = cat_d / f"{proj_name}.fcproj"
+    fc_p.write_text(
+        json.dumps({"rel": rel_jpg, "abs": str(jpg_p)}),
+        encoding="utf-8",
+    )
+    (cat_d / "Storyboard.md").write_text("# Test\nflickr_publishing: skip\n", encoding="utf-8")
+    (cat_d / "youtube_metadata.json").write_text(
+        json.dumps({"published_youtube_url": "https://www.youtube.com/watch?v=rmt123"}),
+        encoding="utf-8",
+    )
+
+    res_a = stage_a_purge_published_transients(
+        cat_d,
+        raw_media_dir=raw_d,
+        exports_dir=env["exports_root"] / "2026",
+        cache_dir=env["cache_dir"],
+        scratch_root=env["scratch_root"],
+        studio_root=env["studio_root"],
+        today=dt.date(2026, 12, 16),
+    )
+    assert res_a["scratch_retained_for_offline_playback"] is True
+    assert not jpg_p.exists()
+    scratch_jpg = env["scratch_root"] / "2026" / proj_name / "overlays" / "IMG_0044.jpg"
+    assert scratch_jpg.exists()
+    fc_data = json.loads(fc_p.read_text(encoding="utf-8"))
+    assert fc_data["abs"] == str(scratch_jpg)
+    assert (cat_d / fc_data["rel"]).resolve() == scratch_jpg.resolve()
+
+    # Now delete the cached scratch JPEG and verify `resolve_cut_media_path` transparently re-converts `IMG_0044.heic`
+    scratch_jpg.unlink()
+
+    def fake_sips(cmd: list[str], **kwargs: Any) -> Any:
+        out_idx = cmd.index("--out") + 1
+        Path(cmd[out_idx]).write_bytes(b"SIPS_CONVERTED_JPEG")
+        return None
+
+    monkeypatch.setattr("agvs_core.timeline_builder.subprocess.run", fake_sips)
+    resolved = resolve_cut_media_path(
+        "IMG_0044.jpg",
+        proj_dir=cat_d,
+        overlays_dir=scratch_jpg.parent,
+        raw_dir=raw_d,
+    )
+    assert resolved == scratch_jpg
+    assert scratch_jpg.read_bytes() == b"SIPS_CONVERTED_JPEG"
+
+
+
 
 
 

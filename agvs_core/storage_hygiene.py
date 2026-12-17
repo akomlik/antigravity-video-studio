@@ -281,6 +281,12 @@ def _move_catalog_transients_to_scratch_and_relink_fcproj(
             old_abs = f"{cat_p}/{item.name}"
             new_abs = f"{dest_scratch}/{item.name}"
             updated_txt = updated_txt.replace(old_abs, new_abs)
+            old_rel = os.path.relpath(old_abs, str(cat_p))
+            new_rel = os.path.relpath(new_abs, str(cat_p))
+            if item.is_dir():
+                updated_txt = updated_txt.replace(f'"{old_rel}/', f'"{new_rel}/')
+            else:
+                updated_txt = updated_txt.replace(f'"{old_rel}"', f'"{new_rel}"')
         if updated_txt != txt:
             fcproj.write_text(updated_txt, encoding="utf-8")
 
@@ -836,11 +842,30 @@ def stage_a_purge_published_transients(
                 if not dry_run:
                     shutil.rmtree(sub_p, ignore_errors=True)
 
+        fcproj_files = sorted(cat_p.glob("*.fcproj")) if retain_scratch else []
+        fcproj_texts = {fc: fc.read_text(encoding="utf-8") for fc in fcproj_files}
+        fcproj_dirty: set[Path] = set()
         for dup_jpg in find_heic_or_raw_duplicate_jpegs(eff_raw):
             candidate_bytes += _dir_size_bytes(dup_jpg)
             purged_targets.append(f"raw/{dup_jpg.name}")
             if not dry_run:
+                if retain_scratch and any(dup_jpg.name in t for t in fcproj_texts.values()):
+                    scratch_ov = proj_scratch / "overlays"
+                    scratch_ov.mkdir(parents=True, exist_ok=True)
+                    dst_jpg = scratch_ov / dup_jpg.name
+                    shutil.copy2(dup_jpg, dst_jpg)
+                    old_abs = str(dup_jpg)
+                    new_abs = str(dst_jpg)
+                    old_rel = os.path.relpath(old_abs, str(cat_p))
+                    new_rel = os.path.relpath(new_abs, str(cat_p))
+                    for fc, cur_txt in list(fcproj_texts.items()):
+                        nxt_txt = cur_txt.replace(old_abs, new_abs).replace(f'"{old_rel}"', f'"{new_rel}"')
+                        if nxt_txt != cur_txt:
+                            fcproj_texts[fc] = nxt_txt
+                            fcproj_dirty.add(fc)
                 dup_jpg.unlink(missing_ok=True)
+        for fc in fcproj_dirty:
+            fc.write_text(fcproj_texts[fc], encoding="utf-8")
 
     cand_mb = round(candidate_bytes / (1024 * 1024), 2)
     return {
