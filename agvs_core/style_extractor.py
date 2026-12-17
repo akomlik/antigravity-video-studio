@@ -188,7 +188,7 @@ def extract_graphic_style_preset(
     style_name: str,
     timestamp: str | float | None = None,
     notes: str = "",
-    model: str = "gemini-3.5-flash",
+    model: str = "gemini-4-hydrogen",
     studio_root: Path | None = None,
 ) -> Path:
     """Extract a reusable AGVS graphic style preset JSON from an image path or YouTube URL via Gemini Vision."""

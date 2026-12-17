@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -22,9 +26,12 @@ from typing import Any, Optional
 from agvs_core.audio_dsp import STUDIO_DRY_CORE_FILTER, audit_tts_vocal_fry_tail
 from agvs_core.config import (
     find_binary,
+    get_fast_helper_model_id,
     get_gemini_voice_id,
     get_local_secret_voice_cache_file,
     get_studio_root,
+    get_tts_cache_dir,
+    get_tts_model_id,
     mask_secret,
     resolve_project_scratch_file,
 )
@@ -185,7 +192,7 @@ def ensure_custom_voice(client: Any, use_replicated: bool = False) -> str:
         return str(replicated_voice.id)
 
     analysis = client.interactions.create(
-        model="gemini-3.8-flash",
+        model=get_fast_helper_model_id(),
         input=[
             {
                 "type": "user_input",
@@ -403,6 +410,31 @@ def sanitize_tts_vocal_fry_punctuation(text: str, retry_attempt: int = 1) -> str
     return f"{cleaned}{terminal}"
 
 
+def compute_tts_cache_key(
+    spoken_text: str,
+    *,
+    voice_id: str,
+    lang: str,
+    style: Optional[str] = None,
+    model_id: Optional[str] = None,
+) -> str:
+    """Compute a deterministic SHA-256 cache key for a single synthesized TTS take."""
+    eff_model = (model_id or get_tts_model_id()).strip()
+    payload = json.dumps(
+        {
+            "v": 1,
+            "model": eff_model,
+            "voice_id": voice_id.strip(),
+            "lang": lang.strip().lower(),
+            "style": (style or "").strip(),
+            "spoken_text": spoken_text,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def synthesize_narration(
     text: str,
     out_wav: Path,
@@ -412,6 +444,7 @@ def synthesize_narration(
     style: Optional[str] = None,
     custom_phonetics: Optional[dict[str, str]] = None,
     max_vocal_fry_retries: int = 2,
+    cache_dir: Optional[Path] = None,
 ) -> Path:
     """
     Synthesizes conversational narration via Gemini TTS (`speech_metadata.style` omitted by default
@@ -421,6 +454,24 @@ def synthesize_narration(
     writes clean raw PCM WAV for single-pass `-16 LUFS` `STUDIO_DRY_VO_FILTER` normalization.
     """
     out_wav.parent.mkdir(parents=True, exist_ok=True)
+    tts_model = get_tts_model_id()
+    initial_spoken = apply_tts_phonetics(text, lang=lang, custom_phonetics=custom_phonetics)
+    cache_wav: Optional[Path] = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        ckey = compute_tts_cache_key(
+            initial_spoken,
+            voice_id=voice_id,
+            lang=lang,
+            style=style,
+            model_id=tts_model,
+        )
+        cache_wav = cache_dir / f"{ckey}.wav"
+        if cache_wav.exists() and cache_wav.stat().st_size > 4096:
+            if out_wav.resolve() != cache_wav.resolve():
+                shutil.copy2(cache_wav, out_wav)
+            print(f"  [TTS-CACHE HIT] Reused cached take -> {out_wav.name} ({out_wav.stat().st_size // 1024} KB)", flush=True)
+            return out_wav
 
     def _alarm_handler(signum: int, frame: Any) -> None:
         raise TimeoutError("Gemini TTS request exceeded 28s hard wall-clock timeout")
@@ -429,13 +480,18 @@ def synthesize_narration(
     try_wavs: list[Path] = []
     best_wav: Optional[Path] = None
     best_rank: tuple[Any, ...] | None = None
+    tid_tag = threading.get_ident()
 
     try:
         for fry_attempt in range(max_retries + 1):
             candidate_text = (
                 text if fry_attempt == 0 else sanitize_tts_vocal_fry_punctuation(text, retry_attempt=fry_attempt)
             )
-            spoken_text = apply_tts_phonetics(candidate_text, lang=lang, custom_phonetics=custom_phonetics)
+            spoken_text = (
+                initial_spoken
+                if fry_attempt == 0
+                else apply_tts_phonetics(candidate_text, lang=lang, custom_phonetics=custom_phonetics)
+            )
 
             text_part: dict[str, Any] = {"type": "text", "text": spoken_text}
             if style and style.strip():
@@ -446,18 +502,18 @@ def synthesize_narration(
                     }
                 ]
 
-            try_wav = out_wav.with_suffix(f".raw24k.try{fry_attempt}.wav")
+            try_wav = out_wav.with_suffix(f".raw24k.t{tid_tag}.try{fry_attempt}.wav")
             try_wavs.append(try_wav)
             last_err: Optional[Exception] = None
             for attempt in range(3):
                 old_handler = None
-                use_sigalrm = hasattr(signal, "SIGALRM")
+                use_sigalrm = hasattr(signal, "SIGALRM") and (threading.current_thread() is threading.main_thread())
                 try:
                     if use_sigalrm:
                         old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
                         signal.alarm(28)
                     interaction = client.interactions.create(
-                        model="gemini-3.8-flash-tts",
+                        model=tts_model,
                         input=[
                             {
                                 "type": "user_input",
@@ -513,6 +569,10 @@ def synthesize_narration(
 
         assert best_wav is not None
         best_wav.replace(out_wav)
+        if cache_wav is not None and out_wav.exists() and out_wav.stat().st_size > 4096:
+            tmp_c = cache_wav.with_suffix(f".tmp.{tid_tag}.wav")
+            shutil.copy2(out_wav, tmp_c)
+            tmp_c.replace(cache_wav)
     finally:
         for tw in try_wavs:
             tw.unlink(missing_ok=True)
@@ -531,8 +591,10 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     p.add_argument("--voice-id", help="Optional explicit Gemini `voice_...` ID")
     p.add_argument("--style", default=None, help="Optional speech_metadata.style (default: omitted for natural intonation)")
     p.add_argument("--recreate-voice", action="store_true")
-    p.add_argument("--only", help="Optional comma-separated lang:part filter, e.g. ua:part2,ru:part2")
+    p.add_argument("--only", help="Optional comma-separated lang:part filter, e.g. en:cue01,ru:cue01")
     p.add_argument("--skip-existing", action="store_true")
+    p.add_argument("--no-cache", action="store_true", help="Bypass SHA-256 TTS disk cache")
+    p.add_argument("--max-workers", type=int, default=6, help="Concurrent TTS synthesis threads (default: 6)")
     args = p.parse_args(argv)
 
     voice_id_file = get_local_secret_voice_cache_file()
@@ -546,21 +608,50 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
         raise FileNotFoundError(f"narration_scripts.json not found in {proj_dir}.")
 
     scripts = json.loads(scripts_path.read_text(encoding="utf-8"))
+    spec_for_pub: dict[str, Any] = {}
+    spec_p = proj_dir / "timeline_spec.json"
+    if spec_p.exists():
+        try:
+            spec_for_pub = json.loads(spec_p.read_text(encoding="utf-8"))
+        except Exception:
+            spec_for_pub = {}
+
+    # Skip retired `ua` and skip `ru` when `en_only` / `lab_exercise` (unless explicitly requested via `--only`)
+    need_ru = True
+    try:
+        from agvs_core.timeline_builder import should_render_secondary_ru_edition
+
+        prim_l = str(spec_for_pub.get("primary_language") or "en").strip().lower()
+        need_ru = (prim_l == "ru") or should_render_secondary_ru_edition(proj_dir, spec_for_pub)
+    except Exception:
+        need_ru = True
+
     phonetics_cfg = scripts.get("tts_phonetics") if isinstance(scripts.get("tts_phonetics"), dict) else {}
     default_style = args.style if args.style is not None else str(scripts.get("default_style") or DEFAULT_LIVELY_NARRATION_STYLE)
     cue_styles_cfg = scripts.get("cue_styles") if isinstance(scripts.get("cue_styles"), dict) else {}
-    client = genai.Client(
-        http_options={
-            "api_version": "v1beta",
-            "client_args": {"timeout": 45.0},
-            "retry_options": HttpRetryOptions(attempts=1),
-        }
-    )
-    voice_id = args.voice_id or ensure_custom_voice(client)
+
+    def _make_client() -> Any:
+        return genai.Client(
+            http_options={
+                "api_version": "v1beta",
+                "client_args": {"timeout": 45.0},
+                "retry_options": HttpRetryOptions(attempts=1),
+            }
+        )
+
+    main_client = _make_client()
+    voice_id = args.voice_id or ensure_custom_voice(main_client)
+    eff_cache_dir = None if (args.no_cache or args.recreate_voice) else get_tts_cache_dir()
 
     tasks: list[tuple[str, Path, str, str]] = []
     for lang, val in scripts.items():
-        if lang.lower() not in _SPOKEN_LANG_KEYS:
+        l_low = lang.lower()
+        if l_low not in _SPOKEN_LANG_KEYS:
+            continue
+        explicit_lang_requested = bool(only_set and any(tok == l_low or tok.startswith(f"{l_low}:") for tok in only_set))
+        if l_low == "ua" and not explicit_lang_requested:
+            continue
+        if l_low == "ru" and not need_ru and not explicit_lang_requested:
             continue
         if isinstance(val, dict):
             for seg_key, seg_text in val.items():
@@ -583,14 +674,43 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
                 default_style,
             ))
 
-    for idx, (t_txt, t_wav, t_lang, t_style) in enumerate(tasks, 1):
-        if args.skip_existing and t_wav.exists() and t_wav.stat().st_size > 10000:
-            continue
-        print(f"[{idx}/{len(tasks)}] Synthesizing {t_lang.upper()} -> {t_wav.name}...", flush=True)
+    pending = [
+        item for item in tasks
+        if not (args.skip_existing and item[1].exists() and item[1].stat().st_size > 10000)
+    ]
+    if not pending:
+        return
+
+    tls = threading.local()
+
+    def _run_one(idx_and_item: tuple[int, tuple[str, Path, str, str]]) -> Path:
+        idx, (t_txt, t_wav, t_lang, t_style) = idx_and_item
+        t_client = getattr(tls, "client", None)
+        if t_client is None:
+            t_client = main_client if max(1, int(args.max_workers)) == 1 else _make_client()
+            tls.client = t_client
+        print(f"[{idx}/{len(pending)}] Synthesizing {t_lang.upper()} -> {t_wav.name}...", flush=True)
         lang_phonetics = phonetics_cfg.get(t_lang) if isinstance(phonetics_cfg.get(t_lang), dict) else None
-        synthesize_narration(t_txt, t_wav, voice_id, client, t_lang, style=t_style, custom_phonetics=lang_phonetics)
-        if idx < len(tasks):
-            time.sleep(1.5)
+        return synthesize_narration(
+            t_txt,
+            t_wav,
+            voice_id,
+            t_client,
+            t_lang,
+            style=t_style,
+            custom_phonetics=lang_phonetics,
+            cache_dir=eff_cache_dir,
+        )
+
+    workers = max(1, min(int(args.max_workers), len(pending)))
+    if workers == 1:
+        for i_item in enumerate(pending, 1):
+            _run_one(i_item)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = [ex.submit(_run_one, i_item) for i_item in enumerate(pending, 1)]
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
 
 
 def register_voice_cli_main(argv: Optional[list[str]] = None) -> None:

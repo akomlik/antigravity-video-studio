@@ -31,9 +31,9 @@ except ImportError:
     types = None  # type: ignore[assignment]
 
 VIDEO_MODEL = "gemini-omni-1.2-flash"
-IMAGE_MODEL = "gemini-3-pro-image"
+IMAGE_MODEL = "gemini-nano-banana-3"
 VISION_MODEL = "gemini-4-carbon"
-FALLBACK_VISION_MODEL = "gemini-3.8-flash"
+FALLBACK_VISION_MODEL = "gemini-4-hydrogen"
 
 STYLE_PROMPTS: dict[str, str] = {
     "impasto_oil": (

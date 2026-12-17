@@ -17,7 +17,13 @@ from typing import Any, Optional, Union
 
 _FORBIDDEN_ABS_PREFIXES = ("/" + "Users/", "/" + "Volumes/", "/private/" + "var/folders/")
 
+DEFAULT_QA_CRITIC_MODEL_ID = "gemini-4-carbon"
+DEFAULT_FAST_HELPER_MODEL_ID = "gemini-4-hydrogen"
+DEFAULT_TTS_MODEL_ID = "gemini-3.8-flash-tts"
+DEFAULT_THUMBNAIL_COMPOSITOR_MODEL_ID = "gemini-nano-banana-3"
+DEFAULT_THUMBNAIL_THINKING_LEVEL = "minimal"
 DEFAULT_IMAGE_RESTORE_MODEL_ID = "gemini-nano-banana-3"
+DEFAULT_VIDEO_GENERATION_MODEL_ID = "gemini-omni-1.2-flash"
 NB3_MODEL_ID = DEFAULT_IMAGE_RESTORE_MODEL_ID  # Backward-compatible alias
 KEYCHAIN_GEMINI_API_KEY_SERVICE = "AGVS_GEMINI_API_KEY"
 
@@ -263,6 +269,57 @@ def resolve_project_scratch_file(
 def get_map_tile_cache_dir() -> Path:
     """Persistent disk cache for OpenStreetMap/Carto map tiles outside Google Drive."""
     p = get_cache_dir() / "tiles"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def get_qa_critic_model_id() -> str:
+    """Returns the frontier reasoning/multimodal critic model ID (`gemini-4-carbon`)."""
+    env_override = os.environ.get("AGVS_QA_CRITIC_MODEL", "").strip()
+    if env_override:
+        return env_override
+    conf_model = str(_MODELS.get("director_and_qa_critic", "")).strip()
+    return conf_model or DEFAULT_QA_CRITIC_MODEL_ID
+
+
+def get_fast_helper_model_id() -> str:
+    """Returns the fast balanced multimodal helper model ID (`gemini-4-hydrogen`) for mechanical checks/translations."""
+    env_override = os.environ.get("AGVS_FAST_HELPER_MODEL", "").strip()
+    if env_override:
+        return env_override
+    conf_model = str(_MODELS.get("fast_helper", "")).strip()
+    return conf_model or DEFAULT_FAST_HELPER_MODEL_ID
+
+
+def get_tts_model_id() -> str:
+    """Returns the expressive voice-over TTS model ID (`gemini-3.8-flash-tts`)."""
+    env_override = os.environ.get("AGVS_TTS_MODEL", "").strip()
+    if env_override:
+        return env_override
+    conf_model = str(_MODELS.get("tts", "")).strip()
+    return conf_model or DEFAULT_TTS_MODEL_ID
+
+
+def get_thumbnail_compositor_model_id() -> str:
+    """Returns the thumbnail image compositor model ID (`gemini-nano-banana-3`)."""
+    env_override = os.environ.get("AGVS_THUMBNAIL_MODEL", "").strip()
+    if env_override:
+        return env_override
+    conf_model = str(_MODELS.get("thumbnail_compositor", "")).strip()
+    return conf_model or DEFAULT_THUMBNAIL_COMPOSITOR_MODEL_ID
+
+
+def get_thumbnail_thinking_level() -> str:
+    """Returns the Nano Banana thinking level for thumbnail compositing (`minimal` for fast 4K reference-locked cutouts)."""
+    env_override = os.environ.get("AGVS_THUMBNAIL_THINKING_LEVEL", "").strip().lower()
+    lvl = env_override or str(_MODELS.get("thumbnail_thinking_level", "")).strip().lower() or DEFAULT_THUMBNAIL_THINKING_LEVEL
+    return lvl if lvl in ("minimal", "medium", "high") else DEFAULT_THUMBNAIL_THINKING_LEVEL
+
+
+def get_tts_cache_dir() -> Path:
+    """Persistent content-addressed disk cache for synthesized TTS takes outside Google Drive."""
+    override = os.environ.get("AGVS_TTS_CACHE_DIR", "").strip()
+    p = Path(override).expanduser().resolve() if override else (get_cache_dir() / "tts_cache")
     p.mkdir(parents=True, exist_ok=True)
     return p
 

@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover
 
 TICKS_PER_SEC = 254016000000
 DEFAULT_QA_CRITIC_MODEL = "gemini-4-carbon"
-FALLBACK_QA_CRITIC_MODELS = ("gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash")
+FALLBACK_QA_CRITIC_MODELS = ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash")
 MIN_OUTRO_READABLE_HOLD_S = 4.5
 DEFAULT_HEALED_OUTRO_DUR_S = 5.5
 MAX_OUTRO_CREDIT_BULLETS = 6

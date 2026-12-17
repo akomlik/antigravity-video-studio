@@ -889,8 +889,12 @@ def prepare_paced_voiceovers(
     if not vo_cues:
         return resolved_by_lang
 
+    import concurrent.futures
+
+    pace_jobs: list[tuple[Path, Path, float]] = []
+    cue_meta_by_lang: dict[str, list[tuple[str, float, Path]]] = {}
     for lang in languages:
-        lang_items: list[tuple[str, float, float, Path]] = []
+        cue_meta_by_lang[lang] = []
         for cue in vo_cues:
             cue_key = cue["id"]
             start_s = float(cue["start_s"])
@@ -900,7 +904,27 @@ def prepare_paced_voiceovers(
                 proj_dir, f"voiceover_{lang}_{cue_key}_paced.wav", for_write=raw_wav.exists()
             )
             if raw_wav.exists():
-                pace_and_normalize_vo_cue(raw_wav, paced_wav, max_dur_s=max_dur)
+                up_to_date = (
+                    paced_wav.exists()
+                    and paced_wav.stat().st_size > 4096
+                    and paced_wav.stat().st_mtime >= raw_wav.stat().st_mtime
+                )
+                if not up_to_date:
+                    pace_jobs.append((raw_wav, paced_wav, max_dur))
+            cue_meta_by_lang[lang].append((cue_key, start_s, paced_wav))
+
+    if len(pace_jobs) == 1:
+        rw, pw, md = pace_jobs[0]
+        pace_and_normalize_vo_cue(rw, pw, max_dur_s=md)
+    elif len(pace_jobs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(pace_jobs))) as ex:
+            futs = [ex.submit(pace_and_normalize_vo_cue, rw, pw, max_dur_s=md) for rw, pw, md in pace_jobs]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
+    for lang in languages:
+        lang_items: list[tuple[str, float, float, Path]] = []
+        for cue_key, start_s, paced_wav in cue_meta_by_lang[lang]:
             if paced_wav.exists():
                 dur = get_audio_duration(paced_wav)
                 lang_items.append((cue_key, start_s, dur, paced_wav))
@@ -1871,9 +1895,11 @@ def prepare_boosted_dialog_stems(
     cuts_by_num = {int(c["cut_num"]): c for c in (eff_cuts or []) if isinstance(c, dict) and "cut_num" in c}
     eff_manifest = manifest if isinstance(manifest, dict) else _load_project_manifest_if_available(proj_dir, raw_dir)
 
-    for bd in boosted_dialogs:
+    import concurrent.futures
+
+    def _build_one_stem(bd: dict[str, Any]) -> None:
         if bd.get("stem_only", False) or not bd.get("source"):
-            continue
+            return
         src = raw_dir / bd["source"]
         dst = resolve_project_scratch_file(proj_dir, bd["stem_file"], for_write=True)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1961,6 +1987,16 @@ def prepare_boosted_dialog_stems(
             check=True,
             capture_output=True,
         )
+
+    active_bds = [bd for bd in boosted_dialogs if not bd.get("stem_only", False) and bd.get("source")]
+    if len(active_bds) <= 1:
+        for bd in active_bds:
+            _build_one_stem(bd)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(active_bds))) as ex:
+            futs = [ex.submit(_build_one_stem, bd) for bd in active_bds]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
 
 
 def build_broadcast_audio_mixes(

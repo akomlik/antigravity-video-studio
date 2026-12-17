@@ -340,14 +340,31 @@ def generate_composite_thumbnail(
             f"or any centerpiece landmark.{retry_clause}"
         )
         contents.append(prompt)
-        resp = client.models.generate_content(
-            model="gemini-3-pro-image",
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_modalities=["IMAGE"],
-                image_config=types.ImageConfig(aspect_ratio="16:9"),
-            ),
-        )
+        from agvs_core.config import get_thumbnail_compositor_model_id, get_thumbnail_thinking_level
+
+        thumb_model = get_thumbnail_compositor_model_id()
+        thumb_thinking = get_thumbnail_thinking_level()
+        cfg_kwargs: dict[str, Any] = {
+            "response_modalities": ["IMAGE"],
+            "image_config": types.ImageConfig(aspect_ratio="16:9"),
+        }
+        if "nano-banana" in thumb_model and hasattr(types, "ThinkingConfig"):
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thumb_thinking)
+        try:
+            resp = client.models.generate_content(
+                model=thumb_model,
+                contents=contents,
+                config=types.GenerateContentConfig(**cfg_kwargs),
+            )
+        except Exception:
+            resp = client.models.generate_content(
+                model="gemini-3-pro-image",
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="16:9"),
+                ),
+            )
         for part in resp.candidates[0].content.parts:
             if part.inline_data:
                 out_jpg.write_bytes(part.inline_data.data)
@@ -380,14 +397,31 @@ def localize_existing_thumbnail(
             f"\"{localized_headline}\" (spell every letter identically to \"{localized_headline}\") in the exact same bold uppercase sans-serif font, size, "
             f"drop shadow, and yellow-white word color pattern."
         )
-        resp = client.models.generate_content(
-            model="gemini-3-pro-image",
-            contents=[Image.open(base_jpg), prompt],
-            config=types.GenerateContentConfig(
-                response_modalities=["IMAGE"],
-                image_config=types.ImageConfig(aspect_ratio="16:9"),
-            ),
-        )
+        from agvs_core.config import get_thumbnail_compositor_model_id, get_thumbnail_thinking_level
+
+        thumb_model = get_thumbnail_compositor_model_id()
+        thumb_thinking = get_thumbnail_thinking_level()
+        loc_kwargs: dict[str, Any] = {
+            "response_modalities": ["IMAGE"],
+            "image_config": types.ImageConfig(aspect_ratio="16:9"),
+        }
+        if "nano-banana" in thumb_model and hasattr(types, "ThinkingConfig"):
+            loc_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thumb_thinking)
+        try:
+            resp = client.models.generate_content(
+                model=thumb_model,
+                contents=[Image.open(base_jpg), prompt],
+                config=types.GenerateContentConfig(**loc_kwargs),
+            )
+        except Exception:
+            resp = client.models.generate_content(
+                model="gemini-3-pro-image",
+                contents=[Image.open(base_jpg), prompt],
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="16:9"),
+                ),
+            )
         for part in resp.candidates[0].content.parts:
             if part.inline_data:
                 out_jpg.write_bytes(part.inline_data.data)

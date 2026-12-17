@@ -4821,11 +4821,17 @@ def build_project_timeline(
         )
 
     prim_edition = str(spec.get("primary_language") or "en").strip().lower() or "en"
+    need_ru_edition = bool(
+        render_ru_only
+        or prim_edition == "ru"
+        or should_render_secondary_ru_edition(proj_dir, spec)
+    )
+    active_build_langs: tuple[str, ...] = ("en", "ru") if need_ru_edition else (prim_edition,)
     ensure_v3_fn = getattr(_vintage_cards_mod, "ensure_foreign_speech_v3_cards", None)
     assert_v3_fn = getattr(_vintage_cards_mod, "assert_foreign_speech_v3_coverage", None)
     if not mux_audio_only and callable(ensure_v3_fn):
         editions_to_cover = [prim_edition]
-        if "ru" not in editions_to_cover and str(spec.get("edition_visual_mode") or "").strip().lower() in (
+        if need_ru_edition and "ru" not in editions_to_cover and str(spec.get("edition_visual_mode") or "").strip().lower() in (
             "localized_4k_render",
             "localized_flickr_1080p",
             "flickr_1080p",
@@ -4858,7 +4864,11 @@ def build_project_timeline(
         studio_root=get_studio_root(),
     )
 
-    prepare_paced_voiceovers(proj_dir, vo_cues)
+    pv_sig = inspect.signature(prepare_paced_voiceovers)
+    if "languages" in pv_sig.parameters:
+        prepare_paced_voiceovers(proj_dir, vo_cues, languages=active_build_langs)
+    else:
+        prepare_paced_voiceovers(proj_dir, vo_cues)
     if not mux_audio_only and vo_cues:
         verify_and_align_vo_telemetry_peaks(
             vo_cues,
@@ -4961,6 +4971,8 @@ def build_project_timeline(
         mix_extra_kw["total_v1_dur_s"] = total_dur
     if "a1_crossfade_s" in mix_sig.parameters:
         mix_extra_kw["a1_crossfade_s"] = float(getattr(_audio_dsp_mod, "A1_BOUNDARY_FADE_S", A1_BOUNDARY_FADE_S))
+    if "languages" in mix_sig.parameters:
+        mix_extra_kw["languages"] = active_build_langs
 
     riding_gain_db = build_broadcast_audio_mixes(
         proj_dir,
@@ -4987,16 +4999,17 @@ def build_project_timeline(
         overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
         bgm_duck_db_override=spec_bgm_duck_db,
     )
-    build_fcproj_from_spec(
-        proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
-        cuts_spec, expanded_overlays_ru, boosted_dialogs, sfx_cues, vo_cues,
-        riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
-        bgm_tracks_spec=clamped_bgm_tracks, bgm_in_s=spec_bgm_in_s,
-        overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
-        bgm_duck_db_override=spec_bgm_duck_db,
-    )
     polish_and_render_project(fcproj_path, allow_used_music=allow_used_music, force_resolution=force_res)
-    polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
+    if need_ru_edition:
+        build_fcproj_from_spec(
+            proj_dir, raw_dir, overlays_dir, fcproj_ru_path, bgm_track, total_dur,
+            cuts_spec, expanded_overlays_ru, boosted_dialogs, sfx_cues, vo_cues,
+            riding_gain_db=riding_gain_db, edition="ru", seq_w=seq_w, seq_h=seq_h,
+            bgm_tracks_spec=clamped_bgm_tracks, bgm_in_s=spec_bgm_in_s,
+            overlay_render_mode=ov_render_mode, camera_color_match=cam_color_match,
+            bgm_duck_db_override=spec_bgm_duck_db,
+        )
+        polish_and_render_project(fcproj_ru_path, allow_used_music=allow_used_music, force_resolution=force_res)
     if not mux_audio_only:
         render_headless_qa_proof_frames(fcproj_path, overlays_spec, cuts_spec)
 

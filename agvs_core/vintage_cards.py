@@ -4080,7 +4080,9 @@ def _translate_foreign_speech_text(
                 f"Translate this spoken cycling video line from {s_lang} into concise, natural conversational {lang_name}. "
                 f"{unit_rule} Output ONLY the translated text with no quotes or commentary:\n{clean}"
             )
-            resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            from agvs_core.config import get_fast_helper_model_id
+
+            resp = client.models.generate_content(model=get_fast_helper_model_id(), contents=prompt)
             out_txt = strip_unicode_emojis(getattr(resp, "text", "") or "").strip().strip('"\'«»')
             if out_txt:
                 if isinstance(cache_dict, dict):

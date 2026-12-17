@@ -1462,9 +1462,19 @@ def ingest_project_media(
             return False
         return True
 
-    media_items = [probe_media_file(f, proxy_dir) for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+    import concurrent.futures
+
+    def _probe_raw_folder_parallel() -> list[dict[str, Any]]:
+        raw_files = [f for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+        if len(raw_files) <= 1:
+            return [probe_media_file(f, proxy_dir) for f in raw_files]
+        proxy_dir.mkdir(parents=True, exist_ok=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(raw_files))) as ex:
+            return list(ex.map(lambda f: probe_media_file(f, proxy_dir), raw_files))
+
+    media_items = _probe_raw_folder_parallel()
     if not skip_bleequp_sync and verify_and_refine_bleequp_stop_sync(p_dir, gpx_points, media_items, proxy_dir):
-        media_items = [probe_media_file(f, proxy_dir) for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+        media_items = _probe_raw_folder_parallel()
 
     detected_genre = detect_genre(genre, gpx_points, media_items)
     calib_set = {Path(x).name.lower() for x in (mark_calibration or [])}
@@ -1535,7 +1545,7 @@ def ingest_project_media(
                     ],
                     check=False,
                 )
-                media_items = [probe_media_file(f, proxy_dir) for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+                media_items = _probe_raw_folder_parallel()
                 for item in media_items:
                     if item["filename"].lower() in calib_set:
                         item["calibration_clock_only"] = True
