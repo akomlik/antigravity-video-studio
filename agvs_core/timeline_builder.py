@@ -4211,6 +4211,98 @@ def build_edition_export_plan(
     }
 
 
+class PreRenderApprovalRequiredError(PermissionError):
+    """Raised when `execute_edition_exports` is invoked without a current spec-hash-bound human pre-render approval."""
+
+
+def compute_timeline_render_fingerprint(proj_dir: Path) -> str:
+    """Compute a deterministic SHA-256 fingerprint over `timeline_spec.json` + `narration_scripts.json`.
+
+    Binding `pre_render_approval.json` to this fingerprint guarantees that ANY post-approval edit
+    to cuts, stills, transitions, overlays, or voice-over scripts automatically invalidates prior
+    `"Render"` sign-offs and re-arms the Mandatory Pre-Render Gate!
+    """
+    proj_dir = Path(proj_dir).expanduser().resolve()
+    h = hashlib.sha256()
+    for fname in ("timeline_spec.json", "narration_scripts.json"):
+        fp = proj_dir / fname
+        h.update(f"=={fname}==\n".encode("utf-8"))
+        if fp.exists():
+            try:
+                canonical = json.dumps(json.loads(fp.read_text(encoding="utf-8")), sort_keys=True, ensure_ascii=False)
+                h.update(canonical.encode("utf-8"))
+            except Exception:
+                h.update(fp.read_bytes())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def record_human_pre_render_approval(
+    proj_dir: Path,
+    *,
+    approved_by_quote: str,
+) -> Path:
+    """Persist `<proj_dir>/pre_render_approval.json` bound to the exact current timeline SHA-256 fingerprint."""
+    proj_dir = Path(proj_dir).expanduser().resolve()
+    clean_quote = str(approved_by_quote or "").strip()
+    if len(clean_quote) < 3:
+        raise PreRenderApprovalRequiredError(
+            "STOP: `approved_by_quote` must quote Alexander's explicit approval of the CURRENT timeline "
+            "(>= 3 chars) before unlocking 4K MP4 export."
+        )
+    fp_sha = compute_timeline_render_fingerprint(proj_dir)
+    receipt_p = proj_dir / "pre_render_approval.json"
+    payload = {
+        "project_name": proj_dir.name,
+        "approved_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "timeline_fingerprint_sha256": fp_sha,
+        "approved_by_quote": clean_quote,
+    }
+    receipt_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return receipt_p
+
+
+def assert_human_pre_render_approval(
+    proj_dir: Path,
+    *,
+    mux_audio_only: bool = False,
+    human_approved_quote: str | None = None,
+    autonomous_overnight: bool = False,
+) -> None:
+    """Enforce the Mandatory Human Pre-Render Gate directly at the `execute_edition_exports` chokepoint."""
+    if mux_audio_only or autonomous_overnight:
+        return
+    proj_dir = Path(proj_dir).expanduser().resolve()
+    if human_approved_quote is not None and str(human_approved_quote).strip():
+        record_human_pre_render_approval(proj_dir, approved_by_quote=str(human_approved_quote))
+
+    receipt_p = proj_dir / "pre_render_approval.json"
+    current_sha = compute_timeline_render_fingerprint(proj_dir)
+    if not receipt_p.exists():
+        raise PreRenderApprovalRequiredError(
+            f"STOP: Mandatory Pre-Render Gate blocked 4K MP4 export for '{proj_dir.name}'! "
+            "Open the verified `.fcproj` in FilmCraft, pause for Alexander to scrub/review the cut, "
+            "and pass `--approve-render \"<user approval quote>\"` only AFTER he approves this exact timeline "
+            "(or `--autonomous-overnight` ONLY when multi-chat zero-touch batch execution was requested upfront)."
+        )
+
+    try:
+        receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PreRenderApprovalRequiredError(
+            f"STOP: Corrupt `pre_render_approval.json` in '{proj_dir.name}' ({exc}). Re-confirm render approval."
+        ) from exc
+
+    approved_sha = str(receipt.get("timeline_fingerprint_sha256") or "").strip()
+    if approved_sha != current_sha:
+        raise PreRenderApprovalRequiredError(
+            f"STOP: Stale pre-render approval invalidated for '{proj_dir.name}'! "
+            f"`timeline_spec.json` or `narration_scripts.json` changed after the previous approval "
+            f"(approved={approved_sha[:12]} != current={current_sha[:12]}). "
+            "Pause and let Alexander review the revised `.fcproj` in FilmCraft before rendering!"
+        )
+
+
 def execute_edition_exports(
     proj_dir: Path,
     exports_dir: Path,
@@ -4220,8 +4312,16 @@ def execute_edition_exports(
     render_ru_only: bool = False,
     render_es_only: bool = False,
     seq_size: tuple[int, int] = (3840, 2160),
+    human_approved_quote: str | None = None,
+    autonomous_overnight: bool = False,
 ) -> list[Path]:
     """Execute FilmCraft renders (4K Master + 4K or Flickr-1080p localized) and lossless 0.2s FFmpeg remuxes."""
+    assert_human_pre_render_approval(
+        proj_dir,
+        mux_audio_only=mux_audio_only,
+        human_approved_quote=human_approved_quote,
+        autonomous_overnight=autonomous_overnight,
+    )
     caller_explicit_mode = edition_visual_mode if edition_visual_mode != "universal_4k_remux" else None
     spec_p = proj_dir / "timeline_spec.json"
     spec_data: dict[str, Any] = {}
@@ -4577,6 +4677,8 @@ def build_project_timeline(
     qa_max_iterations: int = 3,
     qa_skip_multimodal: bool = False,
     persist_healed_spec: bool = True,
+    human_approved_quote: str | None = None,
+    autonomous_overnight: bool = False,
 ) -> dict[str, Any]:
     """Full declarative pipeline entrypoint for building `.fcproj`, running closed-loop QA, and exporting 4K editions."""
     proj_dir = Path(proj_dir).expanduser().resolve()
@@ -4984,6 +5086,8 @@ def build_project_timeline(
             render_ru_only=render_ru_only,
             render_es_only=render_es_only,
             seq_size=(seq_w, seq_h),
+            human_approved_quote=human_approved_quote,
+            autonomous_overnight=autonomous_overnight,
         )
 
     result: dict[str, Any] = {
@@ -5007,6 +5111,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--render-es-only", action="store_true", help="Render 4K Spanish Edition (_ES.mp4) via filmcraft-cli")
     p.add_argument("--render-en-only", action="store_true", help="Render 4K Master EN Video via filmcraft-cli")
     p.add_argument("--mux-audio-only", action="store_true", help="Losslessly remux updated audio/subtitles into existing 4K MP4")
+    p.add_argument(
+        "--approve-render",
+        default=None,
+        help="Quote Alexander's explicit approval of the CURRENT timeline to unlock the Mandatory Pre-Render Gate",
+    )
+    p.add_argument(
+        "--autonomous-overnight",
+        action="store_true",
+        help="Bypass manual Pre-Render Gate ONLY when upfront multi-chat overnight batch execution was requested",
+    )
     p.add_argument("--allow-used-music", action="store_true", help="Override Music Non-Reuse Law check")
     p.add_argument("--no-open-gui", action="store_true", help="Skip launching FilmCraft.app GUI")
     qa_grp = p.add_mutually_exclusive_group()
@@ -5015,6 +5129,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--qa-max-iterations", type=int, default=3, help="Max self-healing QA loop iterations (default: 3)")
     p.add_argument("--qa-skip-multimodal", action="store_true", help="Run deterministic QA checks only without Gemini video upload")
     args = p.parse_args(argv)
+
+    if args.approve_render and not (
+        args.render_export or args.render_ru_only or args.render_es_only or args.render_en_only
+    ):
+        record_human_pre_render_approval(Path(args.project_dir), approved_by_quote=args.approve_render)
 
     build_project_timeline(
         proj_dir=Path(args.project_dir),
@@ -5028,6 +5147,8 @@ def main(argv: list[str] | None = None) -> int:
         run_qa_loop=bool(args.qa_loop),
         qa_max_iterations=int(args.qa_max_iterations),
         qa_skip_multimodal=bool(args.qa_skip_multimodal),
+        human_approved_quote=args.approve_render,
+        autonomous_overnight=bool(args.autonomous_overnight),
     )
     return 0
 

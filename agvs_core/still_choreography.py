@@ -153,7 +153,7 @@ def is_still_already_user_edited(
     if low.startswith(("polished_", "pillarbox_")):
         return True
     parts_low = {p.lower() for p in img_path.parts}
-    if "lr_published_4k" in parts_low or "archival_pulls" in parts_low:
+    if any(k in parts_low for k in ("lr_published_4k", "lr_curated", "lr_exports", "archival_pulls")):
         return True
     # iOS Photos edited export naming (`IMG_E1234.JPG`) or explicit `-Edit` suffix
     if low.startswith("img_e") and len(stem) >= 6 and stem[5:].isdigit():
@@ -191,12 +191,83 @@ def is_still_already_user_edited(
     return False
 
 
+def is_iphone_camera_still(img_path: Path, *, raw_dir: Path | None = None) -> bool:
+    """
+    Detect whether a still originated from an Apple iPhone/iPad camera (via EXIF Make/Model, `.HEIC` format,
+    or a same-stem `.HEIC` master in `img_path.parent` / `raw_dir`).
+    Alexander shoots iPhone stills with the built-in gyro level enabled, so naive 2D edge leveling must NEVER
+    rotate them onto receding 2-point perspective rooflines or railings!
+    """
+    ext_low = img_path.suffix.lower()
+    if ext_low in (".heic", ".heif"):
+        return True
+    stem = img_path.stem
+    search_dirs = [img_path.parent]
+    if raw_dir is not None and raw_dir not in search_dirs:
+        search_dirs.append(raw_dir)
+    for d in search_dirs:
+        if (d / f"{stem}.HEIC").exists() or (d / f"{stem}.heic").exists():
+            return True
+    try:
+        with Image.open(img_path) as im:
+            exif = im.getexif()
+            make = str(exif.get(271) or "").lower()
+            model = str(exif.get(272) or "").lower()
+            if "apple" in make or "iphone" in model or "ipad" in model:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _peak_from_angle_histogram(hist: list[float], max_abs_deg: float, step_deg: float, min_snr: float = 2.15) -> tuple[float, float]:
+    """Return `(est_deg, peak_to_mean_ratio)` from a `[-max_abs_deg, +max_abs_deg]` angle energy histogram."""
+    n_bins = len(hist)
+    if n_bins == 0:
+        return 0.0, 0.0
+    smoothed = [0.0] * n_bins
+    for i in range(n_bins):
+        acc = 0.0
+        wsum = 0.0
+        for d, kw in ((-2, 1.0), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)):
+            j = i + d
+            if 0 <= j < n_bins:
+                acc += hist[j] * kw
+                wsum += kw
+        smoothed[i] = acc / max(1.0, wsum)
+
+    best_idx = max(range(n_bins), key=lambda i: smoothed[i])
+    peak_val = smoothed[best_idx]
+    mean_val = sum(smoothed) / float(n_bins)
+    if mean_val <= 1e-6:
+        return 0.0, 0.0
+    ratio = peak_val / mean_val
+    if ratio < min_snr:
+        return 0.0, ratio
+
+    fine_idx = float(best_idx)
+    if 0 < best_idx < n_bins - 1:
+        y_l, y_c, y_r = smoothed[best_idx - 1], smoothed[best_idx], smoothed[best_idx + 1]
+        denom = (y_l - 2.0 * y_c + y_r)
+        if abs(denom) > 1e-6:
+            fine_idx += 0.5 * (y_l - y_r) / denom
+    est_deg = -max_abs_deg + fine_idx * step_deg
+    return est_deg, ratio
+
+
 def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 14.0) -> float:
     """
     Estimate clockwise head-tilt / horizon-roll angle in degrees (`[-max_abs_deg, +max_abs_deg]`).
     Positive return `+theta` means the horizon drops downward to the right (`dy/dx > 0`), so calling
     `img.rotate(+theta)` (Pillow counter-clockwise) levels the horizon to `0.0°`.
-    Returns `0.0` when no clear dominant near-horizontal structural horizon exists.
+
+    Vertical Plumb-Line Gravity Guard:
+      Architectural rooflines, railings, curbs, and window blinds recede at `3°–25°` 2-point perspective
+      angles toward vanishing points even when the camera is 100% dead-level, whereas vertical walls,
+      doorframes, window mullions, and poles remain plumb (`90°`) under gravity. Whenever strong near-vertical
+      structural edges exist:
+        - If vertical lines are already plumb (`|vert_deg| < 1.35°`), return `0.0°` (never rotate onto a perspective roof!).
+        - Otherwise require horizontal and vertical axes to agree on the exact same camera roll (`|horiz_deg - vert_deg| <= 1.6°`).
     """
     w0, h0 = img_rgb.size
     if w0 < 48 or h0 < 48:
@@ -210,8 +281,10 @@ def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 
 
     step_deg = 0.20
     n_bins = int(round((2.0 * max_abs_deg) / step_deg)) + 1
-    hist = [0.0] * n_bins
+    hist_h = [0.0] * n_bins
+    hist_v = [0.0] * n_bins
     total_near_horiz_energy = 0.0
+    total_near_vert_energy = 0.0
 
     y_lo = max(2, int(round(target_h * 0.08)))
     y_hi = min(target_h - 2, int(round(target_h * 0.85)))
@@ -231,49 +304,119 @@ def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 
             mag = math.hypot(gx, gy)
             if mag < 42.0:
                 continue
-            # Edge tangent vector `(tx, ty)` pointing right (`tx >= 0`)
+            w_val = mag * mag
+
+            # 1. Near-horizontal edge tangent `(tx, ty)` with `tx >= 0`
             tx, ty = -float(gy), float(gx)
             if tx < 0.0:
                 tx, ty = -tx, -ty
-            ang_deg = math.degrees(math.atan2(ty, tx))
-            if abs(ang_deg) <= max_abs_deg:
-                b = int(round((ang_deg + max_abs_deg) / step_deg))
-                if 0 <= b < n_bins:
-                    w_val = mag * mag
-                    hist[b] += w_val
+            ang_h = math.degrees(math.atan2(ty, tx))
+            if abs(ang_h) <= max_abs_deg:
+                b_h = int(round((ang_h + max_abs_deg) / step_deg))
+                if 0 <= b_h < n_bins:
+                    hist_h[b_h] += w_val
                     total_near_horiz_energy += w_val
+
+            # 2. Near-vertical plumb-line tangent `(vx, vy)` pointing downward (`vy >= 0`):
+            # When camera rolls clockwise (`+theta` horizon drop to right), plumb lines lean `-vx` (`atan2(-vx, vy) == +theta`).
+            vx, vy = -float(gy), float(gx)
+            if vy < 0.0:
+                vx, vy = -vx, -vy
+            ang_v = math.degrees(math.atan2(-vx, vy))
+            if abs(ang_v) <= max_abs_deg:
+                b_v = int(round((ang_v + max_abs_deg) / step_deg))
+                if 0 <= b_v < n_bins:
+                    hist_v[b_v] += w_val
+                    total_near_vert_energy += w_val
 
     if total_near_horiz_energy <= 1e-3:
         return 0.0
 
-    # Smooth histogram with 5-tap triangular kernel (`±0.4°`)
-    smoothed = [0.0] * n_bins
-    for i in range(n_bins):
-        acc = 0.0
-        wsum = 0.0
-        for d, kw in ((-2, 1.0), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)):
-            j = i + d
-            if 0 <= j < n_bins:
-                acc += hist[j] * kw
-                wsum += kw
-        smoothed[i] = acc / max(1.0, wsum)
-
-    best_idx = max(range(n_bins), key=lambda i: smoothed[i])
-    peak_val = smoothed[best_idx]
-    mean_val = sum(smoothed) / float(n_bins)
-    if mean_val <= 1e-6 or (peak_val / mean_val) < 2.15:
+    est_h, ratio_h = _peak_from_angle_histogram(hist_h, max_abs_deg, step_deg, min_snr=2.15)
+    if abs(est_h) < 0.55:
         return 0.0
 
-    # Parabolic sub-bin interpolation around `best_idx`
-    fine_idx = float(best_idx)
-    if 0 < best_idx < n_bins - 1:
-        y_l, y_c, y_r = smoothed[best_idx - 1], smoothed[best_idx], smoothed[best_idx + 1]
-        denom = (y_l - 2.0 * y_c + y_r)
-        if abs(denom) > 1e-6:
-            fine_idx += 0.5 * (y_l - y_r) / denom
+    # Check vertical plumb-line constraint whenever architectural / vertical structures exist in frame
+    if total_near_vert_energy >= 0.16 * total_near_horiz_energy:
+        est_v, ratio_v = _peak_from_angle_histogram(hist_v, max_abs_deg, step_deg, min_snr=1.80)
+        if ratio_v >= 1.80:
+            # Plumb verticals prove camera is already level (`est_h` is a 2-point perspective roofline/railing!)
+            if abs(est_v) < 1.35:
+                return 0.0
+            # Require horizontal and vertical tilt estimates to agree on true rigid-body camera roll
+            if abs(est_h - est_v) > 1.60:
+                return 0.0
+            return round(est_v, 2)
 
-    est_deg = -max_abs_deg + fine_idx * step_deg
-    return round(est_deg, 2) if abs(est_deg) >= 0.55 else 0.0
+    return round(est_h, 2)
+
+
+def detect_vertical_plumb_lean_deg(img_rgb: Image.Image, *, max_abs_deg: float = 14.0) -> float:
+    """
+    Measure architectural vertical plumb-line lean in degrees (`[-max_abs_deg, +max_abs_deg]`).
+    Returns `0.0` when the frame lacks strong vertical structural edges (e.g. open nature / portrait close-ups),
+    and returns the dominant vertical lean angle (e.g. `~8.4°` on a 'Tower of Pisa' mis-leveled building still)
+    when architectural walls, doorways, window mullions, or poles lean consistently off-plumb (`90°`).
+    """
+    w0, h0 = img_rgb.size
+    if w0 < 48 or h0 < 48:
+        return 0.0
+
+    target_w = 320
+    target_h = max(48, int(round(target_w * (float(h0) / float(w0)))))
+    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.BILINEAR)
+    gray = gray.filter(ImageFilter.GaussianBlur(radius=1.0))
+    px = gray.load()
+
+    step_deg = 0.20
+    n_bins = int(round((2.0 * max_abs_deg) / step_deg)) + 1
+    hist_v = [0.0] * n_bins
+    total_near_horiz_energy = 0.0
+    total_near_vert_energy = 0.0
+
+    y_lo = max(2, int(round(target_h * 0.08)))
+    y_hi = min(target_h - 2, int(round(target_h * 0.88)))
+    x_lo = max(2, int(round(target_w * 0.05)))
+    x_hi = min(target_w - 2, int(round(target_w * 0.95)))
+
+    for y in range(y_lo, y_hi):
+        for x in range(x_lo, x_hi):
+            gx = (
+                (px[x + 1, y - 1] + 2 * px[x + 1, y] + px[x + 1, y + 1])
+                - (px[x - 1, y - 1] + 2 * px[x - 1, y] + px[x - 1, y + 1])
+            )
+            gy = (
+                (px[x - 1, y + 1] + 2 * px[x, y + 1] + px[x + 1, y + 1])
+                - (px[x - 1, y - 1] + 2 * px[x, y - 1] + px[x + 1, y - 1])
+            )
+            mag = math.hypot(gx, gy)
+            if mag < 44.0:
+                continue
+            w_val = mag * mag
+
+            tx, ty = -float(gy), float(gx)
+            if tx < 0.0:
+                tx, ty = -tx, -ty
+            if abs(math.degrees(math.atan2(ty, tx))) <= max_abs_deg:
+                total_near_horiz_energy += w_val
+
+            vx, vy = -float(gy), float(gx)
+            if vy < 0.0:
+                vx, vy = -vx, -vy
+            ang_v = math.degrees(math.atan2(-vx, vy))
+            if abs(ang_v) <= max_abs_deg:
+                b_v = int(round((ang_v + max_abs_deg) / step_deg))
+                if 0 <= b_v < n_bins:
+                    hist_v[b_v] += w_val
+                    total_near_vert_energy += w_val
+
+    if total_near_vert_energy < max(1e5, 0.20 * total_near_horiz_energy):
+        return 0.0
+
+    est_v, ratio_v = _peak_from_angle_histogram(hist_v, max_abs_deg, step_deg, min_snr=2.35)
+    if ratio_v < 2.35 or abs(est_v) < 0.8:
+        return 0.0
+    return round(est_v, 2)
 
 
 def _rotate_and_crop_inscribed(img_rgb: Image.Image, angle_ccw_deg: float) -> Image.Image:
@@ -373,7 +516,8 @@ def ensure_polished_movie_still(
     overlays_dir = Path(overlays_dir).expanduser().resolve()
     overlays_dir.mkdir(parents=True, exist_ok=True)
     st = src_p.stat()
-    sig_payload = f"v3.3_polish:{src_p.name}:{st.st_size}:{int(st.st_mtime)}:16x9={int(crop_to_16x9)}"
+    is_iphone = is_iphone_camera_still(src_p, raw_dir=raw_dir)
+    sig_payload = f"v3.4_polish:{src_p.name}:{st.st_size}:{int(st.st_mtime)}:16x9={int(crop_to_16x9)}:iph={int(is_iphone)}"
     sig_hash = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
     out_p = overlays_dir / f"polished_{src_p.stem}.jpg"
     meta_p = overlays_dir / f".polished_{src_p.stem}.json"
@@ -393,7 +537,8 @@ def ensure_polished_movie_still(
     if is_still_already_user_edited(src_p, raw_dir=raw_dir, w=w0, h=h0):
         return src_p
 
-    tilt_deg = detect_still_horizon_tilt_deg(im)
+    # iPhone stills are shot with Apple's built-in gyro level ON — never auto-rotate onto perspective lines!
+    tilt_deg = 0.0 if is_iphone else detect_still_horizon_tilt_deg(im)
     if abs(tilt_deg) >= 0.55:
         im = _rotate_and_crop_inscribed(im, tilt_deg)
 
@@ -913,26 +1058,40 @@ def build_ken_burns_keyframes(
             u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=push_txy, face_top_v=face_top_v
         )
     elif style == "pan_left_to_right":
-        left_u = min(0.36, u1 if u1 < 0.48 else u0)
-        right_u = max(0.64, u0 if u1 < 0.48 else u1)
-        left_v = v1 if u1 <= u0 else v0
-        right_v = v0 if u1 <= u0 else v1
+        if anchors.get("explicit_start"):
+            left_u, left_v = _clamp(u0, 0.12, 0.88), _clamp(v0, 0.18, 0.84)
+            right_u, right_v = _clamp(u1, 0.12, 0.88), _clamp(v1, 0.18, 0.84)
+        else:
+            left_u = min(0.36, u1 if u1 < 0.48 else u0)
+            right_u = max(0.64, u0 if u1 < 0.48 else u1)
+            left_v = _clamp(v1 if u1 <= u0 else v0, 0.30, 0.65)
+            right_v = _clamp(v0 if u1 <= u0 else v1, 0.30, 0.65)
+        pan_z0 = z_start_override if z_start_override is not None else 1.14
+        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else 1.08
+        pan_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.50)
         s0, p0 = solve_viewport_for_focus(
-            left_u, _clamp(left_v, 0.30, 0.65), 1.14, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+            left_u, left_v, pan_z0, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
         )
         s1, p1 = solve_viewport_for_focus(
-            right_u, _clamp(right_v, 0.30, 0.65), 1.08, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+            right_u, right_v, pan_z1, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
         )
     elif style == "pan_right_to_left":
-        right_u = max(0.64, u1 if u1 > 0.52 else u0)
-        left_u = min(0.36, u0 if u1 > 0.52 else u1)
-        right_v = v1 if u1 >= u0 else v0
-        left_v = v0 if u1 >= u0 else v1
+        if anchors.get("explicit_start"):
+            right_u, right_v = _clamp(u0, 0.12, 0.88), _clamp(v0, 0.18, 0.84)
+            left_u, left_v = _clamp(u1, 0.12, 0.88), _clamp(v1, 0.18, 0.84)
+        else:
+            right_u = max(0.64, u1 if u1 > 0.52 else u0)
+            left_u = min(0.36, u0 if u1 > 0.52 else u1)
+            right_v = _clamp(v1 if u1 >= u0 else v0, 0.30, 0.65)
+            left_v = _clamp(v0 if u1 >= u0 else v1, 0.30, 0.65)
+        pan_z0 = z_start_override if z_start_override is not None else 1.14
+        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else 1.08
+        pan_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.50)
         s0, p0 = solve_viewport_for_focus(
-            right_u, _clamp(right_v, 0.30, 0.65), 1.14, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+            right_u, right_v, pan_z0, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
         )
         s1, p1 = solve_viewport_for_focus(
-            left_u, _clamp(left_v, 0.30, 0.65), 1.08, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+            left_u, left_v, pan_z1, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
         )
     else:  # diagonal_reveal_in
         start_u = _clamp(0.72 if u1 < 0.50 else 0.28, 0.22, 0.78)
@@ -1009,7 +1168,7 @@ def _is_flashback_cut(cut: dict[str, Any]) -> bool:
 
 
 def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
-    """Return FilmCraft v17 native GPU VideoTransition effect payload."""
+    """Return FilmCraft v17+ native GPU VideoTransition effect payload."""
     if kind == "light_leak":
         return {
             "effect": "light_leak",
@@ -1018,6 +1177,58 @@ def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
                 "amount": {"value": {"Float": 62.0}},
                 "color": {"value": {"Color": [1.0, 0.62, 0.24, 1.0]}},
                 "seed": {"value": {"Float": float(1 + (seed_idx % 7))}},
+            },
+        }
+    if kind == "light_sweep":
+        angle = 68.0 if (seed_idx % 2 == 0) else -68.0
+        return {
+            "effect": "light_sweep",
+            "enabled": True,
+            "params": {
+                "amount": {"value": {"Float": 38.0}},
+                "angle": {"value": {"Float": angle}},
+                "color": {"value": {"Color": [1.0, 0.95, 0.84, 1.0]}},
+                "width": {"value": {"Float": 520.0}},
+            },
+        }
+    if kind == "lens_blur":
+        return {
+            "effect": "lens_blur",
+            "enabled": True,
+            "params": {
+                "radius": {"value": {"Float": 28.0}},
+            },
+        }
+    if kind == "cross_zoom":
+        return {
+            "effect": "cross_zoom",
+            "enabled": True,
+            "params": {
+                "center": {"value": {"Vec2": {"x": None, "y": None}}},
+                "strength": {"value": {"Float": 42.0}},
+            },
+        }
+    if kind == "film_roll":
+        # Direction Choice: 1 (East), 3 (West), 0 (North), 2 (South) — alternate subtle 35mm film-gate roll
+        direction = (3, 1, 2, 0)[seed_idx % 4]
+        return {
+            "effect": "film_roll",
+            "enabled": True,
+            "params": {
+                "direction": {"value": {"Choice": direction}},
+                "gap": {"value": {"Float": 28.0}},
+                "gap_color": {"value": {"Color": [0.04, 0.035, 0.03, 1.0]}},
+                "motion_blur": {"value": {"Float": 48.0}},
+            },
+        }
+    if kind == "whip":
+        direction = 3 if (seed_idx % 2 == 0) else 1
+        return {
+            "effect": "whip",
+            "enabled": True,
+            "params": {
+                "blur": {"value": {"Float": 72.0}},
+                "direction": {"value": {"Choice": direction}},
             },
         }
     if kind == "luma_fade":
@@ -1076,16 +1287,27 @@ def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
 
 _STILL_TO_STILL_CYCLE: tuple[str, ...] = (
     "film_dissolve",
+    "light_sweep",
+    "lens_blur",
+    "luma_fade",
+    "film_roll",
     "cross_dissolve",
 )
 
 _VIDEO_STILL_CYCLE: tuple[str, ...] = (
-    "cross_dissolve",
+    "lens_blur",
+    "light_sweep",
+    "luma_fade",
     "film_dissolve",
+    "cross_zoom",
+    "cross_dissolve",
 )
 
 _FLASHBACK_CYCLE: tuple[str, ...] = (
     "light_leak",
+    "film_roll",
+    "lens_blur",
+    "light_sweep",
     "film_dissolve",
 )
 
@@ -1162,15 +1384,15 @@ def plan_v1_transitions(
                 tr_kind = cand
                 tr_frames = 22
             elif still_a and not still_b:
-                # Exiting a still into moving video needs an unhurried ~0.90s cinema dissolve so it never feels abrupt!
-                st_to_vid_cycle = ("film_dissolve", "cross_dissolve", "luma_fade")
+                # Exiting a still into moving video rotates across distinct ~0.85s cinema transitions (zero consecutive repeats!)
+                st_to_vid_cycle = ("luma_fade", "lens_blur", "light_sweep", "film_dissolve", "cross_zoom")
                 cand = st_to_vid_cycle[vs_idx % len(st_to_vid_cycle)]
                 vs_idx += 1
                 if cand == last_tr_kind:
                     cand = st_to_vid_cycle[vs_idx % len(st_to_vid_cycle)]
                     vs_idx += 1
                 tr_kind = cand
-                tr_frames = 27
+                tr_frames = 25
             else:
                 cand = _VIDEO_STILL_CYCLE[vs_idx % len(_VIDEO_STILL_CYCLE)]
                 vs_idx += 1

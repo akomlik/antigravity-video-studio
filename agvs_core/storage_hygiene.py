@@ -1455,6 +1455,7 @@ def _query_lrcat_existing_filenames(
     lrcat_path: Optional[Path],
     *,
     year_filter: Optional[str] = None,
+    folder_filter: Optional[str] = None,
 ) -> set[str]:
     """Read-only SQLite lookup of lowercased `(baseName + '.' + extension)` and `baseName` stems already cataloged in `.lrcat`."""
     existing: set[str] = set()
@@ -1465,7 +1466,8 @@ def _query_lrcat_existing_filenames(
         conn = sqlite3.connect(uri, uri=True, timeout=3.0)
         try:
             rows: list[Any] = []
-            if year_filter:
+            eff_like = f"%{folder_filter}/%" if folder_filter else (f"%{year_filter}/%" if year_filter else None)
+            if eff_like:
                 try:
                     rows = conn.execute(
                         """
@@ -1474,7 +1476,7 @@ def _query_lrcat_existing_filenames(
                         JOIN AgLibraryFolder f ON fi.folder = f.id_local
                         WHERE f.pathFromRoot LIKE ?
                         """,
-                        (f"%{year_filter}/%",),
+                        (eff_like,),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = conn.execute("SELECT baseName, extension FROM AgLibraryFile").fetchall()
@@ -1928,7 +1930,11 @@ def import_project_keeper_stills_to_lightroom(
     existing_in_lr = (
         existing_catalog_names
         if existing_catalog_names is not None
-        else _query_lrcat_existing_filenames(eff_lrcat, year_filter=f"{proj_date.year:04d}")
+        else _query_lrcat_existing_filenames(
+            eff_lrcat,
+            year_filter=f"{proj_date.year:04d}",
+            folder_filter=dest_dir.name,
+        )
     )
     eff_studio_root = _resolve_ledger_studio_root_for_cat(cat_p, studio_root)
     tombstone_keys = set() if force_reimport else load_lightroom_imported_stills_ledger(eff_studio_root)
@@ -3502,11 +3508,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif args.command == "import-stills":
         active_lr = find_active_lightroom_catalog()
         eff_lrcat = active_lr[0] if active_lr else None
-        shared_existing = _query_lrcat_existing_filenames(eff_lrcat, year_filter=args.year)
+        existing_by_folder: dict[str, set[str]] = {}
+
+        def _folder_existing(dest_d: Path) -> set[str]:
+            key = dest_d.name
+            if key not in existing_by_folder:
+                existing_by_folder[key] = _query_lrcat_existing_filenames(
+                    eff_lrcat,
+                    folder_filter=key,
+                )
+            return existing_by_folder[key]
+
         batch_tombstones = set() if args.force_reimport else load_lightroom_imported_stills_ledger(root)
         if not args.dry_run and projects:
             # Pre-stage copies into target event/trip folders so each folder-level `import_photos` sees the complete batch
-            pre_existing = set(shared_existing)
+            pre_existing_by_folder: dict[str, set[str]] = {}
             for cat_p in projects:
                 eff_raw = _resolve_raw_media_dir_for_catalog(cat_p)
                 if not eff_raw or not eff_raw.exists():
@@ -3517,6 +3533,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     continue
                 p_date = parse_project_date(cat_p) or keepers[0]["creation_utc"].date()
                 dest_dir, _ = resolve_lightroom_event_folder(cat_p, p_date, event_folder=args.event_folder)
+                pre_existing = pre_existing_by_folder.setdefault(dest_dir.name, set(_folder_existing(dest_dir)))
                 rec_seen = set() if args.force_reimport else _load_project_receipt_reviewed_filenames(cat_p)
                 new_k = []
                 for k in keepers:
@@ -3541,10 +3558,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             reset_done = False
             with _LightroomMCPBatchSession() as lr_sess:
                 for idx, cat_p in enumerate(projects):
+                    p_dt_i = parse_project_date(cat_p) or dt.date.today()
+                    dest_d_i, _ = resolve_lightroom_event_folder(cat_p, p_dt_i, event_folder=args.event_folder)
                     res_item = import_project_keeper_stills_to_lightroom(
                         cat_p,
                         event_folder=args.event_folder,
-                        existing_catalog_names=shared_existing,
+                        existing_catalog_names=_folder_existing(dest_d_i),
                         collection_name=args.collection,
                         reset_review_collection=(not reset_done),
                         open_lightroom_for_review=False,
@@ -3561,11 +3580,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 subprocess.run(["open", "-a", "Adobe Lightroom Classic"], check=False)
         else:
             for idx, cat_p in enumerate(projects):
+                p_dt_i = parse_project_date(cat_p) or dt.date.today()
+                dest_d_i, _ = resolve_lightroom_event_folder(cat_p, p_dt_i, event_folder=args.event_folder)
                 results.append(
                     import_project_keeper_stills_to_lightroom(
                         cat_p,
                         event_folder=args.event_folder,
-                        existing_catalog_names=shared_existing,
+                        existing_catalog_names=_folder_existing(dest_d_i),
                         collection_name=args.collection,
                         reset_review_collection=(idx == 0),
                         open_lightroom_for_review=(args.open_lr and idx == len(projects) - 1),

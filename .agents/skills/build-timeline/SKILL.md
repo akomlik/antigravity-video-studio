@@ -77,7 +77,11 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
 
 ---
 
-### Step 3: Fetch B-Roll & Render GPX Widgets
+### Step 3: Export Curated Lightroom Stills (`lr_curated/`), Fetch B-Roll & Render GPX Widgets
+0. **On-Demand Lightroom Curated Still Sync (`lightroom` MCP `export_photos` -> `<raw_dir>/lr_curated/`, `LR_Published_4K` Retired):**
+   - Whenever the project includes real-camera stills (`.HEIC`/RAW), ensure `agvs-hygiene import-stills --project "<folder>" --open-lr` has run and check which stills survived Alexander's Lightroom culling (`⌘⌥⇧⌫`) and Lightroom AI perfection (wire/pole removal, face enhancement, background blur) via `lightroom` MCP (`get_collection_photos` on `Last Import — To Review` or `search_photos` by keyword `"AGVS|Movies|<project>"` / folder).
+   - Export **ONLY the surviving curated stills** via `lightroom` MCP `export_photos` (`destination: "<raw_dir>/lr_curated"`, `format: "jpeg"`, `quality: 95`, `on_existing: "overwrite"`), reference `lr_curated/<IMG_XXXX>.jpg` in `timeline_spec.json` and `thumbnail*.jpg` (excluding every still Alexander trashed in Lightroom!), and render any needed historical `.lrcat` flashbacks on demand into `<raw_dir>/archival/` via `export_photos` (zero `LR_Published_4K` Publish Service maintenance needed).
+   - **iPhone Gyro-Level & Vertical Plumb-Line Guard:** `lr_curated/` exports bypass `ensure_polished_movie_still` 100% untouched, and iPhone stills are NEVER auto-rotated onto 2-point perspective rooflines.
 1. **YouTube Flashbacks:** If `Storyboard.md` links an `@akomlik` YouTube URL, pull the slice via `fetch_yt_broll_clip.py`. If low-res ($< 720\text{p}$), frame it as a **62% centered Picture-in-Picture (PiP) card** with an 8px warm white border over a soft-blurred 4K photo backdrop (`low_res_broll_mode: pip_card`).
 2. **GPX Widgets:** If a `.gpx` track is present, run `gpx_widgets.py` to generate:
    - **Corner Route Map (`V2`, top-right, 3.5s):** 26% width, 82% opacity, cyan route + orange progress + glowing marker dot.

@@ -2748,6 +2748,14 @@ def _load_still_image_rgb(source_image: Path) -> Image.Image:
         raise
 
 
+INSET_CARD_STYLES: tuple[str, ...] = (
+    "floating_glass",
+    "film_strip",
+    "editorial_print",
+    "polaroid",
+)
+
+
 def render_polaroid_popin_card(
     source_image: Path | str,
     out_png: Path | str,
@@ -2758,18 +2766,24 @@ def render_polaroid_popin_card(
     width_ratio: float = 0.30,
     canvas_size: tuple[int, int] = (3840, 2160),
     auto_polish: bool = True,
+    card_style: str = "polaroid",
 ) -> Path:
-    """Render a slanted white-bordered Polaroid snapshot pop-in on a full-frame RGBA canvas (`V2`).
+    """Render a varied-style inset snapshot card on a full-frame RGBA canvas (`V2`).
 
-    Keeps `V1` 4K road video moving underneath while displaying a tilted (`±3.2°`) snapshot
-    with drop shadow, subtle inner neatline, and optional 1-line Warm Espresso caption.
-    Automatically levels crooked horizons, crops unedited landscape dumps to `16:9`, and applies
-    gentle tone polish unless already edited on iPhone/Lightroom.
+    Supports 4 distinct non-repetitive presentation styles (`card_style`):
+      - `"floating_glass"`: Upright (`0°`) smoked-obsidian glass bezel with thin warm-gold rim & sans-serif caption.
+      - `"film_strip"`: Matte charcoal 35mm cinema sprocket frame (`±1.5°`) with amber `35MM · AGVS ARCHIVE` edge code.
+      - `"editorial_print"`: Upright (`0°`) gallery fine-art linen matte with crimson/espresso double hairline rule.
+      - `"polaroid"`: Classic slanted (`±3.2°`) cream instant snapshot with script caption chin.
     """
     src_p = Path(source_image).expanduser().resolve()
     out_p = Path(out_png).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    if auto_polish and src_p.exists():
+    style_norm = str(card_style or "polaroid").strip().lower()
+    if style_norm not in INSET_CARD_STYLES:
+        style_norm = "polaroid"
+
+    if auto_polish and src_p.exists() and src_p.suffix.lower() != ".png":
         from agvs_core.still_choreography import ensure_polished_movie_still
 
         src_p = ensure_polished_movie_still(src_p, out_p.parent, crop_to_16x9=True)
@@ -2781,9 +2795,28 @@ def render_polaroid_popin_card(
     aspect = max(0.62, min(1.78, pw_raw / max(1.0, float(ph_raw))))
 
     card_w = max(int(480 * scale_k), int(round(cw * max(0.18, min(0.42, float(width_ratio))))))
-    pad_side = max(14, int(round(28 * scale_k)))
     clean_cap = sanitize_v2_badge_text(strip_unicode_emojis(caption or "")).strip()
-    chin_h = max(44, int(round((112 if clean_cap else 64) * scale_k)))
+
+    if style_norm == "floating_glass":
+        pad_side = max(10, int(round(18 * scale_k)))
+        top_pad = pad_side
+        chin_h = max(24, int(round((78 if clean_cap else 20) * scale_k)))
+        corner_r = max(10, int(round(22 * scale_k)))
+    elif style_norm == "film_strip":
+        pad_side = max(12, int(round(24 * scale_k)))
+        top_pad = max(22, int(round(46 * scale_k)))
+        chin_h = max(38, int(round((88 if clean_cap else 50) * scale_k)))
+        corner_r = max(4, int(round(8 * scale_k)))
+    elif style_norm == "editorial_print":
+        pad_side = max(14, int(round(26 * scale_k)))
+        top_pad = pad_side
+        chin_h = max(32, int(round((86 if clean_cap else 32) * scale_k)))
+        corner_r = max(2, int(round(4 * scale_k)))
+    else:
+        pad_side = max(14, int(round(28 * scale_k)))
+        top_pad = pad_side
+        chin_h = max(44, int(round((112 if clean_cap else 64) * scale_k)))
+        corner_r = max(4, int(round(8 * scale_k)))
 
     inner_w = max(120, card_w - 2 * pad_side)
     inner_h = max(120, int(round(inner_w / aspect)))
@@ -2792,9 +2825,8 @@ def render_polaroid_popin_card(
         inner_h = max_inner_h
         inner_w = max(120, int(round(inner_h * aspect)))
         card_w = inner_w + 2 * pad_side
-    card_h = pad_side + inner_h + chin_h
+    card_h = top_pad + inner_h + chin_h
 
-    # Center-crop source photo cleanly to `(inner_w, inner_h)`
     fitted = ImageOps.fit(photo_rgb, (inner_w, inner_h), method=Image.Resampling.LANCZOS)
 
     margin_pad = max(48, int(round(96 * scale_k)))
@@ -2803,56 +2835,122 @@ def render_polaroid_popin_card(
 
     shadow_layer = Image.new("RGBA", (local_w, local_h), (0, 0, 0, 0))
     s_draw = ImageDraw.Draw(shadow_layer)
-    sh_dx = max(6, int(round(14 * scale_k)))
+    sh_dx = max(5, int(round(12 * scale_k)))
     sh_dy = max(8, int(round(18 * scale_k)))
-    corner_r = max(4, int(round(8 * scale_k)))
     s_draw.rounded_rectangle(
         (margin_pad + sh_dx, margin_pad + sh_dy, margin_pad + card_w + sh_dx, margin_pad + card_h + sh_dy),
         radius=corner_r,
-        fill=(12, 10, 9, 138),
+        fill=(10, 8, 7, 155 if style_norm in ("floating_glass", "film_strip") else 138),
     )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=max(6, int(round(20 * scale_k)))))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=max(6, int(round(22 * scale_k)))))
 
     card_layer = Image.new("RGBA", (local_w, local_h), (0, 0, 0, 0))
     c_draw = ImageDraw.Draw(card_layer)
-    c_draw.rounded_rectangle(
-        (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
-        radius=corner_r,
-        fill=(250, 247, 240, 255),
-        outline=COLOR_NEATLINE,
-        width=max(1, int(round(2 * scale_k))),
-    )
     img_x = margin_pad + pad_side
-    img_y = margin_pad + pad_side
-    card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
-    c_draw.rectangle(
-        (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
-        outline=(198, 189, 174, 255),
-        width=max(1, int(round(2 * scale_k))),
-    )
+    img_y = margin_pad + top_pad
+
+    if style_norm == "floating_glass":
+        c_draw.rounded_rectangle(
+            (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
+            radius=corner_r,
+            fill=(20, 18, 17, 232),
+            outline=(236, 184, 96, 220),
+            width=max(1, int(round(3 * scale_k))),
+        )
+        card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
+        c_draw.rectangle(
+            (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
+            outline=(255, 248, 232, 90),
+            width=max(1, int(round(1.5 * scale_k))),
+        )
+    elif style_norm == "film_strip":
+        c_draw.rounded_rectangle(
+            (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
+            radius=corner_r,
+            fill=(20, 18, 17, 248),
+            outline=(92, 76, 56, 230),
+            width=max(1, int(round(2 * scale_k))),
+        )
+        card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
+        c_draw.rectangle(
+            (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
+            outline=(226, 168, 78, 165),
+            width=max(1, int(round(2 * scale_k))),
+        )
+        # Draw 35mm sprocket perforations along top & bottom film rails
+        sp_w = max(8, int(round(20 * scale_k)))
+        sp_h = max(5, int(round(13 * scale_k)))
+        sp_step = max(20, int(round(46 * scale_k)))
+        sp_y_top = margin_pad + max(4, (top_pad - sp_h) // 2)
+        sp_y_bot = img_y + inner_h + max(5, int(round(10 * scale_k)))
+        for sx in range(img_x + int(round(8 * scale_k)), img_x + inner_w - sp_w, sp_step):
+            c_draw.rounded_rectangle((sx, sp_y_top, sx + sp_w, sp_y_top + sp_h), radius=max(2, sp_h // 4), fill=(242, 236, 225, 215))
+            if not clean_cap:
+                c_draw.rounded_rectangle((sx, sp_y_bot, sx + sp_w, sp_y_bot + sp_h), radius=max(2, sp_h // 4), fill=(242, 236, 225, 215))
+    elif style_norm == "editorial_print":
+        c_draw.rounded_rectangle(
+            (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
+            radius=corner_r,
+            fill=(245, 240, 230, 252),
+            outline=COLOR_CRIMSON,
+            width=max(1, int(round(3 * scale_k))),
+        )
+        inset_r = max(3, int(round(8 * scale_k)))
+        c_draw.rectangle(
+            (margin_pad + inset_r, margin_pad + inset_r, margin_pad + card_w - inset_r, margin_pad + card_h - inset_r),
+            outline=(186, 174, 156, 220),
+            width=max(1, int(round(1.5 * scale_k))),
+        )
+        card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
+        c_draw.rectangle(
+            (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
+            outline=(68, 52, 44, 190),
+            width=max(1, int(round(2 * scale_k))),
+        )
+    else:
+        c_draw.rounded_rectangle(
+            (margin_pad, margin_pad, margin_pad + card_w, margin_pad + card_h),
+            radius=corner_r,
+            fill=(250, 247, 240, 255),
+            outline=COLOR_NEATLINE,
+            width=max(1, int(round(2 * scale_k))),
+        )
+        card_layer.paste(fitted.convert("RGBA"), (img_x, img_y))
+        c_draw.rectangle(
+            (img_x - 1, img_y - 1, img_x + inner_w, img_y + inner_h),
+            outline=(198, 189, 174, 255),
+            width=max(1, int(round(2 * scale_k))),
+        )
 
     if clean_cap:
-        font_sz = max(16, int(round(40 * scale_k)))
-        font = load_apple_font("postcard_script", font_sz, text=clean_cap)
-        max_txt_w = inner_w - int(round(12 * scale_k))
+        use_sans = style_norm in ("floating_glass", "film_strip", "editorial_print")
+        font_role = "badge_title" if use_sans else "postcard_script"
+        base_pt = 32 if use_sans else 40
+        font_sz = max(14, int(round(base_pt * scale_k)))
+        font = load_apple_font(font_role, font_sz, text=clean_cap)
+        max_txt_w = inner_w - int(round(14 * scale_k))
         bbox = c_draw.textbbox((0, 0), clean_cap, font=font)
-        while (bbox[2] - bbox[0]) > max_txt_w and font_sz > max(12, int(round(24 * scale_k))):
+        while (bbox[2] - bbox[0]) > max_txt_w and font_sz > max(11, int(round(20 * scale_k))):
             font_sz -= 2
-            font = load_apple_font("postcard_script", font_sz, text=clean_cap)
+            font = load_apple_font(font_role, font_sz, text=clean_cap)
             bbox = c_draw.textbbox((0, 0), clean_cap, font=font)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
         tx = margin_pad + (card_w - tw) // 2
         ty = img_y + inner_h + max(4, (chin_h - th) // 2) - bbox[1]
-        c_draw.text((tx, ty), clean_cap, font=font, fill=COLOR_ESPRESSO_INK)
+        txt_fill = (250, 244, 228, 255) if style_norm in ("floating_glass", "film_strip") else COLOR_ESPRESSO_INK
+        c_draw.text((tx, ty), clean_cap, font=font, fill=txt_fill)
 
     combined = Image.alpha_composite(shadow_layer, card_layer)
     pos_norm = (position or "top_right").strip().lower()
-    eff_angle = (
-        float(angle_deg)
-        if angle_deg is not None
-        else (-3.2 if "right" in pos_norm else 3.2)
-    )
+    if angle_deg is not None:
+        eff_angle = float(angle_deg)
+    elif style_norm in ("floating_glass", "editorial_print"):
+        eff_angle = 0.0
+    elif style_norm == "film_strip":
+        eff_angle = -1.5 if "right" in pos_norm else 1.5
+    else:
+        eff_angle = -3.2 if "right" in pos_norm else 3.2
     rotated = combined.rotate(eff_angle, resample=Image.Resampling.BICUBIC, expand=True)
 
     canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
@@ -2897,6 +2995,7 @@ def render_declarative_overlays(
 
     ffprobe_bin = find_binary("ffprobe") or "ffprobe"
     gpx_cache: dict[str, list[dict]] = {}
+    popin_style_cycle_idx = 0
 
     def get_gpx(gpx_name: str) -> list[dict]:
         if not raw_dir or not gpx_name:
@@ -3560,6 +3659,14 @@ def render_declarative_overlays(
                     pop_pos = str(ov.get("position") or "top_right").strip().lower()
                     pop_ang = float(ov["angle_deg"]) if ov.get("angle_deg") is not None else None
                     pop_w = float(ov.get("width_ratio", 0.30))
+                    raw_cstyle = str(ov.get("card_style") or "").strip().lower()
+                    if raw_cstyle in INSET_CARD_STYLES:
+                        chosen_cstyle = raw_cstyle
+                    elif src_img_p.suffix.lower() == ".png":
+                        chosen_cstyle = "floating_glass"
+                    else:
+                        chosen_cstyle = INSET_CARD_STYLES[popin_style_cycle_idx % len(INSET_CARD_STYLES)]
+                    popin_style_cycle_idx += 1
                     cap_en = str(ov.get("caption") or ov.get("title") or "")
                     cap_ru = str(ov.get("caption_ru") or ov.get("title_ru") or cap_en)
                     render_polaroid_popin_card(
@@ -3570,6 +3677,7 @@ def render_declarative_overlays(
                         angle_deg=pop_ang,
                         width_ratio=pop_w,
                         canvas_size=canvas_size,
+                        card_style=chosen_cstyle,
                     )
                     if has_ru_text:
                         render_polaroid_popin_card(
@@ -3580,6 +3688,7 @@ def render_declarative_overlays(
                             angle_deg=pop_ang,
                             width_ratio=pop_w,
                             canvas_size=canvas_size,
+                            card_style=chosen_cstyle,
                         )
                     if has_es_text:
                         cap_es = str(ov.get("caption_es") or ov.get("title_es") or cap_en)
@@ -3591,6 +3700,7 @@ def render_declarative_overlays(
                             angle_deg=pop_ang,
                             width_ratio=pop_w,
                             canvas_size=canvas_size,
+                            card_style=chosen_cstyle,
                         )
             elif kind == "social_post_flashback":
                 src_rel = str(ov["source_image"])

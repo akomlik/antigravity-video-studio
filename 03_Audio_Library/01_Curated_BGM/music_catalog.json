@@ -1719,6 +1719,54 @@
       "saved_at": "2026-12-16T06:48:34.673693+00:00",
       "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/108bpm_Dynamic_HowToGoOnInstrumentalVersi_ES_MikeParr.mp3",
       "relpath": "01_Rolling_Cadence/108bpm_Dynamic_HowToGoOnInstrumentalVersi_ES_MikeParr.mp3"
+    },
+    {
+      "filename": "091bpm_Dynamic_PhoenixInstrumentalVersion_ES_LudlW.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 91,
+      "beat_interval_s": 0.659,
+      "mood": "Dynamic",
+      "title": "Phoenix (Instrumental Version)",
+      "artist": "Ludlów",
+      "epidemic_id": "7c31826c-b963-450a-9419-1c3dd096d01b",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 195.4,
+      "notes": "Epidemic Sound (195.4s)",
+      "saved_at": "2026-12-17T01:55:20.627208+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/091bpm_Dynamic_PhoenixInstrumentalVersion_ES_LudlW.mp3",
+      "relpath": "04_Warm_Social_And_Retro/091bpm_Dynamic_PhoenixInstrumentalVersion_ES_LudlW.mp3"
+    },
+    {
+      "filename": "106bpm_Dynamic_BetweenTheSunAndTheDeepBlu_ES_KatharineAppleton.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 106,
+      "beat_interval_s": 0.566,
+      "mood": "Dynamic",
+      "title": "Between the Sun and the Deep Blue Sea (Instrumental Version)",
+      "artist": "Katharine Appleton",
+      "epidemic_id": "7a0dfb06-723d-3f9f-9d62-975fa03a81f0",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 185.5,
+      "notes": "Epidemic Sound (185.5s)",
+      "saved_at": "2026-12-17T01:55:26.191668+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/106bpm_Dynamic_BetweenTheSunAndTheDeepBlu_ES_KatharineAppleton.mp3",
+      "relpath": "04_Warm_Social_And_Retro/106bpm_Dynamic_BetweenTheSunAndTheDeepBlu_ES_KatharineAppleton.mp3"
+    },
+    {
+      "filename": "128bpm_Dynamic_CleaningVinceSPlace_ES_HarryEdvino.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 128,
+      "beat_interval_s": 0.469,
+      "mood": "Dynamic",
+      "title": "Cleaning Vince's Place",
+      "artist": "Harry Edvino",
+      "epidemic_id": "6fcfc3d1-1571-4f2e-bdd6-e2f5031466e8",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 162.9,
+      "notes": "Epidemic Sound (162.9s)",
+      "saved_at": "2026-12-17T01:55:30.747852+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/128bpm_Dynamic_CleaningVinceSPlace_ES_HarryEdvino.mp3",
+      "relpath": "04_Warm_Social_And_Retro/128bpm_Dynamic_CleaningVinceSPlace_ES_HarryEdvino.mp3"
     }
   ]
 }

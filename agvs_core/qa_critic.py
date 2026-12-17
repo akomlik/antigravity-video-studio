@@ -1483,6 +1483,7 @@ def _gather_clip_speech_segments(
     manifest_inv: dict[str, dict[str, Any]],
     offline_tx: dict[str, Any],
     run_whisper_on_mixed: bool = True,
+    explicit_segments: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Gather speech segments `[clip_start_s, clip_end_s, lang, text]` within `[src_in, src_in + dur + 2.5]`."""
     segments: list[dict[str, Any]] = []
@@ -1492,6 +1493,21 @@ def _gather_clip_speech_segments(
         or (offline_tx.get(clip_name) or {}).get("language")
         or ""
     ).strip().lower()
+
+    if isinstance(explicit_segments, list) and explicit_segments:
+        for seg in explicit_segments:
+            if not isinstance(seg, dict):
+                continue
+            st = float(seg.get("start_s", seg.get("start", 0.0)) or 0.0)
+            ed = float(seg.get("end_s", seg.get("end", st + 1.5)) or (st + 1.5))
+            txt = str(seg.get("text") or seg.get("spoken") or "").strip()
+            if not txt:
+                continue
+            seg_lang = str(seg.get("lang") or seg.get("language") or seg.get("spoken_lang") or clip_lang or "en").strip().lower()
+            if ed >= src_in - 0.3 and st <= src_in + dur + 2.5:
+                segments.append({"start_s": round(st, 2), "end_s": round(ed, 2), "lang": seg_lang, "text": txt})
+        segments.sort(key=lambda s: (s["start_s"], s["end_s"]))
+        return segments
 
     raw_list = (
         item.get("transcript_segments")
@@ -2067,12 +2083,15 @@ def run_deterministic_qa_audit(
             manifest_inv=manifest_inv,
             offline_tx=offline_tx,
             run_whisper_on_mixed=run_media_probes,
+            explicit_segments=c.get("speech_segments") or c.get("whisper_segments"),
         )
 
         # Check 1: Uncaptioned foreign speech inside `[eff_in, eff_in + eff_dur]`
         for seg in segs:
             s_lang = str(seg.get("lang") or "en").lower()
             if s_lang in (ed, "unknown", "none", ""):
+                continue
+            if len(re.findall(r"[A-Za-z\u0400-\u04FF]", str(seg.get("text") or ""))) < 2:
                 continue
             ov_s0 = max(eff_in, float(seg["start_s"]))
             ov_s1 = min(eff_in + eff_dur, float(seg["end_s"]))
@@ -2562,6 +2581,80 @@ def run_deterministic_qa_audit(
                     reason="Frame vertical 9:16 video inside centered pip_card over deeply blurred (sigma=42) backdrop",
                 ),
             ))
+
+    # e8b. Bogus still auto-rotation or "Tower of Pisa" leaning architectural verticals (`tilted_horizon_or_leaning_verticals`, `P1`)
+    from agvs_core.still_choreography import (
+        detect_vertical_plumb_lean_deg,
+        is_iphone_camera_still,
+        is_still_already_user_edited,
+    )
+
+    for w in cuts_windows:
+        if not w.get("is_still"):
+            continue
+        src_rel = str(w.get("source") or "").strip()
+        if not src_rel or src_rel.lower().startswith(("bookend_", "dualcam_")):
+            continue
+        cnum_st = int(w["cut_num"])
+        src_p = raw_dir / src_rel
+        if not src_p.exists():
+            src_p = proj_dir / src_rel
+        stem_st = Path(src_rel).stem
+        pol_jpg = overlays_dir / f"polished_{stem_st}.jpg"
+        pol_meta = overlays_dir / f".polished_{stem_st}.json"
+
+        meta_rot = 0.0
+        if pol_meta.exists():
+            try:
+                meta_rot = float((json.loads(pol_meta.read_text(encoding="utf-8")) or {}).get("horizon_level_deg") or 0.0)
+            except Exception:
+                meta_rot = 0.0
+
+        # 1. Any non-zero auto-rotation applied to an iPhone gyro-leveled still or Lightroom/user-edited still is an automatic P1 bug!
+        if pol_jpg.exists() and abs(meta_rot) >= 0.50 and src_p.exists():
+            if is_iphone_camera_still(src_p, raw_dir=raw_dir) or is_still_already_user_edited(src_p, raw_dir=raw_dir):
+                defects.append(QADefect(
+                    severity="P1",
+                    start_s=float(w["start_s"]),
+                    end_s=float(w["end_s"]),
+                    defect_type="tilted_horizon_or_leaning_verticals",
+                    description=(
+                        f"Still Cut {cnum_st} ('{src_rel}') was erroneously auto-rotated by {meta_rot:+.2f}° in '{pol_jpg.name}' "
+                        "despite originating from an iPhone gyro-leveled or user-edited source ('Tower of Pisa' perspective-roofline tilt)."
+                    ),
+                    recommended_spec_patch=QASpecPatch(
+                        action="rebuild_overlay",
+                        cut_num=cnum_st,
+                        overlay_file=pol_jpg.name,
+                        reason="Purge erroneously rotated polished still cache and preserve level iPhone/Lightroom plumb verticals",
+                    ),
+                ))
+                continue
+
+        # 2. Check rendered `polished_<stem>.jpg` (whenever auto-polishing ran) for >= 3.2° "Tower of Pisa" leaning architectural verticals
+        if pol_jpg.exists():
+            try:
+                with Image.open(pol_jpg) as pim:
+                    lean_deg = detect_vertical_plumb_lean_deg(pim.convert("RGB"))
+                if abs(lean_deg) >= 3.20:
+                    defects.append(QADefect(
+                        severity="P1",
+                        start_s=float(w["start_s"]),
+                        end_s=float(w["end_s"]),
+                        defect_type="tilted_horizon_or_leaning_verticals",
+                        description=(
+                            f"Polished still Cut {cnum_st} ('{pol_jpg.name}') exhibits {lean_deg:+.2f}° leaning architectural "
+                            "verticals ('Tower of Pisa' tilted building walls/poles)."
+                        ),
+                        recommended_spec_patch=QASpecPatch(
+                            action="rebuild_overlay",
+                            cut_num=cnum_st,
+                            overlay_file=pol_jpg.name,
+                            reason="Purge tilted polished still cache and rebuild with vertical plumb-line gravity guard",
+                        ),
+                    ))
+            except Exception:
+                pass
 
     # e9. Deterministic 0-token thumbnail geometry & configured hero-asset provenance audit
     defects.extend(audit_project_thumbnails(proj_dir, skip_multimodal=True))
@@ -3258,9 +3351,15 @@ def _build_cold_eyes_critic_prompt(
         "You did NOT edit this video. Have ZERO mercy or confirmation bias. Watch and listen to EVERY "
         "SECOND of video and audio from 0.0s to EOF and report every visual, audio, graphic, or pacing defect.\n\n"
         "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 12 CATEGORIES):\n"
-        "1. **Camera Orientation (`P0`)**: Any 90-degree sideways or 180-degree upside-down camera footage "
+        "1. **Camera Orientation (`P0`) & 'Tower of Pisa' Tilted Horizons / Leaning Architectural Verticals (`P1` — `tilted_horizon_or_leaning_verticals`)**:\n"
+        "   - `P0` (`sideways_or_upside_down_camera`): Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
-        "   -> If the cut is `[A1_DIALOG]`, recommend `action='cover_cut_video'` (so spoken A1 dialogue stays intact while replacing V1 video with an upright subclip); if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
+        "     -> If `[A1_DIALOG]`, recommend `action='cover_cut_video'`; if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
+        "   - `P1` (`tilted_horizon_or_leaning_verticals`): Any still photo (`is_still`) or off-bike architectural shot where building walls, "
+        "doorframes, window mullions, utility poles, or the horizon lean noticeably (`>= 4°`, 'Leaning Tower of Pisa' effect — e.g. when bogus "
+        "horizon auto-leveling rotated a level iPhone photo onto a receding 2-point perspective roofline so all vertical walls tilt sideways!). "
+        "(DO NOT flag natural road-bike cornering lean while cycling through curves!)\n"
+        "     -> If the cut is a still photo, recommend `action='rebuild_overlay'` with `cut_num`; if off-bike video, recommend `cover_cut_video` or `drop_cut`.\n"
         "2. **Fingers / Hands / Rig Lens Occlusion, Gravel-Staring, or Persistent Lens Droplet / Smudge (`P0`/`P1`)**: "
         "Fingers, palms, thighs, or mounts covering the lens, staring straight down at gravel/curb while unclipping/remounting "
         "cameras (e.g. around ~47s), OR a persistent blurry water droplet / sweat smear / smudge sitting fixed on the lens (`persistent_lens_droplet_or_smudge`).\n"
@@ -4354,7 +4453,9 @@ def apply_qa_patches_to_timeline_spec(
 
         # Infer patch action when multimodal critic leaves action generic or mismatched
         if act in ("none", ""):
-            if any(k in dtype for k in ("sideways", "orientation", "occlus", "finger", "gravel", "droplet", "smudge")):
+            if any(k in dtype for k in ("tilted_horizon", "leaning_vertical", "tower_of_pisa", "tilted_still")):
+                act = "rebuild_overlay"
+            elif any(k in dtype for k in ("sideways", "orientation", "occlus", "finger", "gravel", "droplet", "smudge")):
                 act = "cover_cut_video"
             elif "vertical_side_clone" in dtype or "hall_of_mirror" in dtype:
                 act = "enforce_vertical_pip_blur"
@@ -4873,10 +4974,17 @@ def apply_qa_patches_to_timeline_spec(
         # 10. `rebuild_overlay`
         elif act == "rebuild_overlay":
             ov_f = str(patch.overlay_file or "").strip()
+            if not ov_f and target_cut is not None and target_cut.get("is_still"):
+                st_stem = Path(str(target_cut.get("source") or "")).stem
+                if st_stem:
+                    ov_f = f"polished_{st_stem}.jpg"
             if ov_f:
                 p_ov = overlays_dir / Path(ov_f).name
                 p_ov.unlink(missing_ok=True)
                 (overlays_dir / f".{p_ov.stem}.sha256").unlink(missing_ok=True)
+                if p_ov.name.startswith("polished_"):
+                    raw_stem = p_ov.stem[len("polished_"):]
+                    (overlays_dir / f".polished_{raw_stem}.json").unlink(missing_ok=True)
                 if p_ov.name.startswith("bookend_"):
                     _invalidate_bookends_cache()
                 applied_actions.append(f"rebuild_overlay('{p_ov.name}')")

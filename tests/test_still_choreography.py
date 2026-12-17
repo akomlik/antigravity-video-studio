@@ -194,3 +194,52 @@ def test_unedited_movie_still_horizon_leveling_16x9_crop_and_pre_edited_bypass(t
     assert is_still_already_user_edited(iphone_4x3_with_aae, raw_dir=raw_dir) is True
     assert ensure_polished_movie_still(iphone_4x3_with_aae, ov_dir, raw_dir=raw_dir) == iphone_4x3_with_aae
 
+
+def test_plumb_vertical_walls_and_iphone_gyro_level_prevent_perspective_roof_tilt(tmp_path: Path) -> None:
+    """Regression test (IMG_0088): never rotate a level building photo onto its 2-point perspective roofline!"""
+    import math
+    from PIL import Image, ImageDraw
+    from agvs_core.still_choreography import (
+        detect_still_horizon_tilt_deg,
+        ensure_polished_movie_still,
+        is_iphone_camera_still,
+    )
+
+    w, h = 1600, 1200
+    im_bldg = Image.new("RGB", (w, h), (135, 190, 245))  # sky
+    d = ImageDraw.Draw(im_bldg)
+    # 2-point perspective roofline sloping -8.5 deg downward toward the left vanishing point
+    slope = math.tan(math.radians(-8.5))
+    y_l = 420 - (w * 0.5) * slope
+    y_r = 420 + (w * 0.5) * slope
+    d.polygon([(120, y_l), (1480, y_r), (1480, 1050), (120, 1050)], fill=(195, 110, 85))
+    # Plumb vertical walls, doorway, windows, and signposts (90 deg under gravity!)
+    for vx in (120, 460, 580, 760, 880, 1120, 1320, 1480):
+        d.line([(vx, 340), (vx, 1050)], fill=(35, 30, 28), width=7)
+
+    # Even without iPhone EXIF, plumb vertical walls prove 0.0 deg camera tilt!
+    assert detect_still_horizon_tilt_deg(im_bldg) == 0.0
+
+    # And with a sibling .HEIC master (iPhone gyro-leveled still), auto-rotation is unconditionally 0.0 deg
+    raw_dir = tmp_path / "raw_iph"
+    ov_dir = tmp_path / "ov_iph"
+    raw_dir.mkdir()
+    jpg_p = raw_dir / "IMG_0088.jpg"
+    im_bldg.save(jpg_p, "JPEG", quality=95)
+    (raw_dir / "IMG_0088.HEIC").write_bytes(b"heic")
+    assert is_iphone_camera_still(jpg_p, raw_dir=raw_dir) is True
+    out_p = ensure_polished_movie_still(jpg_p, ov_dir, raw_dir=raw_dir, crop_to_16x9=True, enable_vision=False)
+    meta = (ov_dir / ".polished_IMG_0088.json").read_text(encoding="utf-8")
+    assert '"horizon_level_deg": 0.0' in meta
+    assert out_p.exists()
+
+    # Verify `detect_vertical_plumb_lean_deg` catches a -8.4 deg "Tower of Pisa" rotated architectural image
+    from agvs_core.still_choreography import _rotate_and_crop_inscribed, detect_vertical_plumb_lean_deg
+
+    assert abs(detect_vertical_plumb_lean_deg(im_bldg)) < 1.0
+    pisa_im = _rotate_and_crop_inscribed(im_bldg, -8.4)
+    pisa_lean = detect_vertical_plumb_lean_deg(pisa_im)
+    assert abs(pisa_lean) >= 6.5, f"Expected strong 'Tower of Pisa' lean detection, got {pisa_lean}"
+
+
+

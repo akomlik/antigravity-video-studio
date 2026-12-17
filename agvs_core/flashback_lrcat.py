@@ -374,8 +374,8 @@ def render_markdown_report(clusters: list[dict[str, Any]], meta: dict[str, Any],
     lines.extend(
         [
             "",
-            "> **Co-Creation Flashback Law:**",
-            "> Select any candidate number to weave into `Storyboard.md` via relative symlink from `LR_Published_4K/`.",
+            "> **Co-Creation Flashback Law (`LR_Published_4K` Retired):**",
+            "> Select any candidate number to render on demand into `<project>/archival/` via `lightroom` MCP `export_photos` (`--stage-mcp-id <id>`).",
         ]
     )
     return "\n".join(lines)
