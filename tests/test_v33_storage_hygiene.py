@@ -159,7 +159,7 @@ def test_evacuate_catalog_transient_files_protects_active_moves_wip_purges_publi
     assert f"{dest_scratch}/voiceover_en_cue1_paced.wav" in relinked_fc
     assert f"{dest_scratch}/overlays/bookend_intro_4K.mp4" in relinked_fc
 
-    # Case 3: Verified published project -> transient bloat deleted directly
+    # Case 3a: Recent / active-trip verified published project -> evacuated from GDrive to scratch + `.fcproj` relinked for offline FilmCraft playback!
     pub_proj = cat_year / "2026-12-05_Published_Ride"
     (pub_proj / "overlays").mkdir(parents=True)
     (pub_proj / "Storyboard.md").write_text("flickr_publishing: skip\n", encoding="utf-8")
@@ -168,18 +168,44 @@ def test_evacuate_catalog_transient_files_protects_active_moves_wip_purges_publi
     )
     (pub_proj / "bgm_bed_master.wav").write_bytes(b"B" * 8192)
     (pub_proj / "overlays" / "hud_001.png").write_bytes(b"P" * 1024)
+    pub_fc = pub_proj / "2026-12-05_Published_Ride.fcproj"
+    pub_fc.write_text(json.dumps({"items": {"1": {"path": f"{pub_proj}/overlays/hud_001.png"}}}), encoding="utf-8")
 
-    res_pub = evacuate_catalog_transient_files(
+    res_pub_recent = evacuate_catalog_transient_files(
         pub_proj,
         studio_root=env["studio_root"],
         scratch_root=env["scratch_root"],
         include_recent=True,
+        today=dt.date(2026, 12, 16),
     )
-    assert res_pub["mode"] == "purge_published"
+    assert res_pub_recent["mode"] == "move_to_scratch"
     assert not (pub_proj / "bgm_bed_master.wav").exists()
     assert not (pub_proj / "overlays").exists()
+    pub_scratch = env["scratch_root"] / "2026" / pub_proj.name
+    assert (pub_scratch / "bgm_bed_master.wav").exists()
+    assert (pub_scratch / "overlays" / "hud_001.png").exists()
+    assert f"{pub_scratch}/overlays/hud_001.png" in pub_fc.read_text(encoding="utf-8")
     assert (pub_proj / "Storyboard.md").exists()
     assert (pub_proj / "youtube_metadata.json").exists()
+
+    # Case 3b: Aged prior-event published project (>= 14d & outside active event) -> transient bloat deleted directly
+    old_pub = cat_year / "2026-10-15_Old_Mallorca_Ride"
+    (old_pub / "overlays").mkdir(parents=True)
+    (old_pub / "Storyboard.md").write_text("flickr_publishing: skip\n", encoding="utf-8")
+    (old_pub / "youtube_metadata.json").write_text(
+        json.dumps({"published_video_id": "old999xyz"}), encoding="utf-8"
+    )
+    (old_pub / "bgm_bed_master.wav").write_bytes(b"B" * 4096)
+    res_pub_old = evacuate_catalog_transient_files(
+        old_pub,
+        studio_root=env["studio_root"],
+        scratch_root=env["scratch_root"],
+        include_recent=True,
+        today=dt.date(2026, 12, 16),
+    )
+    assert res_pub_old["mode"] == "purge_published"
+    assert not (old_pub / "bgm_bed_master.wav").exists()
+    assert not (env["scratch_root"] / "2026" / old_pub.name).exists()
 
 
 def test_stage_a_purge_published_transients_preserves_standalone_jpg_and_protects_unpublished(tmp_path: Path):
@@ -233,6 +259,8 @@ def test_stage_a_purge_published_transients_preserves_standalone_jpg_and_protect
     )
     assert [p.name for p in find_heic_or_raw_duplicate_jpegs(raw_dir)] == ["IMG_5001.jpg"]
 
+    # 2a. Recent / active-trip published film -> Stage A purges Exports/QA-proxy/.proxies/.HEIC-dups,
+    # evacuates catalog transients to `scratch_proj`, and RETAINS `scratch_proj` for offline FilmCraft playback!
     pub_res = stage_a_purge_published_transients(
         cat_dir,
         raw_media_dir=raw_dir,
@@ -240,16 +268,33 @@ def test_stage_a_purge_published_transients_preserves_standalone_jpg_and_protect
         cache_dir=env["cache_dir"],
         scratch_root=env["scratch_root"],
         studio_root=env["studio_root"],
+        today=dt.date(2026, 12, 16),
     )
     assert pub_res["status"] == "purged"
+    assert pub_res["scratch_retained_for_offline_playback"] is True
     assert not (exp_dir / f"{proj_name}.mp4").exists()
     assert not (exp_dir / f"{proj_name}_RU.mp4").exists()
     assert not (env["cache_dir"] / f"{proj_name}_qa_proxy.mp4").exists()
-    assert not scratch_proj.exists()
     assert not (cat_dir / "camera_audio_master.wav").exists()
+    assert (scratch_proj / "full_audio_en.wav").exists()
+    assert (scratch_proj / "camera_audio_master.wav").exists()
     assert not (raw_dir / ".proxies").exists()
     assert not (raw_dir / ".flashback_candidates").exists()
     assert not (raw_dir / "IMG_5001.jpg").exists()
+
+    # 2b. Once aged past the 14-day window & outside the active event (or `purge_recent_scratch=True`), `scratch_proj` purges too
+    aged_res = stage_a_purge_published_transients(
+        cat_dir,
+        raw_media_dir=raw_dir,
+        exports_dir=exp_dir,
+        cache_dir=env["cache_dir"],
+        scratch_root=env["scratch_root"],
+        studio_root=env["studio_root"],
+        protect_latest_event=False,
+        today=dt.date(2027, 1, 20),
+    )
+    assert aged_res["scratch_retained_for_offline_playback"] is False
+    assert not scratch_proj.exists()
 
     # True camera originals & `< 2 MB` catalog recipe strictly preserved!
     assert (raw_dir / "DJI_001.MP4").exists()

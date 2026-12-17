@@ -7,13 +7,14 @@ Implements four coordinated capabilities:
      Preserves ONLY the `< 2 MB` permanent reconstruction recipe inside `04_Project_Catalog/<YEAR>/<project>/`
      (`Storyboard.md`, `timeline_spec.json`, `narration_scripts.json`, `project_manifest.json`, `*.fcproj`,
      `*.srt`, `youtube_metadata.json`, `facebook_promo.md`, `qa_audit_report.md`, `thumbnail*`,
-     `lightroom_stills_imported.json`) while evacuating or purging regenerable `.wav`, `full_audio_*.m4a`,
-     and `overlays/` bloat to `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/`.
-  2. Stage A — Immediate Post-Publish Transient Purge (`stage_a_purge_published_transients`):
-     Once verified live on YouTube + Flickr (or YouTube + explicit `flickr_publishing: skip`), purges
-     `~/Movies/Exports/`, `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/`, `*_qa_proxy.mp4`,
-     catalog transient `.wav`/`.m4a`/`overlays/`, `.proxies/`, `.flashback_candidates/`, and ONLY
-     `.HEIC`/RAW-derived duplicate `.jpg` proxies (never touching standalone camera `.JPG` originals).
+     `lightroom_stills_imported.json`) while evacuating regenerable `.wav`, `full_audio_*.m4a`,
+     and `overlays/` bloat to `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/` (rewriting `.fcproj` paths
+     so recent & active-trip movies remain 100% playable offline in FilmCraft).
+  2. Stage A — Immediate Post-Publish Export Purge + Active-Trip Offline Playback Scratch Retention (`stage_a_purge_published_transients`):
+     Once verified live on YouTube + Flickr (or YouTube + explicit `flickr_publishing: skip`), immediately purges
+     `~/Movies/Exports/`, `*_qa_proxy.mp4`, `.proxies/`, `.flashback_candidates/`, and ONLY `.HEIC`/RAW-derived
+     duplicate `.jpg` proxies, while RETAINING `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/` across the
+     active/latest major event and a 14-day rolling window so recent `.fcproj` timelines play offline in FilmCraft.
   3. Stage B (`> 30–60d`) & Stage C (`> 365d`) Media Tiering & Sunset (`stage_b_tier_hot_to_cold_ssd`,
      `stage_c_sunset_cold_raw_video`):
      Migrates aged published `~/Movies/<YEAR>/<project>/` folders to `/Volumes/Crucial-4T/Movies/<YEAR>/`
@@ -223,6 +224,67 @@ def _newest_mtime_epoch(cat_dir: Path) -> float:
     return newest
 
 
+DEFAULT_OFFLINE_SCRATCH_RETENTION_DAYS = 14
+
+
+def _should_retain_build_scratch_for_offline_playback(
+    cat_dir: Path,
+    *,
+    studio_root: Optional[Path] = None,
+    today: Optional[dt.date] = None,
+    scratch_retention_days: int = DEFAULT_OFFLINE_SCRATCH_RETENTION_DAYS,
+    protect_latest_event: bool = True,
+    purge_recent_scratch: bool = False,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
+) -> tuple[bool, str]:
+    """
+    Determine whether `~/Movies/Cache_And_Previews/build/<YEAR>/<project>/` must be kept locally
+    (outside Google Drive and excluded from CrashPlan) so recent and active-trip `.fcproj` timelines
+    remain 100% openable and playable offline in FilmCraft without rebuilding.
+    """
+    if purge_recent_scratch:
+        return False, "explicit_purge_recent_scratch"
+    eff_today = today or dt.date.today()
+    proj_date = parse_project_date(cat_dir)
+    if proj_date is not None:
+        age_days = (eff_today - proj_date).days
+        if age_days < int(scratch_retention_days):
+            return True, f"within_{int(scratch_retention_days)}d_offline_window ({age_days}d)"
+        if protect_latest_event:
+            root = (studio_root or get_studio_root()).resolve()
+            proj_ev = resolve_project_event_id(cat_dir, proj_date, trip_rules=trip_rules)
+            latest_ev = find_latest_major_event_id(root, today=eff_today, trip_rules=trip_rules)
+            if proj_ev and latest_ev and proj_ev == latest_ev:
+                return True, f"active_latest_event ({proj_ev})"
+    return False, "expired_offline_window"
+
+
+def _move_catalog_transients_to_scratch_and_relink_fcproj(
+    cat_p: Path,
+    transients: list[Path],
+    dest_scratch: Path,
+) -> None:
+    """Move catalog transient files/dirs into `dest_scratch` and rewrite `.fcproj` paths in-place."""
+    dest_scratch.mkdir(parents=True, exist_ok=True)
+    for item in transients:
+        target = dest_scratch / item.name
+        if target.exists():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+        shutil.move(str(item), str(target))
+    for fcproj in sorted(cat_p.glob("*.fcproj")):
+        txt = fcproj.read_text(encoding="utf-8")
+        updated_txt = txt
+        for item in transients:
+            old_abs = f"{cat_p}/{item.name}"
+            new_abs = f"{dest_scratch}/{item.name}"
+            updated_txt = updated_txt.replace(old_abs, new_abs)
+        if updated_txt != txt:
+            fcproj.write_text(updated_txt, encoding="utf-8")
+
+
 def evacuate_catalog_transient_files(
     cat_dir: Path | str,
     *,
@@ -230,15 +292,21 @@ def evacuate_catalog_transient_files(
     scratch_root: Optional[Path] = None,
     active_grace_minutes: float = 45.0,
     include_recent: bool = False,
+    scratch_retention_days: int = DEFAULT_OFFLINE_SCRATCH_RETENTION_DAYS,
+    protect_latest_event: bool = True,
+    purge_recent_scratch: bool = False,
+    today: Optional[dt.date] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
     dry_run: bool = False,
     now_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     """Evacuate or purge regenerable build bloat from `04_Project_Catalog/<YEAR>/<project>/`.
 
     - Skips projects modified within `active_grace_minutes` unless `include_recent=True` (protecting active builds).
-    - Published projects (`ready_to_clean == True`): deletes transient files directly from Google Drive.
-    - Unpublished projects: moves transient files to `<scratch_root>/<YEAR>/<project>/` and updates `.fcproj`
-      paths so work-in-progress timelines remain 100% playable in FilmCraft without rebuilding.
+    - Unpublished projects OR published projects within the offline-playback window (`< 14d` or active event):
+      moves transient files to `<scratch_root>/<YEAR>/<project>/` and updates `.fcproj` paths so timelines
+      remain 100% playable offline in FilmCraft while keeping Google Drive `< 2 MB` recipe-only.
+    - Aged prior-event published projects (`>= 14d` and outside active event): deletes transient files directly.
     """
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
@@ -279,41 +347,34 @@ def evacuate_catalog_transient_files(
     eff_scratch_root = (scratch_root or get_build_scratch_root()).expanduser().resolve()
     dest_scratch = eff_scratch_root / year_str / cat_p.name
     is_published = bool(pub_status["ready_to_clean"])
-    mode = "purge_published" if is_published else "move_to_scratch"
+    retain_scratch, retain_reason = _should_retain_build_scratch_for_offline_playback(
+        cat_p,
+        studio_root=root,
+        today=today,
+        scratch_retention_days=scratch_retention_days,
+        protect_latest_event=protect_latest_event,
+        purge_recent_scratch=purge_recent_scratch,
+        trip_rules=trip_rules,
+    )
+    should_purge_outright = is_published and not retain_scratch
+    mode = "purge_published" if should_purge_outright else "move_to_scratch"
 
     if not dry_run:
-        if is_published:
+        if should_purge_outright:
             for item in transients:
                 if item.is_dir() and not item.is_symlink():
                     shutil.rmtree(item, ignore_errors=True)
                 else:
                     item.unlink(missing_ok=True)
         else:
-            dest_scratch.mkdir(parents=True, exist_ok=True)
-            for item in transients:
-                target = dest_scratch / item.name
-                if target.exists():
-                    if target.is_dir() and not target.is_symlink():
-                        shutil.rmtree(target, ignore_errors=True)
-                    else:
-                        target.unlink(missing_ok=True)
-                shutil.move(str(item), str(target))
-            # Rewrite moved transient references inside `.fcproj` so FilmCraft finds them seamlessly
-            for fcproj in sorted(cat_p.glob("*.fcproj")):
-                txt = fcproj.read_text(encoding="utf-8")
-                updated_txt = txt
-                for item in transients:
-                    old_abs = f"{cat_p}/{item.name}"
-                    new_abs = f"{dest_scratch}/{item.name}"
-                    updated_txt = updated_txt.replace(old_abs, new_abs)
-                if updated_txt != txt:
-                    fcproj.write_text(updated_txt, encoding="utf-8")
+            _move_catalog_transients_to_scratch_and_relink_fcproj(cat_p, transients, dest_scratch)
 
     return {
         "project_name": cat_p.name,
         "status": "evacuated" if not dry_run else "dry_run_ready",
         "mode": mode,
-        "scratch_dir": None if is_published else str(dest_scratch),
+        "scratch_dir": None if should_purge_outright else str(dest_scratch),
+        "scratch_retention_reason": retain_reason if not should_purge_outright else None,
         "evacuated_mb": candidate_mb if not dry_run else 0.0,
         "candidate_mb": candidate_mb,
         "recipe_mb": classified["recipe_mb"],
@@ -663,9 +724,14 @@ def stage_a_purge_published_transients(
     cache_dir: Optional[Path] = None,
     scratch_root: Optional[Path] = None,
     studio_root: Optional[Path] = None,
+    scratch_retention_days: int = DEFAULT_OFFLINE_SCRATCH_RETENTION_DAYS,
+    protect_latest_event: bool = True,
+    purge_recent_scratch: bool = False,
+    today: Optional[dt.date] = None,
+    trip_rules: Optional[list[dict[str, Any]]] = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Purge all regenerable build, proxy, export, and `.HEIC`-duplicate `.jpg` bloat for a verified-published project."""
+    """Purge multi-GB exports, QA proxies, `.proxies/`, and `.HEIC`-duplicate `.jpg` bloat on publish, while retaining `Cache_And_Previews/build/` across the active trip & 14-day window for offline FilmCraft playback."""
     cat_p = Path(cat_dir).expanduser().resolve()
     root = (studio_root or get_studio_root()).resolve()
     pub = verify_project_publish_completion(cat_p, studio_root=root)
@@ -716,8 +782,19 @@ def stage_a_purge_published_transients(
         purged_targets.append(f"exports/{ef}")
 
     # 2. External build scratch & QA review proxies (`~/Movies/Cache_And_Previews/...`)
+    # Retain `Cache_And_Previews/build/<YEAR>/<project>/` across the active event & 14-day rolling window
+    # so recent movies remain 100% playable offline in FilmCraft (already outside GDrive & CrashPlan!).
+    retain_scratch, retain_reason = _should_retain_build_scratch_for_offline_playback(
+        cat_p,
+        studio_root=root,
+        today=today,
+        scratch_retention_days=scratch_retention_days,
+        protect_latest_event=protect_latest_event,
+        purge_recent_scratch=purge_recent_scratch,
+        trip_rules=trip_rules,
+    )
     proj_scratch = eff_scratch_root / year_str / cat_p.name
-    if proj_scratch.exists():
+    if proj_scratch.exists() and not retain_scratch:
         candidate_bytes += _dir_size_bytes(proj_scratch)
         purged_targets.append(f"scratch/{year_str}/{cat_p.name}/")
         if not dry_run:
@@ -731,15 +808,23 @@ def stage_a_purge_published_transients(
                 proxy_f.unlink(missing_ok=True)
 
     # 3. Any remaining transient files inside `04_Project_Catalog/<YEAR>/<project>/`
+    # If within the offline-playback window, move them to `proj_scratch` and relink `.fcproj` instead of deleting!
     cat_cls = classify_catalog_project_files(cat_p)
-    for t_entry in cat_cls["transient_entries"]:
-        candidate_bytes += _dir_size_bytes(t_entry)
-        purged_targets.append(f"catalog/{t_entry.name}")
+    cat_transients = list(cat_cls["transient_entries"])
+    if cat_transients:
+        for t_entry in cat_transients:
+            candidate_bytes += _dir_size_bytes(t_entry)
+            act_prefix = "catalog_evacuated" if retain_scratch else "catalog"
+            purged_targets.append(f"{act_prefix}/{t_entry.name}")
         if not dry_run:
-            if t_entry.is_dir() and not t_entry.is_symlink():
-                shutil.rmtree(t_entry, ignore_errors=True)
+            if retain_scratch:
+                _move_catalog_transients_to_scratch_and_relink_fcproj(cat_p, cat_transients, proj_scratch)
             else:
-                t_entry.unlink(missing_ok=True)
+                for t_entry in cat_transients:
+                    if t_entry.is_dir() and not t_entry.is_symlink():
+                        shutil.rmtree(t_entry, ignore_errors=True)
+                    else:
+                        t_entry.unlink(missing_ok=True)
 
     # 4. Raw media folder `.proxies/`, `.flashback_candidates/`, and `.HEIC`-derived `.jpg` duplicates
     if eff_raw and eff_raw.exists():
@@ -765,6 +850,8 @@ def stage_a_purge_published_transients(
         "candidate_mb": cand_mb,
         "freed_mb": cand_mb if not dry_run else 0.0,
         "purged_targets": purged_targets,
+        "scratch_retained_for_offline_playback": retain_scratch,
+        "scratch_retention_reason": retain_reason,
         "master_archive": master_archive_res,
         "dry_run": dry_run,
     }
@@ -2127,11 +2214,12 @@ def stage_b_tier_hot_to_cold_ssd(
             "dry_run": dry_run,
         }
 
-    # Purge Stage A transients first so `.proxies/` & `.HEIC`-duplicate `.jpg` bloat are never copied to cold SSD
+    # Purge Stage A transients (including aged build scratch on cold offload) so `.proxies/` & `.HEIC`-duplicate `.jpg` bloat are never copied to cold SSD
     stage_a_purge_published_transients(
         cat_p,
         raw_media_dir=hot_proj,
         studio_root=root,
+        purge_recent_scratch=True,
         dry_run=dry_run,
     )
 
@@ -3067,6 +3155,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_evac.add_argument("--project", help="Filter by exact project folder name")
     p_evac.add_argument("--grace-minutes", type=float, default=45.0, help="Skip projects written within N minutes (default: 45)")
     p_evac.add_argument("--include-recent", action="store_true", help="Include recently modified projects")
+    p_evac.add_argument("--purge-recent-scratch", action="store_true", help="Purge rather than evacuate build scratch even for <14d / active-event published projects")
     p_evac.add_argument("--dry-run", action="store_true", help="Report actions without modifying files")
 
     p_imp = sub.add_parser("import-stills", help="Import keeper .HEIC/RAW/still originals into ~/Pictures/<YEAR>/<Event_or_Trip> + Lightroom Classic")
@@ -3085,6 +3174,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_life.add_argument("--project", help="Filter by exact project folder name")
     p_life.add_argument("--tier-after-days", type=int, default=45, help="Stage B hot->cold SSD threshold in days (default: 45)")
     p_life.add_argument("--sunset-after-days", type=int, default=365, help="Stage C cold video sunset threshold in days (default: 365)")
+    p_life.add_argument("--scratch-retention-days", type=int, default=DEFAULT_OFFLINE_SCRATCH_RETENTION_DAYS, help="Days to retain Cache_And_Previews/build/ for offline FilmCraft playback (default: 14, plus active event)")
+    p_life.add_argument("--purge-recent-scratch", action="store_true", help="Force Stage A to purge Cache_And_Previews/build/ even for <14d / active-event projects")
     p_life.add_argument("--allow-latest-event", action="store_true", help="Allow offloading/sunsetting projects inside the latest major event")
     p_life.add_argument("--force-without-pressure", action="store_true", help="Override Stage C cold-SSD space-pressure threshold")
     p_life.add_argument("--confirm-sunset", action="store_true", help="Explicit confirmation required for Stage C raw video deletion")
@@ -3151,6 +3242,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     studio_root=root,
                     active_grace_minutes=args.grace_minutes,
                     include_recent=args.include_recent,
+                    purge_recent_scratch=args.purge_recent_scratch,
                     dry_run=args.dry_run,
                 )
             )
@@ -3234,7 +3326,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         stages = ("a", "b", "c") if args.stage == "all" else (args.stage,)
         for cat_p in projects:
             if "a" in stages:
-                results.append(stage_a_purge_published_transients(cat_p, studio_root=root, dry_run=args.dry_run))
+                results.append(
+                    stage_a_purge_published_transients(
+                        cat_p,
+                        studio_root=root,
+                        scratch_retention_days=args.scratch_retention_days,
+                        protect_latest_event=(not args.allow_latest_event),
+                        purge_recent_scratch=args.purge_recent_scratch,
+                        dry_run=args.dry_run,
+                    )
+                )
             if "b" in stages:
                 results.append(
                     stage_b_tier_hot_to_cold_ssd(
