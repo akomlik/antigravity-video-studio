@@ -2272,21 +2272,182 @@ def stage_b_tier_hot_to_cold_ssd(
     }
 
 
+_CRASHPLAN_RESTORE_CWD_PREFIX = (
+    "/Applications/CrashPlan.app/Contents/Library/LaunchServices/CrashPlanService.app/Contents/MacOS/"
+)
+
+
+def _compute_normalized_cold_symlink_target(
+    raw_target: str,
+    *,
+    cold_sym_parent: Path,
+    cold_year_dir: Path,
+    hot_root: Path,
+) -> str:
+    """
+    Normalize a symlink target inside a cold-restored folder (`/Volumes/.../Movies/<YEAR>/<project>`):
+    1. Strips CrashPlan 12.2.0's bogus `/Applications/CrashPlan.app/.../MacOS/` prefix prepended to relative symlinks.
+    2. Resolves relative paths against their original 3-deep `~/Movies/<YEAR>/<project>` location so non-sibling
+       targets (`../../Archival_Pulls/...`, `../../../Pictures/...`) do not break under 4-deep `/Volumes/<SSD>/Movies/<YEAR>/`.
+    3. Keeps intra-year sibling targets (`../<other_project>/...`) as clean portable relative paths when the sibling
+       folder exists on `cold_year_dir`.
+    """
+    orig = (
+        raw_target[len(_CRASHPLAN_RESTORE_CWD_PREFIX) :]
+        if raw_target.startswith(_CRASHPLAN_RESTORE_CWD_PREFIX)
+        else raw_target
+    )
+    if os.path.isabs(orig):
+        return orig
+
+    hot_year_dir = hot_root / cold_year_dir.name
+    rel_inside_year = cold_sym_parent.relative_to(cold_year_dir)
+    hot_parent = hot_year_dir / rel_inside_year
+    lexical_abs = os.path.normpath(os.path.join(str(hot_parent), orig))
+
+    if not Path(lexical_abs).exists() and "/Archival_Pulls/" in lexical_abs:
+        alt = hot_root / "Archival_Pulls" / lexical_abs.split("/Archival_Pulls/", 1)[1]
+        if alt.exists():
+            lexical_abs = str(alt)
+
+    hot_year_prefix = str(hot_year_dir) + os.sep
+    if lexical_abs.startswith(hot_year_prefix):
+        sub = lexical_abs[len(hot_year_prefix) :]
+        sibling_proj = sub.split(os.sep, 1)[0]
+        if (cold_year_dir / sibling_proj).is_dir():
+            return os.path.relpath(str(cold_year_dir / sub), str(cold_sym_parent))
+        return lexical_abs
+    return lexical_abs
+
+
+def _repair_cold_folder_symlinks_and_transients(
+    cold_proj: Path,
+    *,
+    cold_year_dir: Path,
+    hot_root: Path,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Purge restored `.proxies`/`.flashback_candidates` dirs and repair CrashPlan-mangled symlinks in `cold_proj`."""
+    removed_transient_dirs = 0
+    for td_name in (".proxies", ".flashback_candidates"):
+        td = cold_proj / td_name
+        if td.exists() and td.is_dir() and not td.is_symlink():
+            removed_transient_dirs += 1
+            if not dry_run:
+                shutil.rmtree(td)
+
+    repaired_symlinks = 0
+    for sym in sorted(cold_proj.rglob("*")):
+        if not sym.is_symlink():
+            continue
+        if ".proxies" in sym.parts or ".flashback_candidates" in sym.parts:
+            continue
+        raw_target = os.readlink(sym)
+        fixed_target = _compute_normalized_cold_symlink_target(
+            raw_target,
+            cold_sym_parent=sym.parent,
+            cold_year_dir=cold_year_dir,
+            hot_root=hot_root,
+        )
+        if fixed_target != raw_target:
+            repaired_symlinks += 1
+            if not dry_run:
+                sym.unlink()
+                sym.symlink_to(fixed_target)
+    return {"repaired_symlinks": repaired_symlinks, "removed_transient_dirs": removed_transient_dirs}
+
+
+def _find_missing_raw_files_for_cold_link(
+    cold_proj: Path,
+    hot_proj: Path,
+    *,
+    cat_dir: Optional[Path],
+) -> tuple[bool, list[str]]:
+    """
+    Return `(has_active_cprestoretmp, missing_filenames)` checking whether `cold_proj ∪ hot_proj`
+    satisfies all required raw media from `project_manifest.json` and `timeline_spec.json`.
+    """
+    has_tmp = any(p.name.startswith(".cprestoretmp") for p in cold_proj.iterdir())
+    if cat_dir is None or not cat_dir.is_dir():
+        return has_tmp, []
+
+    required: set[str] = set()
+    manifest_p = cat_dir / "project_manifest.json"
+    if manifest_p.exists():
+        try:
+            m_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+            for item in m_data.get("media_inventory", []):
+                fn = item.get("filename") if isinstance(item, dict) else None
+                if fn and not str(fn).startswith("."):
+                    required.add(Path(str(fn)).name)
+        except Exception:
+            pass
+
+    spec_p = cat_dir / "timeline_spec.json"
+    if not required and spec_p.exists():
+        try:
+            s_data = json.loads(spec_p.read_text(encoding="utf-8"))
+            for cut in s_data.get("cuts", []):
+                if not isinstance(cut, dict):
+                    continue
+                raw_src = str(cut.get("source") or cut.get("clip") or cut.get("filename") or "")
+                if not raw_src or "overlays/" in raw_src.replace("\\", "/"):
+                    continue
+                bn = Path(raw_src).name
+                if (
+                    bn.startswith(("polished_", "bookend_", "card_", "overlay_", "ai_", "frame_"))
+                    or "_4k_hero" in bn.lower()
+                    or bn.lower().endswith(("_4k.mp4", "_4k.jpg"))
+                ):
+                    continue
+                required.add(bn)
+        except Exception:
+            pass
+
+    if not required:
+        return has_tmp, []
+
+    present: set[str] = set()
+    for d in (cold_proj, hot_proj):
+        if d.is_dir() and not d.is_symlink():
+            for entry in d.iterdir():
+                if not entry.name.startswith("."):
+                    present.add(entry.name)
+
+    present_low = {x.lower() for x in present}
+    missing: list[str] = []
+    for fn in sorted(required):
+        if fn in present or fn.lower() in present_low:
+            continue
+        stem = Path(fn).stem.lower()
+        if fn.lower().endswith((".jpg", ".jpeg")) and f"{stem}.heic" in present_low:
+            continue
+        # Archival flashbacks (`P114*`, `APC_*`, `IMGP*`) or generated stills living in catalog/Archival_Pulls aren't missing raw clips
+        if (cat_dir / fn).exists():
+            continue
+        missing.append(fn)
+    return has_tmp, missing
+
+
 def link_cold_folders_to_hot(
     *,
     year: Optional[str] = None,
     hot_root: Optional[Path] = None,
     cold_root: Optional[Path] = None,
+    studio_root: Optional[Path] = None,
+    include_incomplete: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """
     Create a single folder-level symlink `~/Movies/<YEAR>/<project> -> /Volumes/Crucial-4T/Movies/<YEAR>/<project>`
-    for every project folder on the external SSD (e.g. after restoring deleted folders from CrashPlan onto Crucial-4T).
-    Merges any leftover local non-transient files into `cold_proj` before replacing stub dirs with the folder symlink,
-    avoiding hundreds of per-file symlinks or `.fcproj` JSON path rewrites!
+    for every completed project folder on the external SSD (e.g. after restoring deleted folders from CrashPlan onto Crucial-4T).
+    Repairs CrashPlan-mangled relative symlinks, merges leftover local non-transient files into `cold_proj` before
+    replacing stub dirs with the folder symlink, and skips folders with active/incomplete CrashPlan restores unless
+    `include_incomplete=True`.
     """
     h_root = (hot_root or get_hot_media_dir()).expanduser().resolve()
     c_root = (cold_root or get_cold_media_dir()).expanduser().resolve()
+    s_root = (studio_root or get_studio_root()).expanduser().resolve()
     if not _is_cold_destination_mounted(c_root) or not c_root.exists():
         return {"status": "cold_drive_unmounted", "cold_root": str(c_root), "linked": []}
 
@@ -2303,12 +2464,60 @@ def link_cold_folders_to_hot(
             if not cold_proj.is_dir() or cold_proj.name.startswith("."):
                 continue
             hot_proj = h_root / yd.name / cold_proj.name
+            cat_dir = s_root / "04_Project_Catalog" / yd.name / cold_proj.name
+
             if hot_proj.is_symlink():
-                actions.append({"project_name": cold_proj.name, "status": "already_symlinked", "symlink": str(hot_proj)})
+                repair_stats = _repair_cold_folder_symlinks_and_transients(
+                    cold_proj,
+                    cold_year_dir=yd,
+                    hot_root=h_root,
+                    dry_run=dry_run,
+                )
+                actions.append(
+                    {
+                        "project_name": cold_proj.name,
+                        "status": "already_symlinked",
+                        "symlink": str(hot_proj),
+                        **repair_stats,
+                    }
+                )
                 continue
+
+            if not include_incomplete:
+                has_tmp, missing_raw = _find_missing_raw_files_for_cold_link(cold_proj, hot_proj, cat_dir=cat_dir)
+                if has_tmp or missing_raw:
+                    repair_stats = (
+                        {"repaired_symlinks": 0, "removed_transient_dirs": 0}
+                        if has_tmp
+                        else _repair_cold_folder_symlinks_and_transients(
+                            cold_proj,
+                            cold_year_dir=yd,
+                            hot_root=h_root,
+                            dry_run=dry_run,
+                        )
+                    )
+                    actions.append(
+                        {
+                            "project_name": cold_proj.name,
+                            "status": "skipped_incomplete_restore",
+                            "active_cprestoretmp": has_tmp,
+                            "missing_raw_count": len(missing_raw),
+                            "missing_sample": missing_raw[:5],
+                            **repair_stats,
+                        }
+                    )
+                    continue
+
+            repair_stats = _repair_cold_folder_symlinks_and_transients(
+                cold_proj,
+                cold_year_dir=yd,
+                hot_root=h_root,
+                dry_run=dry_run,
+            )
+
             if hot_proj.exists() and hot_proj.is_dir():
                 # Merge any remaining local files or symlinks (e.g. .gpx / .HEIC / archival symlinks) into cold_proj,
-                # overwriting any smaller/partial target file so zero bytes can ever be lost before replacing stub with symlink.
+                # overwriting any smaller/partial target file or broken symlink so zero bytes can ever be lost.
                 local_entries = [
                     f
                     for f in sorted(hot_proj.rglob("*"))
@@ -2323,10 +2532,21 @@ def link_cold_folders_to_hot(
                         dst_f = cold_proj / rel_f
                         dst_f.parent.mkdir(parents=True, exist_ok=True)
                         if lf.is_symlink():
-                            if not dst_f.exists() and not dst_f.is_symlink():
-                                dst_f.symlink_to(os.readlink(lf))
-                        elif not dst_f.exists() or dst_f.stat().st_size < lf.stat().st_size:
-                            shutil.copy2(lf, dst_f)
+                            fixed_sym = _compute_normalized_cold_symlink_target(
+                                os.readlink(lf),
+                                cold_sym_parent=dst_f.parent,
+                                cold_year_dir=yd,
+                                hot_root=h_root,
+                            )
+                            if not dst_f.exists():
+                                if dst_f.is_symlink():
+                                    dst_f.unlink()
+                                dst_f.symlink_to(fixed_sym)
+                        else:
+                            if dst_f.is_symlink():
+                                dst_f.unlink()
+                            if not dst_f.exists() or dst_f.stat().st_size < lf.stat().st_size:
+                                shutil.copy2(lf, dst_f)
                     shutil.rmtree(hot_proj)
                     hot_proj.symlink_to(cold_proj, target_is_directory=True)
                 actions.append(
@@ -2336,6 +2556,7 @@ def link_cold_folders_to_hot(
                         "merged_local_files": len(local_entries),
                         "symlink": str(hot_proj),
                         "target": str(cold_proj),
+                        **repair_stats,
                     }
                 )
             else:
@@ -2348,6 +2569,7 @@ def link_cold_folders_to_hot(
                         "status": "symlinked" if not dry_run else "dry_run_symlink",
                         "symlink": str(hot_proj),
                         "target": str(cold_proj),
+                        **repair_stats,
                     }
                 )
     return {"status": "ok", "count": len(actions), "linked": actions, "dry_run": dry_run}
@@ -3188,6 +3410,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p_ln = sub.add_parser("link-cold", help="Create 1 whole-folder symlink in ~/Movies/<YEAR>/ for each project on /Volumes/Crucial-4T/Movies/<YEAR>/")
     p_ln.add_argument("--year", help="Filter by 4-digit year (e.g. 2026)")
+    p_ln.add_argument("--include-incomplete", action="store_true", help="Also symlink folders whose CrashPlan restore is incomplete")
     p_ln.add_argument("--dry-run", action="store_true", help="Preview folder symlinks without modifying ~/Movies/")
 
     p_bo = sub.add_parser("best-of", help="Rank an event/season's videos via YouTube stats + re-mine full raw corpus for Best-Of compilations")
@@ -3215,7 +3438,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if args.command == "link-cold":
-        res = link_cold_folders_to_hot(year=args.year, dry_run=args.dry_run)
+        res = link_cold_folders_to_hot(
+            year=args.year,
+            studio_root=root,
+            include_incomplete=args.include_incomplete,
+            dry_run=args.dry_run,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     if args.command == "best-of":

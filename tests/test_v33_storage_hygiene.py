@@ -1041,6 +1041,74 @@ def test_culled_and_deleted_still_is_tombstoned_and_never_reimported(tmp_path: P
     assert r3["imported_files"] == ["IMG_9817.HEIC"]
 
 
+def test_link_cold_repairs_crashplan_symlinks_and_skips_incomplete_restores(tmp_path: Path):
+    from agvs_core.storage_hygiene import _CRASHPLAN_RESTORE_CWD_PREFIX, link_cold_folders_to_hot
+
+    env = _create_mock_studio(tmp_path)
+    arch_p = env["hot_root"] / "Archival_Pulls" / "LR_Published_4K" / "P1140814.jpg"
+    arch_p.parent.mkdir(parents=True, exist_ok=True)
+    arch_p.write_bytes(b"ARCHIVAL_JPG")
+
+    # 1. Completed cold folder with CrashPlan-mangled relative symlinks + restored `.proxies/`
+    p_done = "2026-11-10_Mallorca_Complete"
+    cold_done = env["cold_root"] / "2026" / p_done
+    hot_done = env["hot_root"] / "2026" / p_done
+    cat_done = env["studio_root"] / "04_Project_Catalog" / "2026" / p_done
+    for d in (cold_done, hot_done, cat_done):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (cold_done / "DJI_0001.MP4").write_bytes(b"4K_VIDEO" * 100)
+    (cold_done / ".proxies").mkdir()
+    (cold_done / ".proxies" / "thumb.jpg").write_bytes(b"THUMB")
+    # CrashPlan 12.2.0 prepends its daemon cwd to restored relative symlinks
+    (cold_done / "P1140814.jpg").symlink_to(
+        _CRASHPLAN_RESTORE_CWD_PREFIX + "../../Archival_Pulls/LR_Published_4K/P1140814.jpg"
+    )
+    (hot_done / "ride.gpx").write_text("<gpx/>", encoding="utf-8")
+    (cat_done / "project_manifest.json").write_text(
+        json.dumps({"media_inventory": [{"filename": "DJI_0001.MP4"}]}),
+        encoding="utf-8",
+    )
+
+    # 2. Incomplete cold folder missing `DJI_0002.MP4` and holding `.cprestoretmp*`
+    p_inc = "2026-12-05_Beetle_Incomplete"
+    cold_inc = env["cold_root"] / "2026" / p_inc
+    hot_inc = env["hot_root"] / "2026" / p_inc
+    cat_inc = env["studio_root"] / "04_Project_Catalog" / "2026" / p_inc
+    for d in (cold_inc, hot_inc, cat_inc):
+        d.mkdir(parents=True, exist_ok=True)
+    (cold_inc / ".cprestoretmp123").write_bytes(b"PARTIAL")
+    (hot_inc / "IMG_9580.HEIC").write_bytes(b"STUB_HEIC")
+    (cat_inc / "project_manifest.json").write_text(
+        json.dumps({"media_inventory": [{"filename": "DJI_0002.MP4"}, {"filename": "IMG_9580.HEIC"}]}),
+        encoding="utf-8",
+    )
+
+    res = link_cold_folders_to_hot(
+        year="2026",
+        hot_root=env["hot_root"],
+        cold_root=env["cold_root"],
+        studio_root=env["studio_root"],
+    )
+    by_name = {item["project_name"]: item for item in res["linked"]}
+
+    assert by_name[p_done]["status"] == "merged_stub_and_symlinked"
+    assert by_name[p_done]["repaired_symlinks"] == 1
+    assert by_name[p_done]["removed_transient_dirs"] == 1
+    assert hot_done.is_symlink() and hot_done.resolve() == cold_done.resolve()
+    assert (cold_done / "ride.gpx").exists()
+    assert not (cold_done / ".proxies").exists()
+    assert (cold_done / "P1140814.jpg").exists() and (cold_done / "P1140814.jpg").resolve() == arch_p.resolve()
+
+    # Incomplete folder is NOT prematurely turned into a symlink!
+    assert by_name[p_inc]["status"] == "skipped_incomplete_restore"
+    assert by_name[p_inc]["active_cprestoretmp"] is True
+    assert by_name[p_inc]["missing_raw_count"] == 1
+    assert not hot_inc.is_symlink()
+    assert (hot_inc / "IMG_9580.HEIC").exists()
+
+
+
 
 
 
