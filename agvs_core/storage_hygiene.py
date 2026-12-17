@@ -2219,21 +2219,25 @@ def link_cold_folders_to_hot(
                 actions.append({"project_name": cold_proj.name, "status": "already_symlinked", "symlink": str(hot_proj)})
                 continue
             if hot_proj.exists() and hot_proj.is_dir():
-                # Merge any remaining local files (e.g. .gpx / .HEIC left behind after earlier raw purge) into cold_proj
-                local_files = [
+                # Merge any remaining local files or symlinks (e.g. .gpx / .HEIC / archival symlinks) into cold_proj,
+                # overwriting any smaller/partial target file so zero bytes can ever be lost before replacing stub with symlink.
+                local_entries = [
                     f
                     for f in sorted(hot_proj.rglob("*"))
-                    if f.is_file()
+                    if (f.is_file() or f.is_symlink())
                     and f.name != ".DS_Store"
                     and ".proxies" not in f.parts
                     and ".flashback_candidates" not in f.parts
                 ]
                 if not dry_run:
-                    for lf in local_files:
+                    for lf in local_entries:
                         rel_f = lf.relative_to(hot_proj)
                         dst_f = cold_proj / rel_f
                         dst_f.parent.mkdir(parents=True, exist_ok=True)
-                        if not dst_f.exists():
+                        if lf.is_symlink():
+                            if not dst_f.exists() and not dst_f.is_symlink():
+                                dst_f.symlink_to(os.readlink(lf))
+                        elif not dst_f.exists() or dst_f.stat().st_size < lf.stat().st_size:
                             shutil.copy2(lf, dst_f)
                     shutil.rmtree(hot_proj)
                     hot_proj.symlink_to(cold_proj, target_is_directory=True)
@@ -2241,7 +2245,7 @@ def link_cold_folders_to_hot(
                     {
                         "project_name": cold_proj.name,
                         "status": "merged_stub_and_symlinked" if not dry_run else "dry_run_merge_and_symlink",
-                        "merged_local_files": len(local_files),
+                        "merged_local_files": len(local_entries),
                         "symlink": str(hot_proj),
                         "target": str(cold_proj),
                     }
