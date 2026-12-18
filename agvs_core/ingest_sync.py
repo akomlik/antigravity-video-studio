@@ -362,7 +362,7 @@ def convert_heic_to_jpg(project_dir: Path) -> None:
 
 def _infer_gpx_timezone_name(project_dir: Path) -> Optional[str]:
     try:
-        gpx_p = select_primary_ride_gpx(project_dir)
+        gpx_p, _ = select_primary_ride_gpx(project_dir, project_name=project_dir.name)
         if not gpx_p:
             return None
         pts, *_ = parse_gpx_with_summary(gpx_p)
@@ -375,6 +375,37 @@ def _infer_gpx_timezone_name(project_dir: Path) -> Optional[str]:
             return "America/Los_Angeles"
     except Exception:
         pass
+    return None
+
+
+def ensure_ride_gpx_if_missing(
+    project_dir: Path,
+    *,
+    skip_autofetch: bool = False,
+    allow_in_tests: bool = False,
+) -> Optional[Path]:
+    """
+    Ensures a `.gpx` telemetry track exists in `project_dir` before `ranger-sync` and speech transcription run.
+    If no `.gpx` file was manually exported, attempts a non-blocking 1Hz stream pull from Strava API for the project's date.
+    """
+    primary_gpx, _ = select_primary_ride_gpx(project_dir, project_name=project_dir.name)
+    if primary_gpx is not None:
+        return primary_gpx
+    if skip_autofetch or os.environ.get("AGVS_OFFLINE") == "1":
+        return None
+    if os.environ.get("PYTEST_CURRENT_TEST") and not allow_in_tests:
+        return None
+    if not re.match(r"^(20\d{2}-\d{2}-\d{2})(?:[_ -]|$)", project_dir.name):
+        return None
+    try:
+        from agvs_core.strava_intel import fetch_and_write_strava_gpx
+
+        fetched = fetch_and_write_strava_gpx(project_dir)
+        if fetched is not None and fetched.exists():
+            print(f"[✓] Auto-fetched Strava 1Hz GPX telemetry -> {fetched.name}")
+            return fetched
+    except Exception as exc:
+        print(f"Note: Strava GPX auto-fetch skipped ({exc})")
     return None
 
 
@@ -543,7 +574,7 @@ def generate_video_proxy_thumb(video_path: Path, proxy_dir: Path, duration_s: fl
     return f".proxies/{thumb_path.name}" if thumb_path.exists() else None
 
 
-def probe_media_file(filepath: Path, proxy_dir: Path) -> dict[str, Any]:
+def probe_media_file(filepath: Path, proxy_dir: Path, *, extract_proxies: bool = True) -> dict[str, Any]:
     """Extracts resolution, aspect ratio, fps, duration, codec, QuickTime GPS, and creation timestamp."""
     ext = filepath.suffix.lower()
     info: dict[str, Any] = {
@@ -606,7 +637,8 @@ def probe_media_file(filepath: Path, proxy_dir: Path) -> dict[str, Any]:
                 loc_iso = tags.get("com.apple.quicktime.location.ISO6709") or tags.get("location")
                 if loc_iso:
                     info["qt_lat"], info["qt_lon"] = parse_iso6709(str(loc_iso))
-        info["proxy_thumb"] = generate_video_proxy_thumb(filepath, proxy_dir, info["duration_s"])
+        if extract_proxies:
+            info["proxy_thumb"] = generate_video_proxy_thumb(filepath, proxy_dir, info["duration_s"])
         head_candidate = proxy_dir / f"{filepath.stem}_head.jpg"
         if head_candidate.exists():
             info["proxy_head_thumb"] = f".proxies/{head_candidate.name}"
@@ -1433,20 +1465,27 @@ def ingest_project_media(
     gpx_anchors: Optional[list[str]] = None,
     apply_anchor_shift: bool = False,
     studio_root: Optional[Path] = None,
+    skip_transcribe: bool = False,
+    force_transcribe: bool = False,
+    transcript_only: bool = False,
+    skip_gpx_autofetch: bool = False,
 ) -> dict[str, Any]:
-    """Full Stage 0 media pre-processor: HEIC->JPG, ranger-sync, GPX telemetry, Storyboard sync, and manifest creation."""
+    """Full Stage 0 media pre-processor: GPX auto-fetch, HEIC->JPG, ranger-sync, synchronized Whisper transcript.md, Storyboard sync, and manifest creation."""
     p_dir = project_dir.expanduser().resolve()
     root = (studio_root or get_studio_root()).expanduser().resolve()
     proxy_dir = p_dir / ".proxies"
 
-    try:
-        from agvs_core.filmcraft_env import verify_filmcraft_environment
+    if not transcript_only:
+        try:
+            from agvs_core.filmcraft_env import verify_filmcraft_environment
 
-        verify_filmcraft_environment(auto_sync_cli=True, check_remote=False)
-    except Exception as exc:
-        print(f"FilmCraft check warning: {exc}")
+            verify_filmcraft_environment(auto_sync_cli=True, check_remote=False)
+        except Exception as exc:
+            print(f"FilmCraft check warning: {exc}")
 
-    convert_heic_to_jpg(p_dir)
+    ensure_ride_gpx_if_missing(p_dir, skip_autofetch=skip_gpx_autofetch)
+    if not transcript_only:
+        convert_heic_to_jpg(p_dir)
     run_bleequp_ranger_sync_if_needed(p_dir, skip_bleequp_sync, force_resync)
 
     primary_gpx, archival_gpx = select_primary_ride_gpx(p_dir, project_name=p_dir.name)
@@ -1466,14 +1505,15 @@ def ingest_project_media(
 
     def _probe_raw_folder_parallel() -> list[dict[str, Any]]:
         raw_files = [f for f in sorted(p_dir.iterdir()) if _is_raw_capture(f)]
+        do_proxies = not transcript_only
         if len(raw_files) <= 1:
-            return [probe_media_file(f, proxy_dir) for f in raw_files]
+            return [probe_media_file(f, proxy_dir, extract_proxies=do_proxies) for f in raw_files]
         proxy_dir.mkdir(parents=True, exist_ok=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(raw_files))) as ex:
-            return list(ex.map(lambda f: probe_media_file(f, proxy_dir), raw_files))
+            return list(ex.map(lambda f: probe_media_file(f, proxy_dir, extract_proxies=do_proxies), raw_files))
 
     media_items = _probe_raw_folder_parallel()
-    if not skip_bleequp_sync and verify_and_refine_bleequp_stop_sync(p_dir, gpx_points, media_items, proxy_dir):
+    if not skip_bleequp_sync and not transcript_only and verify_and_refine_bleequp_stop_sync(p_dir, gpx_points, media_items, proxy_dir):
         media_items = _probe_raw_folder_parallel()
 
     detected_genre = detect_genre(genre, gpx_points, media_items)
@@ -1558,10 +1598,28 @@ def ingest_project_media(
         p_dir, catalog_dir, genre=detected_genre, media_items=media_items
     )
 
+    # Full word-for-word synchronized speech transcription across all synced cameras BEFORE scene selection
+    if not skip_transcribe and any(m.get("media_type") == "video" for m in media_items):
+        try:
+            from agvs_core.roadtrip_offline import transcribe_project_offline
+
+            transcribe_project_offline(
+                p_dir,
+                force=force_transcribe,
+                studio_root=root,
+                write_markdown=True,
+                media_items=media_items,
+                gpx_points=gpx_points,
+                gpx_file_name=gpx_files[0].name if gpx_files else None,
+            )
+        except Exception as exc:
+            print(f"Note: Speech transcription warning ({exc})")
+
     from agvs_core.music_catalog import recommend_music_tracks
 
     multi_cam_overlaps = detect_multi_camera_overlaps(media_items, gpx_points)
     offline_tx_map: dict[str, list[dict[str, Any]]] = {}
+    offline_tx_lang: dict[str, str] = {}
     offline_tx_file = proxy_dir / "offline_transcripts.json"
     if offline_tx_file.exists():
         try:
@@ -1569,11 +1627,19 @@ def ingest_project_media(
             if isinstance(raw_tx, dict):
                 for k_fn, v_tx in raw_tx.items():
                     if isinstance(v_tx, dict) and isinstance(v_tx.get("segments"), list):
-                        offline_tx_map[k_fn] = v_tx["segments"]
-                    elif isinstance(v_tx, list):
+                        if v_tx["segments"]:
+                            offline_tx_map[k_fn] = v_tx["segments"]
+                            offline_tx_lang[k_fn] = str(v_tx.get("language") or "en")
+                    elif isinstance(v_tx, list) and v_tx:
                         offline_tx_map[k_fn] = v_tx
         except Exception:
             pass
+    for item in media_items:
+        fn_item = str(item.get("filename") or "")
+        if fn_item in offline_tx_map:
+            item["offline_dialogue_lang"] = offline_tx_lang.get(fn_item, "en")
+            item["offline_dialogue_segments"] = offline_tx_map[fn_item]
+
     mine_continuous_roll_subclip_anchors(
         media_items,
         multi_camera_overlaps=multi_cam_overlaps,
@@ -1585,6 +1651,7 @@ def ingest_project_media(
         multi_camera_overlaps=multi_cam_overlaps,
     )
 
+    transcript_rel = "transcript.md" if (p_dir / "transcript.md").exists() else None
     manifest: dict[str, Any] = {
         "project_name": p_dir.name,
         "year_bucket": year_folder,
@@ -1592,6 +1659,7 @@ def ingest_project_media(
         "catalog_project_dir": f"04_Project_Catalog/{year_folder}/{p_dir.name}",
         "storyboard_file": storyboard_file,
         "storyboard_status": storyboard_status,
+        "transcript_file": transcript_rel,
         "proxy_thumbnails_dir": ".proxies",
         "detected_genre": detected_genre,
         "gpx_file": gpx_files[0].name if gpx_files else None,
@@ -1609,6 +1677,7 @@ def ingest_project_media(
             "total_media_files": len(media_items),
             "video_count": sum(1 for m in media_items if m["media_type"] == "video"),
             "still_count": sum(1 for m in media_items if m["media_type"] == "still"),
+            "voiced_video_count": len(offline_tx_map),
         },
         "media_inventory": media_items,
     }
@@ -1618,18 +1687,19 @@ def ingest_project_media(
     (p_dir / "project_manifest.json").write_text(serialized, encoding="utf-8")
     print(f"Created {cat_manifest_path} [Genre: {detected_genre} | Storyboard: {storyboard_status}] ({len(media_items)} items).")
 
-    try:
-        from agvs_core.ai_creative import process_project_subclips
+    if not transcript_only:
+        try:
+            from agvs_core.ai_creative import process_project_subclips
 
-        process_project_subclips(p_dir, studio_root=root)
-    except Exception as exc:
-        print(f"Note: Subclip indexing skipped ({exc})")
+            process_project_subclips(p_dir, studio_root=root)
+        except Exception as exc:
+            print(f"Note: Subclip indexing skipped ({exc})")
 
     return manifest
 
 
 def ingest_cli_main(argv: Optional[list[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="Universal media, Storyboard.md & telemetry ingestion for Antigravity.")
+    parser = argparse.ArgumentParser(description="Universal media, Storyboard.md, synchronized Whisper transcript & telemetry ingestion for Antigravity.")
     parser.add_argument("--project-dir", required=True, help="Path to raw media folder")
     parser.add_argument("--genre", default="auto", choices=["auto", "cycling_ride", "hike_outdoor", "social_event", "archival_slideshow"])
     parser.add_argument("--skip-bleequp-sync", action="store_true")
@@ -1646,6 +1716,14 @@ def ingest_cli_main(argv: Optional[list[str]] = None) -> None:
         action="store_true",
         help="Automatically apply ranger-sync shift if visual GPX anchors detect >5s residual clock drift",
     )
+    parser.add_argument(
+        "--transcript-only",
+        action="store_true",
+        help="Fast post-ride transcript mode: sync camera clocks + auto-fetch Strava GPX + write synchronized transcript.md (skipping proxy strips & cloud vision)",
+    )
+    parser.add_argument("--skip-transcribe", action="store_true", help="Skip automatic Metal whisper-cli transcription")
+    parser.add_argument("--force-transcribe", action="store_true", help="Force re-transcription even if cached in .proxies/offline_transcripts.json")
+    parser.add_argument("--skip-gpx-autofetch", action="store_true", help="Skip automatic Strava 1Hz GPX download when no .gpx exists")
     parser.add_argument("--studio-root", default=str(STUDIO_ROOT))
     args = parser.parse_args(argv)
 
@@ -1658,4 +1736,8 @@ def ingest_cli_main(argv: Optional[list[str]] = None) -> None:
         gpx_anchors=args.gpx_anchor,
         apply_anchor_shift=args.apply_anchor_shift,
         studio_root=Path(args.studio_root),
+        skip_transcribe=args.skip_transcribe,
+        force_transcribe=args.force_transcribe,
+        transcript_only=args.transcript_only,
+        skip_gpx_autofetch=args.skip_gpx_autofetch,
     )

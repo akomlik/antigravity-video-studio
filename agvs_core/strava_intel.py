@@ -1381,6 +1381,116 @@ def prepend_youtube_link_to_strava(
     }
 
 
+def fetch_and_write_strava_gpx(
+    project_dir: Path | str,
+    *,
+    activity_id: Optional[int] = None,
+    date: Optional[str] = None,
+) -> Optional[Path]:
+    """
+    Auto-fetches 1Hz GPS + power + HR + cadence streams from Strava v3 API and writes a standard
+    Garmin/Strava-compatible GPX 1.1 file into `project_dir` when no `.gpx` file was manually exported.
+    """
+    from xml.sax.saxutils import escape as xml_escape
+
+    p_dir = Path(project_dir).expanduser().resolve()
+    if not p_dir.is_dir():
+        return None
+
+    inferred_date = date
+    if not inferred_date and activity_id is None:
+        m = re.match(r"^(20\d{2}-\d{2}-\d{2})(?:[_ -]|$)", p_dir.name)
+        if not m:
+            return None
+        inferred_date = m.group(1)
+
+    act = find_activity_by_date_or_recent(activity_id=activity_id, date=inferred_date)
+    act_id = int(act["id"])
+    start_iso = str(act.get("start_date") or "").strip()
+    if not start_iso:
+        return None
+    start_utc = parse_iso_utc(start_iso)
+
+    streams = strava_get(
+        f"/activities/{act_id}/streams",
+        {"keys": "time,latlng,altitude,watts,heartrate,cadence,temp", "key_by_type": "true"},
+    )
+    if not isinstance(streams, dict):
+        return None
+    latlng_data = (streams.get("latlng") or {}).get("data") or []
+    time_data = (streams.get("time") or {}).get("data") or []
+    if not latlng_data or not time_data or len(latlng_data) != len(time_data):
+        return None
+
+    alt_data = (streams.get("altitude") or {}).get("data") or []
+    pwr_data = (streams.get("watts") or {}).get("data") or []
+    hr_data = (streams.get("heartrate") or {}).get("data") or []
+    cad_data = (streams.get("cadence") or {}).get("data") or []
+    tmp_data = (streams.get("temp") or {}).get("data") or []
+
+    raw_name = str(act.get("name") or f"Strava_{act_id}").strip()
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or f"Strava_{act_id}"
+    out_gpx = p_dir / f"{safe_stem}.gpx"
+    sport = str(act.get("sport_type") or act.get("type") or "Ride").lower()
+    gpx_type = "cycling" if "ride" in sport else ("running" if "run" in sport else "hiking")
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            '<gpx creator="AGVS-StravaStreams" version="1.1" '
+            'xmlns="http://www.topografix.com/GPX/1/1" '
+            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+            'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">'
+        ),
+        " <metadata>",
+        f"  <time>{start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}</time>",
+        " </metadata>",
+        " <trk>",
+        f"  <name>{xml_escape(raw_name)}</name>",
+        f"  <type>{xml_escape(gpx_type)}</type>",
+        "  <trkseg>",
+    ]
+
+    for idx, coords in enumerate(latlng_data):
+        if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+            continue
+        lat, lon = coords[0], coords[1]
+        if lat is None or lon is None:
+            continue
+        t_off = float(time_data[idx] or 0.0)
+        pt_utc = start_utc + dt.timedelta(seconds=t_off)
+        ele = alt_data[idx] if idx < len(alt_data) and alt_data[idx] is not None else 0.0
+        pwr = pwr_data[idx] if idx < len(pwr_data) else None
+        hr = hr_data[idx] if idx < len(hr_data) else None
+        cad = cad_data[idx] if idx < len(cad_data) else None
+        atemp = tmp_data[idx] if idx < len(tmp_data) else None
+
+        lines.append(f'   <trkpt lat="{float(lat):.7f}" lon="{float(lon):.7f}">')
+        lines.append(f"    <ele>{float(ele):.1f}</ele>")
+        lines.append(f"    <time>{pt_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}</time>")
+        if pwr is not None or hr is not None or cad is not None or atemp is not None:
+            lines.append("    <extensions>")
+            if pwr is not None:
+                lines.append(f"     <power>{int(round(float(pwr)))}</power>")
+            if hr is not None or cad is not None or atemp is not None:
+                lines.append("     <gpxtpx:TrackPointExtension>")
+                if atemp is not None:
+                    lines.append(f"      <gpxtpx:atemp>{int(round(float(atemp)))}</gpxtpx:atemp>")
+                if hr is not None:
+                    lines.append(f"      <gpxtpx:hr>{int(round(float(hr)))}</gpxtpx:hr>")
+                if cad is not None:
+                    lines.append(f"      <gpxtpx:cad>{int(round(float(cad)))}</gpxtpx:cad>")
+                lines.append("     </gpxtpx:TrackPointExtension>")
+            lines.append("    </extensions>")
+        lines.append("   </trkpt>")
+
+    lines.extend(["  </trkseg>", " </trk>", "</gpx>", ""])
+    tmp_out = out_gpx.with_suffix(".gpx.tmp")
+    tmp_out.write_text("\n".join(lines), encoding="utf-8")
+    tmp_out.replace(out_gpx)
+    return out_gpx
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AGVS Strava v3 Intelligence & Clip Matcher")
     parser.add_argument("--setup", action="store_true", help="Run interactive browser OAuth flow and save tokens to Keychain + 1Password.")

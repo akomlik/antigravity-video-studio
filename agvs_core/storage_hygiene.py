@@ -86,6 +86,7 @@ SUNSET_RAW_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".lrf", ".thm"}
 
 RECIPE_EXACT_FILENAMES = {
     "storyboard.md",
+    "transcript.md",
     "timeline_spec.json",
     "narration_scripts.json",
     "project_manifest.json",
