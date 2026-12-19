@@ -132,7 +132,7 @@ def test_varied_v1_transitions_and_handle_safe_alignment(tmp_path: Path):
     assert len(trs) >= 6
     assert "light_leak" in tr_effects
     assert "film_dissolve" in tr_effects
-    assert all(eff not in ("push", "slide", "soft_wipe", "blur_dissolve") for eff in tr_effects)
+    assert all(eff not in ("push", "slide", "soft_wipe", "blur_dissolve", "light_sweep") for eff in tr_effects)
     assert tr_effects[-1] == "dip_to_black"
     # Cut 6 (Still) -> Cut 7 (Movie at src_in=0.0) must use EndAtCut so Movie B doesn't read negative pre-roll
     tr_6_to_7 = next(t for t in trs if t["to"] == v1["items"][6]["id"])
@@ -240,6 +240,92 @@ def test_plumb_vertical_walls_and_iphone_gyro_level_prevent_perspective_roof_til
     pisa_im = _rotate_and_crop_inscribed(im_bldg, -8.4)
     pisa_lean = detect_vertical_plumb_lean_deg(pisa_im)
     assert abs(pisa_lean) >= 6.5, f"Expected strong 'Tower of Pisa' lean detection, got {pisa_lean}"
+
+
+def test_vertical_3x4_portrait_close_face_never_clips_chin_or_forehead() -> None:
+    """Regression test (IMG_1218 Saratoga Mimi's 3:4 portrait): full face + chin must stay inside 16:9 across all 5 keyframes."""
+    det = {
+        "faces": [{"x": 0.44085, "y": 0.51690, "w": 0.25691, "h": 0.19189, "area": 0.04930}],
+        "humans": [{"x": 0.50195, "y": 0.66083, "w": 0.98828, "h": 0.68708, "area": 0.67903}],
+        "objects": [
+            {"x": 0.52055, "y": 0.67468, "w": 0.95889, "h": 0.64185, "area": 0.61546},
+            {"x": 0.34131, "y": 0.19424, "w": 0.36133, "h": 0.14911, "area": 0.05388},
+        ],
+        "attention": [{"x": 0.50232, "y": 0.48804, "w": 0.42603, "h": 0.42725, "area": 0.18202}],
+        "signs": [],
+    }
+    src_w, src_h = 1936, 2592
+    anchors = extract_story_anchors(det, src_w, src_h)
+    assert anchors["kind"] == "single_person_close"
+
+    eff, _ = build_ken_burns_keyframes("pull_out_from_subject", anchors, duration_s=5.3, src_w=src_w, src_h=src_h)
+    pos_kfs = eff["params"]["position"]["keyframes"]
+    scl_kfs = eff["params"]["scale"]["keyframes"]
+    fy, fh = 0.51690, 0.19189
+
+    for idx, (pkf, skf) in enumerate(zip(pos_kfs, scl_kfs)):
+        pv = pkf["value"]["Vec2"]
+        sv = float(skf["value"]["Float"])
+        _assert_zero_black_borders(sv, pv["x"], pv["y"], src_w, src_h)
+        k = sv / 100.0
+        forehead_y = pv["y"] + k * ((fy - fh * 0.52) - 0.5) * src_h
+        chin_y = pv["y"] + k * ((fy + fh * 0.62) - 0.5) * src_h
+        assert forehead_y >= 80.0, f"Keyframe {idx} clipped forehead: y={forehead_y:.1f}"
+        assert chin_y <= 1980.0, f"Keyframe {idx} clipped chin: y={chin_y:.1f} (was 2576px before fix!)"
+
+
+def test_director_pull_out_from_flower_garden_to_wide_building() -> None:
+    """Regression test (IMG_0088): narrow zoom_start=1.85 on flower garden [0.54, 0.75] pulls out to full wide 1.006x building."""
+    src_w, src_h = 5712, 3213
+    anchors = {
+        "kind": "scenic_vista",
+        "primary": (0.54, 0.75),
+        "secondary": (0.50, 0.50),
+        "face_top_v": None,
+        "face_bottom_v": None,
+        "group_span_w": 0.0,
+        "zoom_start": 1.85,
+        "zoom_end": 1.006,
+        "target_screen_xy": (0.50, 0.56),
+    }
+    eff, _ = build_ken_burns_keyframes("pull_out_from_subject", anchors, duration_s=5.5, src_w=src_w, src_h=src_h)
+    scl_kfs = eff["params"]["scale"]["keyframes"]
+    pos_kfs = eff["params"]["position"]["keyframes"]
+    s0 = float(scl_kfs[0]["value"]["Float"])
+    s1 = float(scl_kfs[-1]["value"]["Float"])
+    assert s0 > s1 * 1.75, f"Expected >=1.75x zoom pull-out, got s0={s0} -> s1={s1}"
+    for pkf, skf in zip(pos_kfs, scl_kfs):
+        pv = pkf["value"]["Vec2"]
+        _assert_zero_black_borders(float(skf["value"]["Float"]), pv["x"], pv["y"], src_w, src_h)
+
+
+def test_wide_edge_couple_selfie_never_clips_outer_left_or_right_face() -> None:
+    """Regression test (IMG_0110 Mi Casa selfie): wide outer faces at x=0.157 and x=0.883 must both stay inside [15..3825]."""
+    det = {
+        "faces": [
+            {"x": 0.15656, "y": 0.35657, "w": 0.17691, "h": 0.31451, "area": 0.05564},
+            {"x": 0.88292, "y": 0.37443, "w": 0.14453, "h": 0.25695, "area": 0.03714},
+        ],
+        "humans": [],
+        "objects": [],
+        "attention": [{"x": 0.50, "y": 0.45, "w": 0.80, "h": 0.70, "area": 0.56}],
+        "signs": [],
+    }
+    src_w, src_h = 3792, 2133
+    anchors = extract_story_anchors(det, src_w, src_h)
+    for style in ("push_in_to_subject", "pull_out_from_subject", "pan_left_to_right"):
+        eff, _ = build_ken_burns_keyframes(style, anchors, duration_s=4.5, src_w=src_w, src_h=src_h)
+        for pkf, skf in zip(eff["params"]["position"]["keyframes"], eff["params"]["scale"]["keyframes"]):
+            pv = pkf["value"]["Vec2"]
+            sv = float(skf["value"]["Float"])
+            _assert_zero_black_borders(sv, pv["x"], pv["y"], src_w, src_h)
+            k = sv / 100.0
+            left_x = pv["x"] + k * ((0.15656 - 0.17691 * 0.46) - 0.5) * src_w
+            right_x = pv["x"] + k * ((0.88292 + 0.14453 * 0.46) - 0.5) * src_w
+            assert left_x >= 15.0, f"{style} clipped left face: {left_x:.1f}"
+            assert right_x <= 3825.0, f"{style} clipped right face: {right_x:.1f}"
+
+
 
 
 

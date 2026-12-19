@@ -394,7 +394,7 @@ def build_vector_badge_layers(
     est_sub_target_w = min(full_sub_w, max_single_line_w)
     est_pill_w = (_estimate_inter_text_width_px(clean_pill.upper(), 34.0, bold=True) + 120.0) if clean_pill else 0.0
 
-    raw_card_w = max(1760.0, min(max_raw_card_w, max(est_title_w, est_sub_target_w, est_pill_w) + pad_horiz))
+    raw_card_w = max(1120.0, min(max_raw_card_w, max(est_title_w, est_sub_target_w, est_pill_w) + pad_horiz + 48.0))
     card_w = round(raw_card_w * sx, 1)
     raw_inner_box_w = max(420.0, raw_card_w - 108.0)
 

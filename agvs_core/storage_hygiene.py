@@ -1032,11 +1032,9 @@ def resolve_cataloged_movie_still_photo_ids(
 
     sb_txt = (cat_p / "Storyboard.md").read_text(encoding="utf-8", errors="replace") if (cat_p / "Storyboard.md").exists() else ""
     by_st_ctx: dict[str, list[tuple[str, str]]] = {}
-    skip_prefixes = ("bleequp_", "video_", "dji_", "card_", "polaroid_", "badge_", "bookend_", "thumb", "corner_map", "climb_", "hud_", "lower_third", "split_")
+    skip_prefixes = ("video_", "dji_", "card_", "polaroid_", "badge_", "bookend_", "thumb", "corner_map", "climb_", "hud_", "lower_third", "split_")
     for st, src, ctx in used_entries:
         if any(st.startswith(p) for p in skip_prefixes):
-            continue
-        if st.startswith("img_") and len(st) > 12 and st[4:].isdigit():
             continue
         by_st_ctx.setdefault(st, []).append((src, ctx))
 
@@ -1277,18 +1275,20 @@ def discover_keeper_stills(
             continue
 
         m_item = manifest_by_name.get(entry.name.lower()) or manifest_by_stem.get(entry.stem.lower()) or {}
-        if is_bleequp_rover_still(entry, m_item):
-            skipped_rover.append(entry.name)
-            continue
-        if ext in STANDALONE_JPEG_EXTS:
-            if not include_standalone_jpegs or entry.name.lower().startswith("thumbnail"):
-                skipped_non_master_jpg.append(entry.name)
-                continue
+        is_featured_still = entry.stem.lower() in featured_stems
         ed = m_item.get("editorial") or {}
         is_cal = bool(ed.get("calibration_clock_only")) or "bigclock" in str(ed.get("notes") or "").lower()
-        if is_cal and entry.stem.lower() not in featured_stems:
+        if is_cal and not is_featured_still:
             skipped_calibration.append(entry.name)
             continue
+        if is_bleequp_rover_still(entry, m_item):
+            if not is_featured_still or is_cal:
+                skipped_rover.append(entry.name)
+                continue
+        elif ext in STANDALONE_JPEG_EXTS:
+            if (not include_standalone_jpegs and not is_featured_still) or entry.name.lower().startswith("thumbnail"):
+                skipped_non_master_jpg.append(entry.name)
+                continue
 
         ts_utc = _parse_iso_utc(m_item.get("creation_time_utc"))
         if ts_utc is None:

@@ -743,9 +743,16 @@ def extract_story_anchors(det: dict[str, Any], src_w: int, src_h: int) -> dict[s
         vf = sum(float(f["y"]) * max(1e-4, float(f.get("area", 0.01))) for f in faces) / tot_a
         min_left = min(float(f["x"]) - float(f.get("w", 0.04)) * 0.5 for f in faces)
         max_right = max(float(f["x"]) + float(f.get("w", 0.04)) * 0.5 for f in faces)
-        face_top = min(float(f["y"]) - float(f.get("h", 0.06)) * 1.45 for f in faces)
+        face_top = min(
+            float(f["y"]) - float(f.get("h", 0.06)) * (1.45 if float(f.get("h", 0.06)) <= 0.11 else 0.98)
+            for f in faces
+        )
+        face_bottom = max(float(f["y"]) + float(f.get("h", 0.06)) * 0.72 for f in faces)
         if humans:
-            face_top = min(face_top, min(float(h["y"]) - float(h.get("h", 0.4)) * 0.50 for h in humans))
+            # Only incorporate a human box top when it stays within <= 0.12 above the face (never a wall painting above!)
+            cand_htop = min(float(h["y"]) - float(h.get("h", 0.4)) * 0.50 for h in humans)
+            if cand_htop >= face_top - 0.12:
+                face_top = min(face_top, cand_htop)
         sec_u = _clamp(0.55 if uf < 0.48 else 0.45, 0.30, 0.70)
         sec_v = _clamp(vf + 0.14, 0.45, 0.66)
         return {
@@ -753,6 +760,9 @@ def extract_story_anchors(det: dict[str, Any], src_w: int, src_h: int) -> dict[s
             "primary": (_clamp(uf, 0.20, 0.80), _clamp(vf + 0.03, 0.16, 0.68)),
             "secondary": (sec_u, sec_v),
             "face_top_v": max(0.0, face_top),
+            "face_bottom_v": min(1.0, face_bottom),
+            "face_left_u": max(0.0, min_left),
+            "face_right_u": min(1.0, max_right),
             "group_span_w": max(0.10, max_right - min_left),
         }
 
@@ -761,14 +771,18 @@ def extract_story_anchors(det: dict[str, Any], src_w: int, src_h: int) -> dict[s
         f = faces[0]
         fx, fy = float(f["x"]), float(f["y"])
         fh = float(f.get("h", 0.07))
-        # Account for forehead + cycling helmet/hat above Vision's eyebrow-to-chin box!
-        face_top = max(0.0, fy - fh * 1.45)
+        # Distant cycling helmet shots (`fh <= 0.11`) need `1.45 * fh` above face center; close-up portraits (`fh > 0.11`)
+        # use `0.98 * fh` so empty wall/paintings above hair never push the chin off the bottom of a 16:9 viewport!
+        head_mult = 1.45 if fh <= 0.11 else 0.98
+        face_top = max(0.0, fy - fh * head_mult)
+        face_bottom = min(1.0, fy + fh * 0.74)
         body_bottom = fy + fh * 2.0
         sec_u = 0.54 if fx <= 0.5 else 0.46
         if humans:
             hm = humans[0]
             hm_top = max(0.0, float(hm["y"]) - float(hm.get("h", 0.4)) * 0.50)
-            face_top = min(face_top, hm_top)
+            if hm_top >= face_top - 0.10:
+                face_top = min(face_top, hm_top)
             body_bottom = max(body_bottom, float(hm["y"]) + float(hm.get("h", 0.4)) * 0.5)
             sec_u = float(hm["x"])
         if objs:
@@ -777,15 +791,20 @@ def extract_story_anchors(det: dict[str, Any], src_w: int, src_h: int) -> dict[s
             # Bias secondary anchor toward companion object (e.g., bicycle beside rider!)
             sec_u = _clamp(0.45 * sec_u + 0.55 * float(ob["x"]) + 0.35 * (float(ob["x"]) - fx), 0.24, 0.76)
 
-        has_lower_story = (body_bottom - fy) >= 0.32 or fy <= 0.28
-        prim_v = _clamp(fy + 0.07, 0.17, 0.55)
-        sec_v = _clamp(max(fy + 0.44, min(0.76, body_bottom - 0.16)), 0.54, 0.78) if has_lower_story else _clamp(0.52, 0.40, 0.65)
+        is_portrait_aspect = (src_w / max(1.0, float(src_h))) < 0.92
+        has_lower_story = (not is_portrait_aspect) and ((body_bottom - fy) >= 0.32 or fy <= 0.28)
+        prim_v = _clamp(fy if is_portrait_aspect else (fy + 0.07), 0.17, 0.56)
+        sec_v = _clamp(max(fy + 0.44, min(0.76, body_bottom - 0.16)), 0.54, 0.78) if has_lower_story else _clamp(fy + 0.04, 0.38, 0.62)
+        fw = float(f.get("w", 0.06))
         return {
             "kind": "single_person_full" if has_lower_story else "single_person_close",
             "primary": (_clamp(fx, 0.20, 0.80), prim_v),
             "secondary": (_clamp(sec_u, 0.24, 0.76), sec_v),
             "face_top_v": face_top,
-            "group_span_w": float(f.get("w", 0.06)),
+            "face_bottom_v": face_bottom,
+            "face_left_u": max(0.0, fx - fw * 0.50),
+            "face_right_u": min(1.0, fx + fw * 0.50),
+            "group_span_w": fw,
         }
 
     # 3. Two distinct objects separated vertically (e.g., IMG_9894: camera head on top of rescued mini-tripod!)
@@ -856,14 +875,22 @@ def solve_viewport_for_focus(
     seq_h: int = 2160,
     target_screen_xy: tuple[float, float] = (0.50, 0.50),
     face_top_v: float | None = None,
+    face_bottom_v: float | None = None,
+    face_left_u: float | None = None,
+    face_right_u: float | None = None,
 ) -> tuple[float, tuple[float, float]]:
     """
     Convert normalized photo point (u, v) in [0..1]^2 and `zoom_mult >= 1.005` into
     FilmCraft `(scale_pct, (pos_x, pos_y))` guaranteed to cover `[0..seq_w] x [0..seq_h]`
-    edge-to-edge with ZERO 1px black borders while protecting head/helmet clearance.
+    edge-to-edge with ZERO 1px black borders while protecting head, chin, and left/right outer face edges!
     """
     min_cover_scale = max(seq_w / max(1, src_w), seq_h / max(1, src_h)) * 100.0
-    scale_pct = round(min_cover_scale * max(1.006, float(zoom_mult)), 2)
+    eff_zoom = max(1.006, float(zoom_mult))
+    if face_left_u is not None and face_right_u is not None and (face_right_u - face_left_u) > 0.05:
+        max_horiz_scale = (0.955 * seq_w) / max(1.0, (float(face_right_u) - float(face_left_u)) * src_w) * 100.0
+        max_horiz_zoom = max(1.006, max_horiz_scale / max(1e-6, min_cover_scale))
+        eff_zoom = min(eff_zoom, max_horiz_zoom)
+    scale_pct = round(min_cover_scale * eff_zoom, 2)
     k = scale_pct / 100.0
     wr = src_w * k
     hr = src_h * k
@@ -872,12 +899,49 @@ def solve_viewport_for_focus(
     pos_x = tx - k * (float(u) - 0.5) * src_w
     pos_y = ty - k * (float(v) - 0.5) * src_h
 
-    # Ensure top of face/helmet has >= 8.5% screen headroom (sky/space above helmet!) whenever possible within photo bounds
-    if face_top_v is not None:
+    # Ensure outer left/right faces (e.g. wide 2-person restaurant selfies like IMG_0110) never clip off X bezels
+    if face_left_u is not None and face_right_u is not None:
+        left_screen_x = pos_x + k * (float(face_left_u) - 0.5) * src_w
+        right_screen_x = pos_x + k * (float(face_right_u) - 0.5) * src_w
+        min_face_x = 0.018 * seq_w
+        max_face_x = 0.982 * seq_w
+        if (right_screen_x - left_screen_x) > (max_face_x - min_face_x):
+            pos_x += (0.50 * seq_w - 0.5 * (left_screen_x + right_screen_x))
+        else:
+            if left_screen_x < min_face_x:
+                pos_x += (min_face_x - left_screen_x)
+            right_after = pos_x + k * (float(face_right_u) - 0.5) * src_w
+            if right_after > max_face_x:
+                pos_x -= (right_after - max_face_x)
+
+    # Ensure top of face/helmet has >= 6.5% screen headroom AND chin (`face_bottom_v`) stays <= 89.5% screen height
+    if face_top_v is not None and face_bottom_v is not None:
+        head_screen_y = pos_y + k * (float(face_top_v) - 0.5) * src_h
+        chin_screen_y = pos_y + k * (float(face_bottom_v) - 0.5) * src_h
+        min_head_y = 0.065 * seq_h
+        max_chin_y = 0.895 * seq_h
+        face_px_span = chin_screen_y - head_screen_y
+        avail_span = max_chin_y - min_head_y
+        if face_px_span > avail_span:
+            # Close-up / 3:4 portrait where head-to-chin is tall: center [face_top_v .. face_bottom_v] cleanly!
+            mid_face_y = 0.5 * (head_screen_y + chin_screen_y)
+            pos_y += (0.485 * seq_h - mid_face_y)
+        else:
+            if head_screen_y < min_head_y:
+                pos_y += (min_head_y - head_screen_y)
+            chin_after = pos_y + k * (float(face_bottom_v) - 0.5) * src_h
+            if chin_after > max_chin_y:
+                pos_y -= (chin_after - max_chin_y)
+    elif face_top_v is not None:
         head_screen_y = pos_y + k * (float(face_top_v) - 0.5) * src_h
         min_head_y = 0.085 * seq_h
         if head_screen_y < min_head_y:
             pos_y += (min_head_y - head_screen_y)
+    elif face_bottom_v is not None:
+        chin_screen_y = pos_y + k * (float(face_bottom_v) - 0.5) * src_h
+        max_chin_y = 0.895 * seq_h
+        if chin_screen_y > max_chin_y:
+            pos_y -= (chin_screen_y - max_chin_y)
 
     min_px = seq_w - wr / 2.0
     max_px = wr / 2.0
@@ -991,16 +1055,25 @@ def build_ken_burns_keyframes(
     u1, v1 = anchors["primary"]
     u0, v0 = anchors["secondary"]
     face_top_v = anchors.get("face_top_v")
+    face_bottom_v = anchors.get("face_bottom_v")
+    face_left_u = anchors.get("face_left_u")
+    face_right_u = anchors.get("face_right_u")
+    f_bounds = {
+        "face_top_v": face_top_v,
+        "face_bottom_v": face_bottom_v,
+        "face_left_u": face_left_u,
+        "face_right_u": face_right_u,
+    }
     group_span_w = float(anchors.get("group_span_w", 0.0) or 0.0)
     aspect = src_w / max(1.0, float(src_h))
     is_tall = aspect <= 1.62
 
-    # Cap max zoom to calm documentary cadence (1.18x default) so outer faces never clip and stills never whip,
-    # unless an explicit director zoom target (`zoom_end`) is requested on a high-res frame.
-    max_close_z = 1.18
+    # Cap max zoom to calm documentary cadence (1.18x default, 1.07x on 3:4 vertical portraits whose 16:9 cover
+    # already magnifies height ~2x) so faces/chins never clip, unless an explicit director zoom is requested.
+    max_close_z = 1.07 if aspect < 0.92 else 1.18
     if group_span_w > 0.35:
-        max_close_z = max(1.08, min(1.16, 0.78 / max(0.35, group_span_w)))
-    if anchors.get("zoom_end") is not None:
+        max_close_z = max(1.06 if aspect < 0.92 else 1.08, min(max_close_z, 0.78 / max(0.35, group_span_w)))
+    if anchors.get("zoom_end") is not None and style != "pull_out_from_subject":
         max_close_z = max(1.02, float(anchors["zoom_end"]))
     z_start_override = float(anchors["zoom_start"]) if anchors.get("zoom_start") is not None else None
     target_xy_override = anchors.get("target_screen_xy")
@@ -1024,38 +1097,55 @@ def build_ken_burns_keyframes(
             end_ty = 0.40
         s0, p0 = solve_viewport_for_focus(u0, low_v, z_start, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.54))
         s1, p1 = solve_viewport_for_focus(
-            u1, high_v, z_end, src_w, src_h, seq_w, seq_h, target_screen_xy=(end_tx, end_ty), face_top_v=face_top_v
+            u1, high_v, z_end, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=(end_tx, end_ty), **f_bounds,
         )
     elif style == "tilt_down_discover":
         high_v = min(v0 if v0 < v1 else 0.26, 0.30)
         low_v = min(0.58, max(v1 if v1 > 0.46 else 0.56, 0.52))
-        z_start = 1.16 if is_tall else 1.22
-        z_end = 1.06 if is_tall else 1.10
+        z_start = (1.07 if aspect < 0.92 else 1.16) if is_tall else 1.22
+        z_end = (1.02 if aspect < 0.92 else 1.06) if is_tall else 1.10
         s0, p0 = solve_viewport_for_focus(
-            u0, high_v, z_start, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.42), face_top_v=face_top_v
+            u0, high_v, z_start, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=(0.50, 0.42), **f_bounds,
         )
         s1, p1 = solve_viewport_for_focus(
-            u1, low_v, z_end, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.52), face_top_v=face_top_v
+            u1, low_v, z_end, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=(0.50, 0.52), **f_bounds,
         )
     elif style == "pull_out_from_subject":
+        pull_z0 = z_start_override if z_start_override is not None else max_close_z
+        pull_z1 = max(1.006, float(anchors["zoom_end"])) if anchors.get("zoom_end") is not None else 1.015
+        if pull_z0 < pull_z1:
+            pull_z0, pull_z1 = pull_z1, pull_z0
+        start_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.44 if face_bottom_v is None else 0.49)
         s0, p0 = solve_viewport_for_focus(
-            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.44), face_top_v=face_top_v
+            u1, v1, pull_z0, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=start_txy, **f_bounds,
         )
-        mid_u = 0.5 * u1 + 0.5 * 0.50
-        mid_v = _clamp(0.55 * v1 + 0.45 * 0.50, 0.28, 0.62)
+        if pull_z1 <= 1.012 and z_start_override is not None and face_top_v is None:
+            mid_u, mid_v = 0.50, 0.50
+            end_txy = (0.50, 0.50)
+        else:
+            mid_u = 0.5 * u1 + 0.5 * 0.50
+            mid_v = _clamp(0.55 * v1 + 0.45 * 0.50, 0.28, 0.62)
+            end_txy = (0.50, 0.48 if face_bottom_v is None else 0.50)
         s1, p1 = solve_viewport_for_focus(
-            mid_u, mid_v, 1.015, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.48), face_top_v=face_top_v
+            mid_u, mid_v, pull_z1, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=end_txy, **f_bounds,
         )
     elif style == "push_in_to_subject":
         push_u0 = u0 if anchors.get("explicit_start") else (0.5 * u0 + 0.5 * 0.50)
         push_v0 = v0 if anchors.get("explicit_start") else _clamp(v0, 0.34, 0.62)
         push_z0 = z_start_override if z_start_override is not None else 1.02
-        push_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.45)
+        push_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.45 if face_bottom_v is None else 0.49)
         s0, p0 = solve_viewport_for_focus(
-            push_u0, push_v0, push_z0, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v
+            push_u0, push_v0, push_z0, src_w, src_h, seq_w, seq_h,
+            **f_bounds,
         )
         s1, p1 = solve_viewport_for_focus(
-            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=push_txy, face_top_v=face_top_v
+            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=push_txy, **f_bounds,
         )
     elif style == "pan_left_to_right":
         if anchors.get("explicit_start"):
@@ -1066,14 +1156,16 @@ def build_ken_burns_keyframes(
             right_u = max(0.64, u0 if u1 < 0.48 else u1)
             left_v = _clamp(v1 if u1 <= u0 else v0, 0.30, 0.65)
             right_v = _clamp(v0 if u1 <= u0 else v1, 0.30, 0.65)
-        pan_z0 = z_start_override if z_start_override is not None else 1.14
-        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else 1.08
+        pan_z0 = z_start_override if z_start_override is not None else (1.07 if aspect < 0.92 else 1.14)
+        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else (1.04 if aspect < 0.92 else 1.08)
         pan_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.50)
         s0, p0 = solve_viewport_for_focus(
-            left_u, left_v, pan_z0, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
+            left_u, left_v, pan_z0, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=pan_txy, **f_bounds,
         )
         s1, p1 = solve_viewport_for_focus(
-            right_u, right_v, pan_z1, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
+            right_u, right_v, pan_z1, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=pan_txy, **f_bounds,
         )
     elif style == "pan_right_to_left":
         if anchors.get("explicit_start"):
@@ -1084,21 +1176,28 @@ def build_ken_burns_keyframes(
             left_u = min(0.36, u0 if u1 > 0.52 else u1)
             right_v = _clamp(v1 if u1 >= u0 else v0, 0.30, 0.65)
             left_v = _clamp(v0 if u1 >= u0 else v1, 0.30, 0.65)
-        pan_z0 = z_start_override if z_start_override is not None else 1.14
-        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else 1.08
+        pan_z0 = z_start_override if z_start_override is not None else (1.07 if aspect < 0.92 else 1.14)
+        pan_z1 = float(anchors["zoom_end"]) if anchors.get("zoom_end") is not None else (1.04 if aspect < 0.92 else 1.08)
         pan_txy = tuple(target_xy_override) if target_xy_override else (0.50, 0.50)
         s0, p0 = solve_viewport_for_focus(
-            right_u, right_v, pan_z0, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
+            right_u, right_v, pan_z0, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=pan_txy, **f_bounds,
         )
         s1, p1 = solve_viewport_for_focus(
-            left_u, left_v, pan_z1, src_w, src_h, seq_w, seq_h, target_screen_xy=pan_txy, face_top_v=face_top_v
+            left_u, left_v, pan_z1, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=pan_txy, **f_bounds,
         )
     else:  # diagonal_reveal_in
         start_u = _clamp(0.72 if u1 < 0.50 else 0.28, 0.22, 0.78)
         start_v = _clamp(0.66 if v1 < 0.50 else 0.34, 0.26, 0.72)
-        s0, p0 = solve_viewport_for_focus(start_u, start_v, 1.06, src_w, src_h, seq_w, seq_h, face_top_v=face_top_v)
+        s0, p0 = solve_viewport_for_focus(
+            start_u, start_v, 1.02 if aspect < 0.92 else 1.06, src_w, src_h, seq_w, seq_h,
+            **f_bounds,
+        )
         s1, p1 = solve_viewport_for_focus(
-            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h, target_screen_xy=(0.50, 0.45), face_top_v=face_top_v
+            u1, v1, max_close_z, src_w, src_h, seq_w, seq_h,
+            target_screen_xy=(0.50, 0.45 if face_bottom_v is None else 0.49),
+            **f_bounds,
         )
 
     # 5-Keyframe Smooth Reveal + Mandatory Post-Reveal Landing Hold:
@@ -1180,15 +1279,14 @@ def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
             },
         }
     if kind == "light_sweep":
-        angle = 68.0 if (seed_idx % 2 == 0) else -68.0
+        # Retired: bright diagonal white line across faces looks harsh/unappealing; map cleanly to organic luma_fade.
         return {
-            "effect": "light_sweep",
+            "effect": "luma_fade",
             "enabled": True,
             "params": {
-                "amount": {"value": {"Float": 38.0}},
-                "angle": {"value": {"Float": angle}},
-                "color": {"value": {"Color": [1.0, 0.95, 0.84, 1.0]}},
-                "width": {"value": {"Float": 520.0}},
+                "source": {"value": {"Choice": seed_idx % 2}},
+                "softness": {"value": {"Float": 38.0}},
+                "invert": {"value": {"Bool": False}},
             },
         }
     if kind == "lens_blur":
@@ -1196,7 +1294,7 @@ def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
             "effect": "lens_blur",
             "enabled": True,
             "params": {
-                "radius": {"value": {"Float": 28.0}},
+                "radius": {"value": {"Float": 18.0}},
             },
         }
     if kind == "cross_zoom":
@@ -1287,7 +1385,6 @@ def _make_transition_effect(kind: str, seed_idx: int = 0) -> dict[str, Any]:
 
 _STILL_TO_STILL_CYCLE: tuple[str, ...] = (
     "film_dissolve",
-    "light_sweep",
     "lens_blur",
     "luma_fade",
     "film_roll",
@@ -1296,7 +1393,6 @@ _STILL_TO_STILL_CYCLE: tuple[str, ...] = (
 
 _VIDEO_STILL_CYCLE: tuple[str, ...] = (
     "lens_blur",
-    "light_sweep",
     "luma_fade",
     "film_dissolve",
     "cross_zoom",
@@ -1307,7 +1403,7 @@ _FLASHBACK_CYCLE: tuple[str, ...] = (
     "light_leak",
     "film_roll",
     "lens_blur",
-    "light_sweep",
+    "luma_fade",
     "film_dissolve",
 )
 
@@ -1385,7 +1481,7 @@ def plan_v1_transitions(
                 tr_frames = 22
             elif still_a and not still_b:
                 # Exiting a still into moving video rotates across distinct ~0.85s cinema transitions (zero consecutive repeats!)
-                st_to_vid_cycle = ("luma_fade", "lens_blur", "light_sweep", "film_dissolve", "cross_zoom")
+                st_to_vid_cycle = ("luma_fade", "lens_blur", "film_dissolve", "cross_zoom", "cross_dissolve")
                 cand = st_to_vid_cycle[vs_idx % len(st_to_vid_cycle)]
                 vs_idx += 1
                 if cand == last_tr_kind:

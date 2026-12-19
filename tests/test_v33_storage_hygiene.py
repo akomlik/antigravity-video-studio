@@ -1173,6 +1173,58 @@ def test_stage_a_preserves_fcproj_heic_duplicate_jpg_in_scratch_and_resolver_con
     assert scratch_jpg.read_bytes() == b"SIPS_CONVERTED_JPEG"
 
 
+def test_movie_featured_rover_stills_are_imported_while_unselected_rover_stills_stay_skipped(tmp_path: Path):
+    from agvs_core.storage_hygiene import discover_keeper_stills
+
+    env = _create_mock_studio(tmp_path)
+    proj_name = "2026-12-17_CV_Link_Opener"
+    cat_d = env["studio_root"] / "04_Project_Catalog" / "2026" / proj_name
+    raw_d = env["hot_root"] / "2026" / proj_name
+    cat_d.mkdir(parents=True, exist_ok=True)
+    raw_d.mkdir(parents=True, exist_ok=True)
+
+    # 3 Rover stills on disk: 1 featured in Storyboard/timeline_spec, 1 unselected, 1 calibration
+    (raw_d / "IMG_1797550961645.JPG").write_bytes(b"FEATURED_BLUE_DOOR_ROVER" * 100)
+    (raw_d / "IMG_1797549999999.JPG").write_bytes(b"UNSELECTED_ROVER_SNAPSHOT" * 100)
+    (raw_d / "IMG_1797544000000.JPG").write_bytes(b"CALIBRATION_BIGCLOCK_ROVER" * 100)
+
+    (cat_d / "Storyboard.md").write_text(
+        "Hero Cobalt Blue Door still: lr_curated/IMG_1797550961645.jpg\n",
+        encoding="utf-8",
+    )
+    (cat_d / "project_manifest.json").write_text(
+        json.dumps(
+            {
+                "media_inventory": [
+                    {
+                        "filename": "IMG_1797550961645.JPG",
+                        "creation_time_utc": "2026-12-17T23:42:41Z",
+                        "editorial": {"lat": 33.835, "lon": -116.551},
+                    },
+                    {
+                        "filename": "IMG_1797549999999.JPG",
+                        "creation_time_utc": "2026-12-17T23:20:00Z",
+                        "editorial": {},
+                    },
+                    {
+                        "filename": "IMG_1797544000000.JPG",
+                        "creation_time_utc": "2026-12-17T21:40:00Z",
+                        "editorial": {"calibration_clock_only": True},
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    disc = discover_keeper_stills(raw_d, cat_d)
+    assert [k["filename"] for k in disc["keepers"]] == ["IMG_1797550961645.JPG"]
+    assert disc["keepers"][0]["is_featured"] is True
+    assert disc["skipped_rover"] == ["IMG_1797549999999.JPG"]
+    assert disc["skipped_calibration"] == ["IMG_1797544000000.JPG"]
+
+
+
 
 
 

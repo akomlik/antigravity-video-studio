@@ -2656,6 +2656,184 @@ def run_deterministic_qa_audit(
             except Exception:
                 pass
 
+    # e8c. Severed chin/head OR V2 badge occluding a foreground face on still cuts (`severed_or_occluded_face_on_still`, `P0`)
+    vision_cache_p = overlays_dir / ".vision_saliency_cache.json"
+    fcproj_cands = [
+        proj_dir / (f"{proj_dir.name}_{ed.upper()}.fcproj" if ed != "en" else f"{proj_dir.name}.fcproj"),
+        proj_dir / f"{proj_dir.name}.fcproj",
+        proj_dir / f"{proj_dir.name}_RU.fcproj",
+    ]
+    active_fcproj = next((fp for fp in fcproj_cands if fp.exists()), None)
+    if active_fcproj is not None and vision_cache_p.exists():
+        try:
+            v_cache_raw = json.loads(vision_cache_p.read_text(encoding="utf-8")) or {}
+            vision_by_fname: dict[str, dict[str, Any]] = {}
+            for ck, cv in v_cache_raw.items():
+                if isinstance(cv, dict) and ":" in str(ck):
+                    vision_by_fname[str(ck).split(":", 1)[0]] = cv
+            fc_doc = json.loads(active_fcproj.read_text(encoding="utf-8"))
+            fc_items = (fc_doc.get("project") or {}).get("items") or {}
+            fc_seq = (
+                (fc_items.get(str((fc_doc.get("view") or {}).get("active_sequence"))) or {})
+                .get("kind", {})
+                .get("Sequence")
+                or {}
+            )
+            seq_w_f = float(fc_seq.get("width") or 3840.0)
+            seq_h_f = float(fc_seq.get("height") or 2160.0)
+            v_tracks = fc_seq.get("video_tracks") or []
+            v1_fc_items = (v_tracks[0].get("items") or []) if len(v_tracks) >= 1 else []
+            v2_fc_items = (v_tracks[1].get("items") or []) if len(v_tracks) >= 2 else []
+
+            for w in cuts_windows:
+                if not w.get("is_still"):
+                    continue
+                cnum_st = int(w["cut_num"])
+                if cnum_st - 1 >= len(v1_fc_items):
+                    continue
+                v1_it = v1_fc_items[cnum_st - 1]
+                src_rel = str(w.get("source") or "").strip()
+                src_fname = Path(src_rel).name
+                pol_fname = f"polished_{Path(src_rel).stem}.jpg"
+                det_st = vision_by_fname.get(pol_fname) if (overlays_dir / pol_fname).exists() else None
+                if det_st is None:
+                    det_st = vision_by_fname.get(src_fname) or {}
+                raw_faces = [f for f in (det_st.get("faces") or []) if float(f.get("h", 0.0)) >= 0.05]
+                if not raw_faces:
+                    continue
+                max_f_area = max(float(f.get("area", 0.0)) for f in raw_faces)
+                fg_faces = [f for f in raw_faces if float(f.get("area", 0.0)) >= max_f_area * 0.45]
+
+                mid_key = str(v1_it.get("item", v1_it.get("media_id")))
+                v_info = (
+                    ((fc_items.get(mid_key) or {}).get("kind") or {})
+                    .get("Media", {})
+                    .get("info", {})
+                    .get("video")
+                    or {}
+                )
+                sw_f = float(v_info.get("width") or 0.0)
+                sh_f = float(v_info.get("height") or 0.0)
+                if sw_f <= 1.0 or sh_f <= 1.0:
+                    continue
+
+                mot_eff = next((e for e in (v1_it.get("effects") or []) if e.get("effect") == "motion"), None)
+                if not mot_eff:
+                    continue
+                pos_p = (mot_eff.get("params") or {}).get("position") or {}
+                scl_p = (mot_eff.get("params") or {}).get("scale") or {}
+                pos_kfs = pos_p.get("keyframes") or []
+                scl_kfs = scl_p.get("keyframes") or []
+                if pos_kfs and scl_kfs and len(pos_kfs) == len(scl_kfs):
+                    sample_states = [
+                        ("start", pos_kfs[0]["value"]["Vec2"], float(scl_kfs[0]["value"]["Float"])),
+                        ("landing", pos_kfs[-1]["value"]["Vec2"], float(scl_kfs[-1]["value"]["Float"])),
+                    ]
+                else:
+                    pv = (pos_p.get("value") or {}).get("Vec2") or {"x": seq_w_f / 2.0, "y": seq_h_f / 2.0}
+                    sv = float(((scl_p.get("value") or {}).get("Float")) or 100.0)
+                    sample_states = [("static", pv, sv)]
+
+                # Collect overlapping V2 badge bounding boxes in [0..seq_w] x [0..seq_h]
+                st_ticks = int(v1_it.get("start") or 0)
+                ed_ticks = st_ticks + int(v1_it.get("duration") or 0)
+                v2_rects: list[tuple[str, tuple[float, float, float, float]]] = []
+                for o_it in v2_fc_items:
+                    ost = int(o_it.get("start") or 0)
+                    oed = ost + int(o_it.get("duration") or 0)
+                    if ost >= ed_ticks or oed <= st_ticks:
+                        continue
+                    rect_eff = next((e for e in (o_it.get("effects") or []) if e.get("effect") == "graphic_rect"), None)
+                    if rect_eff:
+                        rp = rect_eff.get("params") or {}
+                        rc = ((rp.get("center") or {}).get("value") or {}).get("Vec2") or {}
+                        rw = float(((rp.get("width") or {}).get("value") or {}).get("Float") or 0.0)
+                        rh = float(((rp.get("height") or {}).get("value") or {}).get("Float") or 0.0)
+                        if rw > 50.0 and rh > 30.0 and rc.get("x") is not None and rc.get("y") is not None:
+                            cx_r, cy_r = float(rc["x"]), float(rc["y"])
+                            v2_rects.append((str(o_it.get("name") or "V2 Badge"), (cx_r - rw / 2.0, cy_r - rh / 2.0, cx_r + rw / 2.0, cy_r + rh / 2.0)))
+
+                reported_face_issue = False
+                for phase_lbl, p_vec, s_pct in sample_states:
+                    if reported_face_issue:
+                        break
+                    k_s = s_pct / 100.0
+                    px_f, py_f = float(p_vec["x"]), float(p_vec["y"])
+                    for f_box in fg_faces:
+                        fx, fy = float(f_box["x"]), float(f_box["y"])
+                        fw, fh = float(f_box.get("w", 0.08)), float(f_box.get("h", 0.10))
+                        # Core facial anatomy from forehead (`fy - 0.52*fh`) down to chin tip (`fy + 0.62*fh`)
+                        x0_f = px_f + k_s * ((fx - fw * 0.46) - 0.5) * sw_f
+                        x1_f = px_f + k_s * ((fx + fw * 0.46) - 0.5) * sw_f
+                        y0_f = py_f + k_s * ((fy - fh * 0.52) - 0.5) * sh_f
+                        y1_f = py_f + k_s * ((fy + fh * 0.62) - 0.5) * sh_f
+                        face_h_px = max(1.0, y1_f - y0_f)
+                        face_w_px = max(1.0, x1_f - x0_f)
+                        vis_y0, vis_y1 = max(0.0, y0_f), min(seq_h_f, y1_f)
+                        vis_h = max(0.0, vis_y1 - vis_y0)
+
+                        # At `start`, ignore a face ONLY when it is completely off-screen prior to a deliberate bike-to-face tilt-up reveal
+                        if phase_lbl == "start" and vis_h < 0.22 * face_h_px:
+                            continue
+
+                        if y1_f > seq_h_f - 8.0 or y0_f < 8.0 or x0_f < 6.0 or x1_f > seq_w_f - 6.0:
+                            defects.append(QADefect(
+                                severity="P0",
+                                start_s=float(w["start_s"]),
+                                end_s=float(w["end_s"]),
+                                defect_type="severed_or_occluded_face_on_still",
+                                description=(
+                                    f"Still Cut {cnum_st} ('{src_rel}') severs foreground face across frame bezel at {phase_lbl} keyframe "
+                                    f"(projected face box=[{x0_f:.0f}..{x1_f:.0f}]x[{y0_f:.0f}..{y1_f:.0f}] vs {int(seq_w_f)}x{int(seq_h_f)} viewport)."
+                                ),
+                                recommended_spec_patch=QASpecPatch(
+                                    action="rebuild_overlay",
+                                    cut_num=cnum_st,
+                                    reason="Re-solve Ken Burns viewport with head+chin safety bounds so foreground face is never clipped",
+                                ),
+                            ))
+                            reported_face_issue = True
+                            break
+
+                        # Check V2 badge occlusion over foreground face (>= 12% of face box covered by V2 card!)
+                        face_area_px = face_w_px * face_h_px
+                        for b_name, (bx0, by0, bx1, by1) in v2_rects:
+                            ix = max(0.0, min(x1_f, bx1) - max(x0_f, bx0))
+                            iy = max(0.0, min(y1_f, by1) - max(y0_f, by0))
+                            occ_ratio = (ix * iy) / max(1.0, face_area_px)
+                            if occ_ratio >= 0.12:
+                                match_ov_idx = next(
+                                    (
+                                        oi
+                                        for oi, ov_d in enumerate(spec.get("overlays") or [])
+                                        if isinstance(ov_d, dict)
+                                        and str(ov_d.get("kind") or "") != "translation_subtitle"
+                                        and float(ov_d.get("start_s") or 0.0) < float(w["end_s"])
+                                        and float(ov_d.get("start_s") or 0.0) + float(ov_d.get("dur_s") or 4.0) > float(w["start_s"])
+                                    ),
+                                    None,
+                                )
+                                defects.append(QADefect(
+                                    severity="P0",
+                                    start_s=float(w["start_s"]),
+                                    end_s=float(w["end_s"]),
+                                    defect_type="severed_or_occluded_face_on_still",
+                                    description=(
+                                        f"V2 overlay '{b_name}' occludes {occ_ratio * 100.0:.0f}% of foreground face on still Cut {cnum_st} "
+                                        f"('{src_rel}', face=[{x0_f:.0f}..{x1_f:.0f}]x[{y0_f:.0f}..{y1_f:.0f}], badge=[{bx0:.0f}..{bx1:.0f}]x[{by0:.0f}..{by1:.0f}])."
+                                    ),
+                                    recommended_spec_patch=QASpecPatch(
+                                        action="rebuild_overlay",
+                                        cut_num=cnum_st,
+                                        overlay_idx=match_ov_idx,
+                                        reason="Move V2 badge to an open corner away from the foreground face on still photo",
+                                    ),
+                                ))
+                                reported_face_issue = True
+                                break
+        except Exception:
+            pass
+
     # e9. Deterministic 0-token thumbnail geometry & configured hero-asset provenance audit
     defects.extend(audit_project_thumbnails(proj_dir, skip_multimodal=True))
 
@@ -3370,10 +3548,12 @@ def _build_cold_eyes_critic_prompt(
         "4. **HEVC Datamosh / Grey-or-Green Macroblock Smear (`P0`)**: Missing-keyframe grey/green smeared trees, sky, "
         "or block tearing on any cut transition (e.g. around ~254s).\n"
         "   -> Recommend `rebuild_overlay` or `trim_cut`.\n"
-        "5. **Overlay Collisions, Split-Screen Labels, Frozen Bookends & Sharp `9:16` Side-Clone Wings (`P1`)**: Overlapping/colliding badges, "
-        "split-screen comparisons missing per-panel corner labels (`HB · LOCKED` vs `WIDE · LEAN`), frozen static images inside bookend Polaroid windows, "
+        "5. **Severed /Badge-Occluded Faces on Stills (`P0` — `severed_or_occluded_face_on_still`), Overlay Collisions, Split-Screen Labels, Frozen Bookends & Sharp `9:16` Side-Clone Wings (`P1`)**:\n"
+        "   - `P0` (`severed_or_occluded_face_on_still`): Any still photo (`[STILL]`) where a foreground person's chin, mouth, nose, eyes, or forehead is sliced off by the top/bottom/side frame edge during Ken Burns zoom/crop, OR where a `V2` title/flashback badge covers a person's face/mouth/nose/eyes!\n"
+        "     -> Recommend `action='rebuild_overlay'` with `cut_num` (and `overlay_idx` if a `V2` badge covers the face).\n"
+        "   - `P1`: Overlapping/colliding badges, split-screen comparisons missing per-panel corner labels (`HB · LOCKED` vs `WIDE · LEAN`), frozen static images inside bookend Polaroid windows, "
         "or vertical `9:16` phone videos duplicated at 100% sharpness on the left/right outer thirds (`unblurred_vertical_side_clones` — 'hall-of-mirrors' triple people or giant edge faces).\n"
-        "   -> Recommend `add_split_screen_labels`, `enforce_vertical_pip_blur`, or `rebuild_overlay`.\n"
+        "     -> Recommend `add_split_screen_labels`, `enforce_vertical_pip_blur`, or `rebuild_overlay`.\n"
         "6. **Duplicate Street / B-Roll Clips (`P1`)**: The exact same road/palm/underpass visual moment appearing twice "
         "(across two V1 cuts, or between a V1 cut and split-screen / closing bookend Polaroid).\n"
         "   -> Recommend `deduplicate_cut` on the repeated cut_num.\n"
@@ -4453,7 +4633,7 @@ def apply_qa_patches_to_timeline_spec(
 
         # Infer patch action when multimodal critic leaves action generic or mismatched
         if act in ("none", ""):
-            if any(k in dtype for k in ("tilted_horizon", "leaning_vertical", "tower_of_pisa", "tilted_still")):
+            if any(k in dtype for k in ("severed_or_occluded_face", "clipped_face", "cut_off_face", "tilted_horizon", "leaning_vertical", "tower_of_pisa", "tilted_still")):
                 act = "rebuild_overlay"
             elif any(k in dtype for k in ("sideways", "orientation", "occlus", "finger", "gravel", "droplet", "smudge")):
                 act = "cover_cut_video"
@@ -4973,6 +5153,20 @@ def apply_qa_patches_to_timeline_spec(
 
         # 10. `rebuild_overlay`
         elif act == "rebuild_overlay":
+            if "face" in dtype and target_cut is not None and target_cut.get("is_still"):
+                for k_z in ("ken_burns_zoom_start", "ken_burns_zoom_end", "ken_burns_target_xy"):
+                    target_cut.pop(k_z, None)
+                if patch.overlay_idx is not None and 0 <= int(patch.overlay_idx) < len(spec.get("overlays") or []):
+                    ov_item = spec["overlays"][int(patch.overlay_idx)]
+                    cur_pos = str(ov_item.get("position") or "bottom_left").strip().lower()
+                    alt_map = {
+                        "bottom_left": "bottom_right",
+                        "top_left": "top_right",
+                        "bottom_right": "top_right",
+                        "top_right": "bottom_right",
+                    }
+                    ov_item["position"] = alt_map.get(cur_pos, "bottom_right")
+                    applied_actions.append(f"relocate_v2_badge(overlay_idx={patch.overlay_idx}, position='{ov_item['position']}')")
             ov_f = str(patch.overlay_file or "").strip()
             if not ov_f and target_cut is not None and target_cut.get("is_still"):
                 st_stem = Path(str(target_cut.get("source") or "")).stem

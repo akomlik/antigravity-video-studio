@@ -3810,14 +3810,14 @@ def render_declarative_overlays(
         if is_vector_badge:
             bg_op = round(int(ov.get("bg_alpha", 240)) / 255.0 * 100.0, 1)
             pill_en = ov.get("date_event", "") if kind == "flashback_badge" else ov.get("pill", "")
-            sub_en = ov.get("detail", "") if kind == "flashback_badge" else ov.get("subtitle", "")
+            sub_en = (ov.get("detail") or ov.get("subtitle") or "") if kind == "flashback_badge" else ov.get("subtitle", "")
             pill_ru = (
                 (ov.get("date_event_ru") or pill_en)
                 if kind == "flashback_badge"
                 else (ov.get("pill_ru") if "pill_ru" in ov else pill_en)
             )
             sub_ru = (
-                (ov.get("detail_ru") or sub_en)
+                (ov.get("detail_ru") or ov.get("subtitle_ru") or sub_en)
                 if kind == "flashback_badge"
                 else (ov.get("subtitle_ru") if "subtitle_ru" in ov else sub_en)
             )
@@ -3827,7 +3827,7 @@ def render_declarative_overlays(
                 else (ov.get("pill_es") if "pill_es" in ov else pill_en)
             )
             sub_es = (
-                (ov.get("detail_es") or sub_en)
+                (ov.get("detail_es") or ov.get("subtitle_es") or sub_en)
                 if kind == "flashback_badge"
                 else (ov.get("subtitle_es") if "subtitle_es" in ov else sub_en)
             )
