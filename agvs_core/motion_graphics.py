@@ -958,7 +958,7 @@ def render_animated_climb_scroll_mov(
     sc = cw / 1920.0
     # Head-unit shaped card (landscape bike computer: slim graphite bezel, buttons on the BOTTOM edge only,
     # so the whole screen face is data). Same numbers as the standard telemetry HUD + a rolling profile.
-    card_w, card_h = int(round(520 * sc)), int(round(300 * sc))
+    card_w, card_h = int(round(552 * sc)), int(round(300 * sc))
     base_x, base_y = _resolve_box_xy(
         ov.get("position", "top_left"), card_w, card_h, cw, ch,
         margin_x=int(round(float(ov.get("margin_x", 56)) * sc)), margin_y=int(round(float(ov.get("margin_y", 44)) * sc)),
@@ -968,7 +968,7 @@ def render_animated_climb_scroll_mov(
     spd_sm = [sum(spd_all[max(0, i - 1): i + 2]) / len(spd_all[max(0, i - 1): i + 2]) for i in range(len(spd_all))]
     f_title = load_apple_font("card_title", int(round(15 * sc)), text=title)
     f_lbl = load_apple_font("card_subtitle", int(round(13 * sc)), text="SPEED POWER HR GRADE ELEV TO GO СКОРОСТЬ МОЩНОСТЬ ПУЛЬС УКЛОН ВЫСОТА ОСТАЛОСЬ")
-    f_num = load_apple_font("card_title", int(round(46 * sc)), text="0123456789.-+%")
+    f_num = load_apple_font("card_title", int(round(40 * sc)), text="0123456789.-+%")
     f_unit = load_apple_font("card_subtitle", int(round(13 * sc)), text="mphkm/hWbpmftмвтуд%")
     f_bub = load_apple_font("card_title", int(round(17 * sc)), text="0123456789.-+%ftм ")
     f_go = load_apple_font("card_subtitle", int(round(14 * sc)), text="0123456789. migkmкм TOGOОСТАЛОСЬ")
