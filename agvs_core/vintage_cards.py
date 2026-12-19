@@ -3216,7 +3216,11 @@ def render_declarative_overlays(
         accent_name = (ov.get("accent") or "crimson").lower()
         accent_col = COLOR_FOREST_GREEN if "green" in accent_name else COLOR_CRIMSON
         pos = ov.get("position", "bottom_left")
-        if kind in ("character_badge", "context_card", "stat_callout", "animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll") and pos in ("bottom_left", "bottom_right"):
+        if (
+            not ov.get("replaces_hud")
+            and kind in ("character_badge", "context_card", "stat_callout", "animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll")
+            and pos in ("bottom_left", "bottom_right")
+        ):
             ov_t0, ov_t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
             if any(ov_t0 < s_end and ov_t1 > s_start for s_start, s_end in subtitle_windows):
                 pos = "top_left"
@@ -4527,7 +4531,14 @@ def detect_foreign_a1_speech_segments(
                 )
 
         # Sub-window mixed-language scan when clip-wide transcript may have locked to edition language
-        if run_whisper and cw["is_boosted"] and raw_dir is not None and (Path(raw_dir) / src).exists() and not explicit_segs:
+        if (
+            run_whisper
+            and cw["is_boosted"]
+            and not cut.get("skip_foreign_scan")
+            and raw_dir is not None
+            and (Path(raw_dir) / src).exists()
+            and not explicit_segs
+        ):
             video_p = Path(raw_dir) / src
             desc_str = str(cut.get("desc") or "")
             has_mixed_hint = (
