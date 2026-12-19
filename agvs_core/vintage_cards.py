@@ -3174,7 +3174,7 @@ def render_declarative_overlays(
         accent_name = (ov.get("accent") or "crimson").lower()
         accent_col = COLOR_FOREST_GREEN if "green" in accent_name else COLOR_CRIMSON
         pos = ov.get("position", "bottom_left")
-        if kind in ("character_badge", "context_card", "stat_callout", "animated_climb_profile", "animated_stat_gauge", "animated_lower_third") and pos in ("bottom_left", "bottom_right"):
+        if kind in ("character_badge", "context_card", "stat_callout", "animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll") and pos in ("bottom_left", "bottom_right"):
             ov_t0, ov_t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
             if any(ov_t0 < s_end and ov_t1 > s_start for s_start, s_end in subtitle_windows):
                 pos = "top_left"
@@ -3488,7 +3488,7 @@ def render_declarative_overlays(
                             expanded_items_es.append(sub_es_entry)
             continue
 
-        is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third")
+        is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll")
         file_en = ov["file"]
         stem = Path(file_en).stem
         ext = ".mov" if is_animated_mov else (Path(file_en).suffix or ".png")
@@ -3757,10 +3757,12 @@ def render_declarative_overlays(
                     t_idx = int(ov.get("target_idx", len(pts) // 3))
                     render_corner_map_widget(pts, t_idx, ov.get("scene_label", "Route Progress"), out_png_en, lang="en")
                     render_corner_map_widget(pts, t_idx, ov.get("scene_label_ru", "Маршрут"), out_png_ru, lang="ru")
-            elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third"):
+            elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll"):
                 from agvs_core.motion_graphics import (
                     render_animated_climb_profile_mov,
+                    render_animated_climb_scroll_mov,
                     render_animated_lower_third_mov,
+                    render_animated_power_trace_mov,
                     render_animated_stat_gauge_mov,
                 )
 
@@ -3771,6 +3773,14 @@ def render_declarative_overlays(
                     pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
                     render_animated_climb_profile_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
                     render_animated_climb_profile_mov(ov_eff, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+                elif kind == "animated_climb_scroll":
+                    pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
+                    render_animated_climb_scroll_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_climb_scroll_mov(ov_eff, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+                elif kind == "animated_power_trace":
+                    pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
+                    render_animated_power_trace_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_power_trace_mov(ov_eff, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
                 elif kind == "animated_stat_gauge":
                     render_animated_stat_gauge_mov(ov_eff, out_png_en, lang="en", canvas_size=mov_canvas, fps=mov_fps)
                     render_animated_stat_gauge_mov(ov_eff, out_png_ru, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
