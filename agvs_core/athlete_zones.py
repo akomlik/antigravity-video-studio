@@ -502,6 +502,7 @@ def render_edge1040_climb_hud_frame(
     ele_at_dist_fn: Any,
     window_m: float = 750.0,
     cursor_frac: float = 0.28,
+    profile_mode: str = "static_full",
     position: str = "bottom_right",
     ftp_w: float | None = None,
     lthr_bpm: float | None = None,
@@ -557,76 +558,119 @@ def render_edge1040_climb_hud_frame(
 
     def _draw_rolling_profile(d: ImageDraw.ImageDraw, gx0: int, gy0: int, gx1: int, gy1: int, show_flags: bool = False) -> None:
         gw, gh = gx1 - gx0, gy1 - gy0
+        rad_well = S(8)
         d.rounded_rectangle(
             [gx0, gy0, gx1, gy1],
-            radius=S(8),
+            radius=rad_well,
             fill=_scale_alpha((*PARCHMENT_WELL, 255), vis),
-            outline=_scale_alpha((186, 172, 152, 255), vis),
-            width=S(1.3),
         )
         for frac in (0.28, 0.56, 0.82):
             gy_l = gy0 + int(round(frac * gh))
             d.line([(gx0 + S(5), gy_l), (gx1 - S(5), gy_l)], fill=_scale_alpha((212, 200, 182, 255), vis), width=S(1))
 
-        cx = gx0 + int(round(cursor_frac * gw))
-        win_a = cur_d_m - cursor_frac * window_m
-        win_b = win_a + window_m
+        use_static_full = str(profile_mode or "static_full").strip().lower() != "scrolling"
+        pad_in = S(2)
+        x_left = gx0 + pad_in
+        x_right = gx1 - pad_in
+        plot_w = max(1, x_right - x_left)
+        plot_bot = gy1 - S(2)
+        plot_top_span = gh - S(26)
+
+        if use_static_full:
+            prog = max(0.0, min(1.0, cur_d_m / max(1.0, climb_len_m)))
+            cx = x_left + int(round(prog * plot_w))
+            win_a, win_b = 0.0, max(1.0, climb_len_m)
+        else:
+            cx = gx0 + int(round(cursor_frac * gw))
+            win_a = cur_d_m - cursor_frac * window_m
+            win_b = win_a + window_m
 
         col_step = max(1, S(2))
         crest_behind: list[tuple[int, int]] = []
         crest_ahead: list[tuple[int, int]] = []
-        pad_in = S(3)
-        plot_bot = gy1 - S(2)
-        plot_top_span = gh - S(26)
 
-        for px in range(gx0 + pad_in, gx1 - pad_in, col_step):
-            dm = win_a + (px - gx0) / max(1.0, gw) * window_m
-            if dm < 0.0 or dm > climb_len_m:
-                continue
+        for px in range(x_left, x_right, col_step):
+            px_end = min(x_right, px + col_step)
+            if use_static_full:
+                u_mid = ((0.5 * (px + px_end)) - x_left) / float(plot_w)
+                dm = max(0.0, min(climb_len_m, u_mid * climb_len_m))
+            else:
+                dm = win_a + (px - gx0) / max(1.0, gw) * window_m
+                if dm < 0.0 or dm > climb_len_m:
+                    continue
             e_norm = (ele_at_dist_fn(dm) - e_min) / e_span
             py = plot_bot - int(round((0.12 + 0.82 * e_norm) * plot_top_span))
+            # Corner inset safety on very bottom pixels inside rounded well
+            bot_y = plot_bot
+            edge_dx = min(px - gx0, gx1 - px_end)
+            if edge_dx < rad_well // 2:
+                bot_y = min(plot_bot, gy1 - S(4))
             ga, gb = max(0.0, dm - 65.0), min(climb_len_m, dm + 65.0)
             gr = ((ele_at_dist_fn(gb) - ele_at_dist_fn(ga)) / max(1.0, gb - ga)) * 100.0
             behind = px <= cx
-            d.rectangle(
-                [px, py, min(gx1 - pad_in, px + col_step), plot_bot],
-                fill=slope_grade_color(gr, 1.0 if behind else 0.62, bg_rgb=PARCHMENT_WELL, vis=vis),
-            )
-            if behind:
-                crest_behind.append((px, py))
+            if py < bot_y:
+                d.rectangle(
+                    [px, py, px_end, bot_y],
+                    fill=slope_grade_color(gr, 1.0 if behind else 0.58, bg_rgb=PARCHMENT_WELL, vis=vis),
+                )
+            pt_x = x_left if px == x_left else (x_right if px_end == x_right else px)
+            if behind or px <= cx + col_step:
+                if px <= cx:
+                    crest_behind.append((pt_x, py))
+                elif crest_behind and crest_behind[-1][0] < cx:
+                    crest_behind.append((cx, py))
             if px >= cx - col_step:
-                crest_ahead.append((px, py))
+                crest_ahead.append((max(cx, pt_x), py))
 
         if len(crest_ahead) >= 2:
             d.line(crest_ahead, fill=_scale_alpha((88, 74, 60, 205), vis), width=max(1, S(1.8)), joint="curve")
         if len(crest_behind) >= 2:
-            d.line(crest_behind, fill=esp, width=max(2, S(2.4)), joint="curve")
+            d.line(crest_behind, fill=esp, width=max(2, S(2.5)), joint="curve")
 
-        for idx_m, mark_d in enumerate((0.0, climb_len_m)):
-            if win_a <= mark_d <= win_b:
-                mx_p = gx0 + int(round((mark_d - win_a) / window_m * gw))
-                if gx0 + pad_in <= mx_p <= gx1 - pad_in:
-                    d.line([(mx_p, gy0 + S(6)), (mx_p, plot_bot)], fill=_scale_alpha((84, 70, 56, 220), vis), width=S(1.6))
-                    if show_flags and idx_m == 1:
-                        # Mini checkered finish banner at top of finish line (like IMG_0289!)
-                        cs = max(2, S(3.5))
-                        for r_i in range(2):
-                            for c_i in range(2):
-                                fc = esp if (r_i + c_i) % 2 == 0 else _scale_alpha((252, 249, 242, 255), vis)
-                                d.rectangle([mx_p - cs + c_i * cs, plot_bot - S(10) + r_i * cs, mx_p + c_i * cs, plot_bot - S(10) + (r_i + 1) * cs], fill=fc)
+        # Re-stroke rounded well outline cleanly over profile edges
+        d.rounded_rectangle(
+            [gx0, gy0, gx1, gy1],
+            radius=rad_well,
+            outline=_scale_alpha((180, 166, 146, 255), vis),
+            width=S(1.4),
+        )
+
+        if use_static_full:
+            if show_flags:
+                fx = x_right - S(4)
+                cs = max(2, S(3.5))
+                for r_i in range(2):
+                    for c_i in range(2):
+                        fc = esp if (r_i + c_i) % 2 == 0 else _scale_alpha((252, 249, 242, 255), vis)
+                        d.rectangle(
+                            [fx - 2 * cs + c_i * cs, plot_bot - S(10) + r_i * cs, fx - cs + c_i * cs, plot_bot - S(10) + (r_i + 1) * cs],
+                            fill=fc,
+                        )
+        else:
+            for idx_m, mark_d in enumerate((0.0, climb_len_m)):
+                if win_a <= mark_d <= win_b:
+                    mx_p = gx0 + int(round((mark_d - win_a) / window_m * gw))
+                    if x_left <= mx_p <= x_right:
+                        d.line([(mx_p, gy0 + S(6)), (mx_p, plot_bot)], fill=_scale_alpha((84, 70, 56, 220), vis), width=S(1.6))
+                        if show_flags and idx_m == 1:
+                            cs = max(2, S(3.5))
+                            for r_i in range(2):
+                                for c_i in range(2):
+                                    fc = esp if (r_i + c_i) % 2 == 0 else _scale_alpha((252, 249, 242, 255), vis)
+                                    d.rectangle([mx_p - cs + c_i * cs, plot_bot - S(10) + r_i * cs, mx_p + c_i * cs, plot_bot - S(10) + (r_i + 1) * cs], fill=fc)
 
         acc_dot = _scale_alpha((196, 30, 42, 255) if not is_descent_seg else (34, 112, 204, 255), vis)
         cur_e_norm = (ele_at_dist_fn(cur_d_m) - e_min) / e_span
         cur_py = plot_bot - int(round((0.12 + 0.82 * cur_e_norm) * plot_top_span))
-        d.line([(cx, gy0 + S(22)), (cx, plot_bot)], fill=esp, width=max(2, S(2.2)))
-        d.ellipse([cx - S(6.5), cur_py - S(6.5), cx + S(6.5), cur_py + S(6.5)], fill=_scale_alpha((252, 249, 242, 230), vis))
+        d.line([(cx, gy0 + S(23)), (cx, plot_bot)], fill=esp, width=max(2, S(2.3)))
+        d.ellipse([cx - S(6.5), cur_py - S(6.5), cx + S(6.5), cur_py + S(6.5)], fill=_scale_alpha((252, 249, 242, 235), vis))
         d.ellipse([cx - S(4.2), cur_py - S(4.2), cx + S(4.2), cur_py + S(4.2)], fill=acc_dot, outline=esp, width=S(1.6))
 
         f_bub = load_apple_font("card_title", S(14.5), text=ele_pill)
         eb = d.textbbox((0, 0), ele_pill, font=f_bub)
         pw, ph = (eb[2] - eb[0]) + S(15), S(20)
-        px0 = max(gx0 + S(5), min(gx1 - pw - S(5), cx - pw // 2))
-        py0 = gy0 + S(4)
+        px0 = max(gx0 + S(4), min(gx1 - pw - S(4), cx - pw // 2))
+        py0 = gy0 + S(3)
         d.rounded_rectangle([px0, py0, px0 + pw, py0 + ph], radius=ph // 2, fill=esp)
         d.text((px0 + S(7.5), py0 + S(2)), ele_pill, font=f_bub, fill=_scale_alpha((250, 246, 238, 255), vis))
 

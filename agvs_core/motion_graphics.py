@@ -994,6 +994,7 @@ def render_animated_climb_scroll_mov(
             ele_at_dist_fn=_ele_at_dist,
             window_m=window_m,
             cursor_frac=cursor_frac,
+            profile_mode=str(ov.get("profile_mode", "static_full")),
             position=pos,
             ftp_w=ftp_w,
             lthr_bpm=lthr_bpm,
