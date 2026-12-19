@@ -956,16 +956,29 @@ def render_animated_climb_scroll_mov(
     )
     cw, ch = int(canvas_size[0]), int(canvas_size[1])
     sc = cw / 1920.0
-    card_w, card_h = int(round(540 * sc)), int(round(288 * sc))
+    # Head-unit shaped card (landscape bike computer: slim graphite bezel, buttons on the BOTTOM edge only,
+    # so the whole screen face is data). Same numbers as the standard telemetry HUD + a rolling profile.
+    card_w, card_h = int(round(520 * sc)), int(round(300 * sc))
     base_x, base_y = _resolve_box_xy(
-        ov.get("position", "bottom_right"), card_w, card_h, cw, ch,
-        margin_x=int(round(64 * sc)), margin_y=int(round(60 * sc)),
+        ov.get("position", "top_left"), card_w, card_h, cw, ch,
+        margin_x=int(round(float(ov.get("margin_x", 56)) * sc)), margin_y=int(round(float(ov.get("margin_y", 44)) * sc)),
     )
-    f_title = load_apple_font("card_title", int(round(19 * sc)), text=title)
-    f_lbl = load_apple_font("card_subtitle", int(round(15 * sc)), text="ELEVATION WATTS TO GO ВЫСОТА ВАТТЫ ОСТАЛОСЬ FT M MI KM")
-    f_num = load_apple_font("card_title", int(round(54 * sc)), text="0123456789.-+%")
-    f_unit = load_apple_font("card_subtitle", int(round(17 * sc)), text="ftmmikmВтW%")
-    f_gr = load_apple_font("card_title", int(round(22 * sc)), text="0123456789.-+%")
+    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
+    hr_all = [float(p.get("hr") or 0.0) for p in sub]
+    spd_sm = [sum(spd_all[max(0, i - 1): i + 2]) / len(spd_all[max(0, i - 1): i + 2]) for i in range(len(spd_all))]
+    f_title = load_apple_font("card_title", int(round(15 * sc)), text=title)
+    f_lbl = load_apple_font("card_subtitle", int(round(13 * sc)), text="SPEED POWER HR GRADE ELEV TO GO СКОРОСТЬ МОЩНОСТЬ ПУЛЬС УКЛОН ВЫСОТА ОСТАЛОСЬ")
+    f_num = load_apple_font("card_title", int(round(46 * sc)), text="0123456789.-+%")
+    f_unit = load_apple_font("card_subtitle", int(round(13 * sc)), text="mphkm/hWbpmftмвтуд%")
+    f_bub = load_apple_font("card_title", int(round(17 * sc)), text="0123456789.-+%ftм ")
+    f_go = load_apple_font("card_subtitle", int(round(14 * sc)), text="0123456789. migkmкм TOGOОСТАЛОСЬ")
+
+    def _slope_col(g: float, a: float) -> tuple[int, int, int, int]:
+        if g >= 0:
+            return _grade_color(g, a)
+        m = abs(g)
+        base = (84, 152, 208, 240) if m < 4 else ((58, 120, 200, 245) if m < 8 else (46, 92, 184, 250))
+        return _scale_alpha(base, a)
 
     total_frames = max(12, int(round(dur_s * fps)))
     in_s, out_s = 0.40, 0.40
@@ -987,6 +1000,8 @@ def render_animated_climb_scroll_mov(
         cur_d = _interp(dist, cur_s)
         cur_ele = _interp(ele_sm, cur_s)
         cur_w = _interp(pwr, cur_s)
+        cur_v = _interp(spd_sm, cur_s)
+        cur_hr = _interp(hr_all, cur_s)
         a_d, b_d = max(0.0, cur_d - 90.0), min(climb_len, cur_d + 90.0)
         cur_gr = ((_ele_at_dist(b_d) - _ele_at_dist(a_d)) / max(1.0, b_d - a_d)) * 100.0
         cur_gr = max(-25.0, min(30.0, cur_gr))
@@ -994,69 +1009,80 @@ def render_animated_climb_scroll_mov(
 
         card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
         d = ImageDraw.Draw(card)
-        rad = int(round(style["corner_radius_px"] * sc))
-        bw = max(1, int(round(style["border_width_px"] * sc)))
-        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad, fill=_scale_alpha(style["card_bg_rgba"], vis),
-                            outline=_scale_alpha(style["border_rgba"], vis), width=bw)
-        pad = int(round(20 * sc))
-        d.text((pad, int(round(10 * sc))), title, font=f_title, fill=_scale_alpha(style["text_muted_rgba"], vis))
-
-        # three number columns
-        if is_metric:
-            ele_txt, ele_unit = f"{cur_ele:.0f}", "м"
-            go_txt, go_unit = f"{to_go_m / 1000.0:.2f}", "км"
-            labels = ("ВЫСОТА", "ВАТТЫ", "ОСТАЛОСЬ")
-        else:
-            ele_txt, ele_unit = f"{cur_ele * 3.28084:.0f}", "ft"
-            go_txt, go_unit = f"{to_go_m / 1609.344:.2f}", "mi"
-            labels = ("ELEVATION", "WATTS", "TO GO")
+        S = lambda v: int(round(v * sc))  # noqa: E731
+        # --- device body (graphite bezel, hairline rim light) ---
+        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=S(34), fill=_scale_alpha((30, 32, 37, 252), vis),
+                            outline=_scale_alpha((104, 110, 120, 230), vis), width=max(1, S(2)))
+        d.rounded_rectangle([S(3), S(3), card_w - 1 - S(3), card_h - 1 - S(3)], radius=S(31), outline=_scale_alpha((12, 13, 16, 255), vis), width=max(1, S(2)))
+        # buttons live on the bottom edge only (as on the real unit) - three tiny nubs in the lower bezel
+        for bx in (card_w // 2 - S(92), card_w // 2 - S(18), card_w // 2 + S(56)):
+            d.rounded_rectangle([bx, card_h - S(17), bx + S(36), card_h - S(10)], radius=S(3), fill=_scale_alpha((74, 79, 88, 255), vis))
+        # --- screen ---
+        sx0, sy0, sx1, sy1 = S(13), S(13), card_w - S(13), card_h - S(26)
+        d.rounded_rectangle([sx0, sy0, sx1, sy1], radius=S(20), fill=_scale_alpha((9, 11, 15, 255), vis))
+        pad = S(18)
+        d.text((sx0 + pad, sy0 + S(8)), title, font=f_title, fill=_scale_alpha((176, 186, 200, 255), vis))
+        # --- four data fields (identical to the standard HUD) ---
         zcol = _power_zone_color(cur_w, ftp, vis)
-        txt_col = _scale_alpha(style["text_primary_rgba"], vis)
-        cols = [(ele_txt, ele_unit, txt_col), (f"{cur_w:.0f}", "", zcol), (go_txt, go_unit, txt_col)]
-        col_w = (card_w - 2 * pad) // 3
-        for i, (val, unit, colr) in enumerate(cols):
-            x = pad + i * col_w
-            d.text((x, int(round(36 * sc))), labels[i], font=f_lbl, fill=_scale_alpha(style["text_muted_rgba"], vis))
-            d.text((x, int(round(54 * sc))), val, font=f_num, fill=colr)
-            if unit:
-                vb = d.textbbox((x, int(round(54 * sc))), val, font=f_num)
-                d.text((vb[2] + int(round(5 * sc)), int(round(84 * sc))), unit, font=f_unit,
-                       fill=_scale_alpha(style["text_muted_rgba"], vis))
-
-        # scrolling profile strip
-        gx0, gx1 = pad, card_w - pad
-        gy0, gy1 = int(round(158 * sc)), int(round(262 * sc))
+        white = _scale_alpha((246, 247, 250, 255), vis)
+        muted = _scale_alpha((140, 150, 165, 255), vis)
+        if is_metric:
+            v_txt, v_unit, labels = f"{cur_v * 1.609344:.1f}", "км/ч", ("СКОРОСТЬ", "МОЩНОСТЬ", "ПУЛЬС", "УКЛОН")
+            ele_txt, ele_unit = f"{cur_ele:.0f} м", "м"
+            go_txt = f"{to_go_m / 1000.0:.2f} км"
+            go_lbl = "ОСТАЛОСЬ"
+        else:
+            v_txt, v_unit, labels = f"{cur_v:.1f}", "mph", ("SPEED", "POWER", "HEART RATE", "GRADE")
+            ele_txt, ele_unit = f"{cur_ele * 3.28084:.0f} ft", "ft"
+            go_txt = f"{to_go_m / 1609.344:.2f} mi"
+            go_lbl = "TO GO"
+        fields = [
+            (labels[0], v_txt, v_unit, white),
+            (labels[1], f"{cur_w:.0f}", "W" if not is_metric else "Вт", zcol),
+            (labels[2], f"{cur_hr:.0f}", "bpm" if not is_metric else "уд/м", _scale_alpha((255, 120, 120, 255), vis)),
+            (labels[3], f"{cur_gr:+.1f}", "%", _slope_col(cur_gr, vis) if abs(cur_gr) >= 0.0 else white),
+        ]
+        fx0 = sx0 + pad
+        col_w = (sx1 - sx0 - 2 * pad) // 4
+        for i, (lab, val, unit, colr) in enumerate(fields):
+            x = fx0 + i * col_w
+            d.text((x, sy0 + S(34)), lab, font=f_lbl, fill=muted)
+            d.text((x, sy0 + S(50)), val, font=f_num, fill=white if i == 0 else colr)
+            vb = d.textbbox((x, sy0 + S(50)), val, font=f_num)
+            d.text((x, vb[3] + S(2)), unit, font=f_unit, fill=muted)
+        # --- rolling profile, fixed cursor ---
+        gx0, gx1 = sx0 + pad, sx1 - pad
+        gy0, gy1 = sy0 + S(146), sy1 - S(14)
         gw, gh = gx1 - gx0, gy1 - gy0
         cx = gx0 + int(round(cursor_frac * gw))
         win_a = cur_d - cursor_frac * window_m
-        win_b = win_a + window_m
-        d.rounded_rectangle([gx0 - 4, gy0 - 6, gx1 + 4, gy1 + 6], radius=int(round(6 * sc)),
-                            fill=_scale_alpha((8, 10, 14, 170), vis))
-        step = max(2, int(round(4 * sc)))
+        step = max(2, S(4))
         for px in range(gx0, gx1, step):
             dm = win_a + (px - gx0) / gw * window_m
             if dm < 0.0 or dm > climb_len:
                 continue
             e = (_ele_at_dist(dm) - e_min) / e_span
-            top = gy1 - int(round((0.14 + 0.72 * e) * gh))
+            top = gy1 - int(round((0.16 + 0.70 * e) * gh))
             g_a, g_b = max(0.0, dm - 100.0), min(climb_len, dm + 100.0)
             gr = ((_ele_at_dist(g_b) - _ele_at_dist(g_a)) / max(1.0, g_b - g_a)) * 100.0
             behind = px <= cx
-            d.rectangle([px, top, px + step, gy1], fill=_grade_color(gr, vis * (0.95 if behind else 0.50)))
-        # climb start / finish markers when in view
+            d.rectangle([px, top, px + step, gy1], fill=_slope_col(gr, vis * (0.95 if behind else 0.50)))
+        win_b = win_a + window_m
         for mark_d in (0.0, climb_len):
             if win_a <= mark_d <= win_b:
                 mx = gx0 + int(round((mark_d - win_a) / window_m * gw))
-                d.line([(mx, gy0), (mx, gy1)], fill=_scale_alpha((255, 255, 255, 200), vis * 0.7), width=max(1, int(round(2 * sc))))
-        # fixed cursor + live grade bubble
-        d.line([(cx, gy0 - int(round(4 * sc))), (cx, gy1)], fill=_scale_alpha((255, 255, 255, 255), vis), width=max(2, int(round(3 * sc))))
-        gtxt = f"{cur_gr:+.1f}%"
-        gb = d.textbbox((0, 0), gtxt, font=f_gr)
-        bw_, bh_ = (gb[2] - gb[0]) + int(round(16 * sc)), int(round(30 * sc))
+                d.line([(mx, gy0), (mx, gy1)], fill=_scale_alpha((255, 255, 255, 200), vis * 0.7), width=max(1, S(2)))
+        d.line([(cx, gy0 - S(2)), (cx, gy1)], fill=_scale_alpha((255, 255, 255, 255), vis), width=max(2, S(3)))
+        # elevation bubble rides the cursor; distance-to-go sits at the strip's right edge
+        bb = d.textbbox((0, 0), ele_txt, font=f_bub)
+        bw_, bh_ = (bb[2] - bb[0]) + S(16), S(26)
         bx0 = max(gx0, min(gx1 - bw_, cx - bw_ // 2))
-        d.rounded_rectangle([bx0, gy0 - bh_ - int(round(2 * sc)), bx0 + bw_, gy0 - int(round(2 * sc))], radius=bh_ // 2,
-                            fill=_grade_color(cur_gr, vis))
-        d.text((bx0 + int(round(8 * sc)), gy0 - bh_ + int(round(1 * sc))), gtxt, font=f_gr, fill=_scale_alpha((255, 255, 255, 255), vis))
+        d.rounded_rectangle([bx0, gy0 - bh_ + S(2), bx0 + bw_, gy0 + S(2)], radius=bh_ // 2, fill=_scale_alpha((245, 247, 250, 255), vis))
+        d.text((bx0 + S(8), gy0 - bh_ + S(4)), ele_txt, font=f_bub, fill=_scale_alpha((18, 20, 26, 255), vis))
+        gb = d.textbbox((0, 0), go_txt, font=f_go)
+        d.text((gx1 - (gb[2] - gb[0]), gy0 - S(24)), go_txt, font=f_go, fill=white)
+        lb = d.textbbox((0, 0), go_lbl, font=f_lbl)
+        d.text((gx1 - (gb[2] - gb[0]) - (lb[2] - lb[0]) - S(8), gy0 - S(22)), go_lbl, font=f_lbl, fill=muted)
         canvas.alpha_composite(card, (base_x, base_y))
         return canvas
 

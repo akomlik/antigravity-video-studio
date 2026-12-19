@@ -3044,7 +3044,7 @@ def render_declarative_overlays(
     explicit_hud_windows = [
         (float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"]))
         for ov in (overlays_spec or [])
-        if ov.get("kind") in ("live_telemetry_hud", "telemetry_hud")
+        if ov.get("kind") in ("live_telemetry_hud", "telemetry_hud") or ov.get("replaces_hud")
     ]
 
     def _resolve_free_hud_corner(pref_pos: str, t0: float, t1: float) -> str | None:
