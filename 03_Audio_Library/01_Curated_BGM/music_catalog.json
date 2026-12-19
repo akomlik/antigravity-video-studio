@@ -1767,6 +1767,215 @@
       "saved_at": "2026-12-17T01:55:30.747852+00:00",
       "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/128bpm_Dynamic_CleaningVinceSPlace_ES_HarryEdvino.mp3",
       "relpath": "04_Warm_Social_And_Retro/128bpm_Dynamic_CleaningVinceSPlace_ES_HarryEdvino.mp3"
+    },
+    {
+      "filename": "123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 123,
+      "beat_interval_s": 0.488,
+      "mood": "Dynamic",
+      "title": "Thriving Seas (Instrumental Version)",
+      "artist": "Christopher Shorooi",
+      "epidemic_id": "ad59c096-06a4-40c0-9d11-f1e7e7a7de8c",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 189.0,
+      "notes": "Epidemic Sound (189.0s)",
+      "saved_at": "2026-12-17T20:46:30.815751+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi.mp3",
+      "relpath": "02_Scenic_Wonder/123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/123bpm_Dynamic_ThrivingSeasInstrumentalVe_ES_ChristopherShorooi/instruments.mp3"
+      }
+    },
+    {
+      "filename": "133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 133,
+      "beat_interval_s": 0.451,
+      "mood": "Dynamic",
+      "title": "Running This World (Instrumental Version)",
+      "artist": "Sven Karlsson",
+      "epidemic_id": "d5b9e1bf-f54d-31b9-85ca-dd0aaac49435",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 191.8,
+      "notes": "Epidemic Sound (191.8s)",
+      "saved_at": "2026-12-17T20:46:46.693034+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson.mp3",
+      "relpath": "03_Punchy_Climbs/133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/133bpm_Dynamic_RunningThisWorldInstrument_ES_SvenKarlsson/instruments.mp3"
+      }
+    },
+    {
+      "filename": "125bpm_Dynamic_HoldIt_ES_AMonthOfSleep.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 125,
+      "beat_interval_s": 0.48,
+      "mood": "Dynamic",
+      "title": "Hold It",
+      "artist": "A Month of Sleep",
+      "epidemic_id": "a5a789a7-7c7d-3bd9-b702-5f07a4168892",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 153.6,
+      "notes": "Epidemic Sound (153.6s)",
+      "saved_at": "2026-12-17T20:47:02.678471+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/125bpm_Dynamic_HoldIt_ES_AMonthOfSleep.mp3",
+      "relpath": "01_Rolling_Cadence/125bpm_Dynamic_HoldIt_ES_AMonthOfSleep.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/125bpm_Dynamic_HoldIt_ES_AMonthOfSleep/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/125bpm_Dynamic_HoldIt_ES_AMonthOfSleep/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/125bpm_Dynamic_HoldIt_ES_AMonthOfSleep/instruments.mp3"
+      }
+    },
+    {
+      "filename": "097bpm_Dynamic_Tarifa_ES_Vendla.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 97,
+      "beat_interval_s": 0.619,
+      "mood": "Dynamic",
+      "title": "Tarifa",
+      "artist": "Vendla",
+      "epidemic_id": "de6e5fad-3540-464c-883e-69d6bf08623b",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 201.0,
+      "notes": "Epidemic Sound (201.0s)",
+      "saved_at": "2026-12-17T20:47:16.928351+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/097bpm_Dynamic_Tarifa_ES_Vendla.mp3",
+      "relpath": "04_Warm_Social_And_Retro/097bpm_Dynamic_Tarifa_ES_Vendla.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/097bpm_Dynamic_Tarifa_ES_Vendla/drums.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/097bpm_Dynamic_Tarifa_ES_Vendla/instruments.mp3"
+      }
+    },
+    {
+      "filename": "100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 100,
+      "beat_interval_s": 0.6,
+      "mood": "Dynamic",
+      "title": "Boleros y Caricias",
+      "artist": "Juan Angulo",
+      "epidemic_id": "53b5a8d0-b2ac-414a-8c5d-e1b4b697251c",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 236.9,
+      "notes": "Mallorca 2026 Two Seasons Ch.1",
+      "saved_at": "2026-12-17T20:49:14.421937+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo.mp3",
+      "relpath": "04_Warm_Social_And_Retro/100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_BolerosYCaricias_ES_JuanAngulo/instruments.mp3"
+      }
+    },
+    {
+      "filename": "116bpm_Dynamic_ANewDecadeBegins_ES_OfWater.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 116,
+      "beat_interval_s": 0.517,
+      "mood": "Dynamic",
+      "title": "A New Decade Begins",
+      "artist": "Of Water",
+      "epidemic_id": "7b4c9f3a-0259-4d80-b2e4-d4bf9529564d",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 238.5,
+      "notes": "Mallorca 2026 Two Seasons Ch.2",
+      "saved_at": "2026-12-17T20:49:36.175676+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/116bpm_Dynamic_ANewDecadeBegins_ES_OfWater.mp3",
+      "relpath": "02_Scenic_Wonder/116bpm_Dynamic_ANewDecadeBegins_ES_OfWater.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/116bpm_Dynamic_ANewDecadeBegins_ES_OfWater/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/116bpm_Dynamic_ANewDecadeBegins_ES_OfWater/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/116bpm_Dynamic_ANewDecadeBegins_ES_OfWater/instruments.mp3"
+      }
+    },
+    {
+      "filename": "104bpm_Dynamic_PampasBolero_ES_SonHabana.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 104,
+      "beat_interval_s": 0.577,
+      "mood": "Dynamic",
+      "title": "Pampas Bolero",
+      "artist": "Son Habana",
+      "epidemic_id": "45665279-030a-4f7e-8490-641702fb26d7",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 236.7,
+      "notes": "Mallorca 2026 Two Seasons Ch.3",
+      "saved_at": "2026-12-17T20:49:54.911208+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/104bpm_Dynamic_PampasBolero_ES_SonHabana.mp3",
+      "relpath": "04_Warm_Social_And_Retro/104bpm_Dynamic_PampasBolero_ES_SonHabana.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/104bpm_Dynamic_PampasBolero_ES_SonHabana/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/104bpm_Dynamic_PampasBolero_ES_SonHabana/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/104bpm_Dynamic_PampasBolero_ES_SonHabana/instruments.mp3"
+      }
+    },
+    {
+      "filename": "130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 130,
+      "beat_interval_s": 0.462,
+      "mood": "Dynamic",
+      "title": "Map of the Stars (Instrumental Version)",
+      "artist": "Preston Lovinggood",
+      "epidemic_id": "5ec7effe-7146-4248-b2c4-88649911849b",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 246.9,
+      "notes": "Mallorca 2026 Two Seasons Ch.4",
+      "saved_at": "2026-12-17T20:50:10.650216+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood.mp3",
+      "relpath": "01_Rolling_Cadence/130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/130bpm_Dynamic_MapOfTheStarsInstrumentalV_ES_PrestonLovinggood/instruments.mp3"
+      }
+    },
+    {
+      "filename": "085bpm_Dynamic_ElArroyuelo_ES_RobertLucero.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 85,
+      "beat_interval_s": 0.706,
+      "mood": "Dynamic",
+      "title": "El Arroyuelo",
+      "artist": "Robert Lucero",
+      "epidemic_id": "165853a2-c678-444c-a6c0-811ad6252fc2",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 243.1,
+      "notes": "Mallorca 2026 Two Seasons Ch.5",
+      "saved_at": "2026-12-17T20:50:32.935684+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/085bpm_Dynamic_ElArroyuelo_ES_RobertLucero.mp3",
+      "relpath": "02_Scenic_Wonder/085bpm_Dynamic_ElArroyuelo_ES_RobertLucero.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/085bpm_Dynamic_ElArroyuelo_ES_RobertLucero/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/085bpm_Dynamic_ElArroyuelo_ES_RobertLucero/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/085bpm_Dynamic_ElArroyuelo_ES_RobertLucero/instruments.mp3"
+      }
+    },
+    {
+      "filename": "106bpm_Dynamic_WalkingBackHome_ES_JFGloss.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 106,
+      "beat_interval_s": 0.566,
+      "mood": "Dynamic",
+      "title": "Walking Back Home",
+      "artist": "J.F. Gloss",
+      "epidemic_id": "b1dd470a-11e6-310d-bba7-d2adfa8a14f3",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 209.2,
+      "notes": "2026-12-18 Indian Canyon CV Link Act IV sunny desert homeward cruise",
+      "saved_at": "2026-12-19T04:17:07.600913+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/106bpm_Dynamic_WalkingBackHome_ES_JFGloss.mp3",
+      "relpath": "01_Rolling_Cadence/106bpm_Dynamic_WalkingBackHome_ES_JFGloss.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/106bpm_Dynamic_WalkingBackHome_ES_JFGloss/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/106bpm_Dynamic_WalkingBackHome_ES_JFGloss/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/106bpm_Dynamic_WalkingBackHome_ES_JFGloss/instruments.mp3"
+      }
     }
   ]
 }
