@@ -60,3 +60,54 @@ def test_effort_cards_reject_tiny_gpx_slice(tmp_path: Path) -> None:
         render_animated_climb_scroll_mov({"start_idx": 0, "end_idx": 5}, tmp_path / "x.mov", gpx_points=_synthetic_climb(), canvas_size=(320, 180), fps=5)
     with pytest.raises(ValueError):
         render_animated_power_trace_mov({"start_idx": 0, "end_idx": 2}, tmp_path / "y.mov", gpx_points=_synthetic_climb(), canvas_size=(320, 180), fps=5)
+
+
+def test_edge1040_portrait_and_athlete_zones(tmp_path: Path):
+    from PIL import Image
+    from agvs_core.athlete_zones import (
+        hr_zone_key,
+        power_zone_key,
+        render_edge1040_flat_hud_image,
+        sync_athlete_zones_from_markdown,
+    )
+    from agvs_core.motion_graphics import render_animated_climb_scroll_mov, render_animated_course_map_mov
+
+    parsed = sync_athlete_zones_from_markdown(
+        "**Threshold Power (TP / FTP):** 198 W | **Lower Threshold Power (LTP):** 151 W | LTHR: **134 bpm** | Cycling Max HR: **157 bpm**",
+        save_cache=False,
+    )
+    assert parsed["ftp_w"] == 198.0 and parsed["lthr_bpm"] == 134.0
+    assert power_zone_key(100, 198) == "Z1"
+    assert power_zone_key(151, 198) == "Z2"
+    assert power_zone_key(185, 198) == "Z4"
+    assert power_zone_key(233, 198) == "Z5b"
+    assert power_zone_key(290, 198) == "Z5c"
+    assert hr_zone_key(107, 134) == "Z1"
+    assert hr_zone_key(145, 134) == "Z5c"
+
+    im_l = render_edge1040_flat_hud_image(
+        {"spd_mph": 16.4, "pwr_3s": 154, "hr": 122, "ele_ft": 510},
+        canvas_size=(960, 540), layout="landscape", position="bottom_right", ss=1,
+    )
+    im_p = render_edge1040_flat_hud_image(
+        {"spd_mph": 16.4, "pwr_3s": 154, "hr": 122, "ele_ft": 510},
+        canvas_size=(960, 540), layout="portrait", position="bottom_right", ss=1,
+    )
+    assert im_l.getpixel((40, 40))[3] == 0
+    assert im_l.getpixel((960 - 60, 540 - 50))[3] == 255
+    assert im_p.getpixel((960 - 60, 540 - 60))[3] == 255
+
+    pts = [{**pt, 'lat': 33.76 + idx * 0.0005, 'lon': -116.54 + idx * 0.0004, 'dist_mi': pt['dist_km'] / 1.609344} for idx, pt in enumerate(_synthetic_climb(60))]
+    mov_p = tmp_path / "portrait_climb.mov"
+    render_animated_climb_scroll_mov(
+        {"start_idx": 0, "end_idx": 59, "dur_s": 2.0, "layout": "portrait", "title": "ANDREAS HILL"},
+        mov_p, gpx_points=pts, canvas_size=(640, 360), fps=10,
+    )
+    assert mov_p.exists() and mov_p.stat().st_size > 4096
+
+    mov_m = tmp_path / "course_map.mov"
+    render_animated_course_map_mov(
+        {"start_idx": 0, "end_idx": 59, "dur_s": 2.0, "scene_label": "Andreas Hill"},
+        mov_m, gpx_points=pts, canvas_size=(640, 360), fps=10,
+    )
+    assert mov_m.exists() and mov_m.stat().st_size > 4096

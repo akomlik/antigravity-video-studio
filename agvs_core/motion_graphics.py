@@ -874,11 +874,9 @@ def render_animated_climb_scroll_mov(
     fps: int = 30,
     studio_root: Path | None = None,
 ) -> Path:
-    """Compact bike-computer card: ELEVATION / WATTS / DISTANCE-TO-GO + a grade-colored profile that scrolls under a fixed cursor.
+    """Unified Edge-1040 ClimbPro / DescentPro HUD (.mov) — supports `layout='landscape'` (Style A) and `'portrait'` (Style B)."""
+    from agvs_core.athlete_zones import render_edge1040_climb_hud_frame
 
-    `windows` maps overlay time -> lap/climb seconds (see `animated_power_trace`) so the card tracks the cut footage.
-    Optional `window_m` (default 900) is the visible profile length; `cursor_frac` (default 0.28) is the fixed cursor x.
-    """
     pts_all = gpx_points or []
     s_idx = max(0, int(ov.get("start_idx", 0)))
     e_idx = min(len(pts_all) - 1, int(ov.get("end_idx", len(pts_all) - 1)))
@@ -888,24 +886,25 @@ def render_animated_climb_scroll_mov(
     t0_abs = _pt_time_s(sub[0])
     xs = [max(0.0, _pt_time_s(p) - t0_abs) for p in sub]
     lap_total = max(10.0, xs[-1])
-    dist = [float(p.get("_tot_m", float(p.get("dist_km", 0.0)) * 1000.0)) for p in sub]
+    dist = [float(p.get("_tot_m", float(p.get("dist_km", float(p.get("dist_mi", 0.0)) * 1.609344)) * 1000.0)) for p in sub]
     d_base = dist[0]
-    dist = [x - d_base for x in dist]
+    dist = [max(0.0, x - d_base) for x in dist]
     climb_len = max(50.0, dist[-1])
-    ele_m = [float(p.get("ele", p.get("ele_m", 0.0))) for p in sub]
-    # light smoothing of barometric elevation
-    ele_sm = []
-    for i in range(len(ele_m)):
-        w = ele_m[max(0, i - 9) : i + 10]
-        ele_sm.append(sum(w) / len(w))
+    ele_m = [float(p.get("ele", p.get("ele_m", float(p.get("ele_ft", 0.0)) * 0.3048))) for p in sub]
+    ele_sm = [sum(ele_m[max(0, i - 6) : i + 7]) / len(ele_m[max(0, i - 6) : i + 7]) for i in range(len(ele_m))]
     raw_p = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
-    pwr = []
-    for i in range(len(raw_p)):
-        w = raw_p[max(0, i - 1) : i + 2]
-        pwr.append(sum(w) / len(w))
-    ftp = float(ov.get("ftp_w", 198.0))
-    window_m = float(ov.get("window_m", 900.0))
+    # 3-second rolling power average (matching Edge-1040 3s power data field)
+    pwr_3s = [sum(raw_p[max(0, i - 2) : i + 1]) / len(raw_p[max(0, i - 2) : i + 1]) for i in range(len(raw_p))]
+    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
+    spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    hr_all = [float(p.get("hr") or 0.0) for p in sub]
+
+    ftp_w = float(ov["ftp_w"]) if ov.get("ftp_w") else None
+    lthr_bpm = float(ov["lthr_bpm"]) if ov.get("lthr_bpm") else None
+    window_m = float(ov.get("window_m", 750.0))
     cursor_frac = float(ov.get("cursor_frac", 0.28))
+    layout = str(ov.get("layout", "landscape"))
+    pos = str(ov.get("position", "bottom_right"))
 
     def _interp(series: list[float], x_s: float) -> float:
         if x_s <= xs[0]:
@@ -949,40 +948,104 @@ def render_animated_climb_scroll_mov(
         prev = [w for w in windows if float(w["t1"]) < t_s]
         return float(prev[-1]["lap1"]) if prev else float(windows[0]["lap0"])
 
-    style = load_style_preset(ov.get("style_preset") or "tdf_broadcast_dark", studio_root=studio_root)
     is_metric = lang.lower() != "en"
     title = strip_unicode_emojis(
         (ov.get("title_ru") if lang == "ru" else None) or ov.get("title") or ("ПОДЪЁМ" if lang == "ru" else "CLIMB")
     )
     cw, ch = int(canvas_size[0]), int(canvas_size[1])
-    sc = cw / 1920.0
-    # Head-unit shaped card (landscape bike computer: slim graphite bezel, buttons on the BOTTOM edge only,
-    # so the whole screen face is data). Same numbers as the standard telemetry HUD + a rolling profile.
-    card_w, card_h = int(round(552 * sc)), int(round(300 * sc))
-    base_x, base_y = _resolve_box_xy(
-        ov.get("position", "top_left"), card_w, card_h, cw, ch,
-        margin_x=int(round(float(ov.get("margin_x", 56)) * sc)), margin_y=int(round(float(ov.get("margin_y", 44)) * sc)),
-    )
-    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
-    hr_all = [float(p.get("hr") or 0.0) for p in sub]
-    spd_sm = [sum(spd_all[max(0, i - 1): i + 2]) / len(spd_all[max(0, i - 1): i + 2]) for i in range(len(spd_all))]
-    f_title = load_apple_font("card_title", int(round(15 * sc)), text=title)
-    f_lbl = load_apple_font("card_subtitle", int(round(13 * sc)), text="SPEED POWER HR GRADE ELEV TO GO СКОРОСТЬ МОЩНОСТЬ ПУЛЬС УКЛОН ВЫСОТА ОСТАЛОСЬ")
-    f_num = load_apple_font("card_title", int(round(40 * sc)), text="0123456789.-+%")
-    f_unit = load_apple_font("card_subtitle", int(round(13 * sc)), text="mphkm/hWbpmftмвтуд%")
-    f_bub = load_apple_font("card_title", int(round(17 * sc)), text="0123456789.-+%ftм ")
-    f_go = load_apple_font("card_subtitle", int(round(14 * sc)), text="0123456789. migkmкм TOGOОСТАЛОСЬ")
+    total_frames = max(12, int(round(dur_s * fps)))
+    in_s, out_s = float(ov.get("entry_s", 0.28)), float(ov.get("exit_s", 0.28))
+    state = {"disp": _target_lap_s(0.0)}
 
-    def _slope_col(g: float, a: float) -> tuple[int, int, int, int]:
-        if g >= 0:
-            return _grade_color(g, a)
-        m = abs(g)
-        base = (84, 152, 208, 240) if m < 4 else ((58, 120, 200, 245) if m < 8 else (46, 92, 184, 250))
-        return _scale_alpha(base, a)
+    def _frame(f_idx: int) -> Image.Image:
+        t_s = f_idx / float(fps)
+        if in_s > 0.01 and t_s < in_s:
+            vis = ease_out_cubic(t_s / in_s)
+        elif out_s > 0.01 and t_s > dur_s - out_s:
+            vis = 1.0 - ease_in_cubic((t_s - (dur_s - out_s)) / out_s)
+        else:
+            vis = 1.0
+        state["disp"] += (_target_lap_s(t_s) - state["disp"]) * 0.35
+        cur_s = max(0.0, min(lap_total, state["disp"]))
+        cur_d = _interp(dist, cur_s)
+        cur_ele = _interp(ele_sm, cur_s)
+        cur_w = _interp(pwr_3s, cur_s)
+        cur_v = _interp(spd_sm, cur_s)
+        cur_hr = _interp(hr_all, cur_s)
+        a_d, b_d = max(0.0, cur_d - 75.0), min(climb_len, cur_d + 75.0)
+        cur_gr = ((_ele_at_dist(b_d) - _ele_at_dist(a_d)) / max(1.0, b_d - a_d)) * 100.0
+        cur_gr = max(-25.0, min(30.0, cur_gr))
+        rem_ele_m = ele_sm[-1] - cur_ele
+        return render_edge1040_climb_hud_frame(
+            canvas_size=(cw, ch),
+            layout=layout,
+            title=title,
+            is_metric=is_metric,
+            cur_spd_mph=cur_v,
+            cur_pwr_w=cur_w,
+            cur_hr_bpm=cur_hr,
+            cur_gr_pct=cur_gr,
+            cur_ele_m=cur_ele,
+            cur_d_m=cur_d,
+            climb_len_m=climb_len,
+            rem_ele_m=rem_ele_m,
+            e_min=e_min,
+            e_span=e_span,
+            ele_at_dist_fn=_ele_at_dist,
+            window_m=window_m,
+            cursor_frac=cursor_frac,
+            position=pos,
+            ftp_w=ftp_w,
+            lthr_bpm=lthr_bpm,
+            vis=vis,
+            ss=1,
+        )
+
+    return _encode_frames_prores4444(out_mov, (cw, ch), fps, total_frames, _frame)
+
+
+# ---------------------------------------------------------------------------
+# 6. Dynamic Course Map Card (`animated_course_map`) — Silver-Rim Edge-1040 GPS Screen
+# ---------------------------------------------------------------------------
+def render_animated_course_map_mov(
+    ov: dict[str, Any],
+    out_mov: Path,
+    gpx_points: list[dict[str, Any]] | None = None,
+    lang: str = "en",
+    canvas_size: tuple[int, int] = (1920, 1080),
+    fps: int = 30,
+) -> Path:
+    """Animated Edge-1040 Dynamic Course Map Card (.mov) tracking live position + current / total distance."""
+    from agvs_core.athlete_zones import prepare_course_map_basemap, render_edge1040_course_map_frame
+
+    pts_all = gpx_points or []
+    if len(pts_all) < 2:
+        raise ValueError("animated_course_map requires gpx_points")
+
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    sc = cw / 1920.0
+    dur_s = max(2.0, float(ov.get("dur_s", 5.0)))
+    s_idx = float(ov.get("start_idx", ov.get("target_idx", 0)))
+    e_idx = float(ov.get("end_idx", min(len(pts_all) - 1, s_idx + dur_s)))
+    is_metric = lang.lower() != "en"
+    label = (ov.get("scene_label_ru") if lang == "ru" else None) or ov.get("scene_label") or ("Маршрут" if is_metric else "Course")
+    pos = str(ov.get("position", "top_right"))
+
+    # Pre-stitch map basemap once for the whole animation
+    S = lambda v: max(1, int(round(v * sc)))  # noqa: E731
+    unit_w, unit_h = int(round(384 * sc)), int(round(280 * sc))
+    vw = unit_w - 2 * S(14) - 2 * S(8)
+    vh = unit_h - S(14) - S(16) - S(37) - S(14)
+    # Exact viewport size matching render_edge1040_course_map_frame(ss=1):
+    from agvs_core.athlete_zones import draw_edge1040_parchment_chassis
+    _, _, (sx0, sy0, sx1, sy1), _ = draw_edge1040_parchment_chassis(unit_w, unit_h, ss=1)
+    div_y = sy0 + S(8) + S(20) + S(9)
+    vw_exact = (sx1 - S(8)) - (sx0 + S(8))
+    vh_exact = (sy1 - S(8)) - (div_y + S(6))
+    bundle = prepare_course_map_basemap(pts_all, vw_exact, vh_exact, S(22), allow_network_fetch=True)
 
     total_frames = max(12, int(round(dur_s * fps)))
-    in_s, out_s = 0.40, 0.40
-    state = {"disp": _target_lap_s(0.0)}
+    in_s, out_s = 0.30, 0.30
 
     def _frame(f_idx: int) -> Image.Image:
         t_s = f_idx / float(fps)
@@ -992,98 +1055,18 @@ def render_animated_climb_scroll_mov(
             vis = 1.0 - ease_in_cubic((t_s - (dur_s - out_s)) / out_s)
         else:
             vis = 1.0
-        canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        if vis <= 0.01:
-            return canvas
-        state["disp"] += (_target_lap_s(t_s) - state["disp"]) * 0.30
-        cur_s = max(0.0, min(lap_total, state["disp"]))
-        cur_d = _interp(dist, cur_s)
-        cur_ele = _interp(ele_sm, cur_s)
-        cur_w = _interp(pwr, cur_s)
-        cur_v = _interp(spd_sm, cur_s)
-        cur_hr = _interp(hr_all, cur_s)
-        a_d, b_d = max(0.0, cur_d - 90.0), min(climb_len, cur_d + 90.0)
-        cur_gr = ((_ele_at_dist(b_d) - _ele_at_dist(a_d)) / max(1.0, b_d - a_d)) * 100.0
-        cur_gr = max(-25.0, min(30.0, cur_gr))
-        to_go_m = max(0.0, climb_len - cur_d)
-
-        card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(card)
-        S = lambda v: int(round(v * sc))  # noqa: E731
-        # --- device body (graphite bezel, hairline rim light) ---
-        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=S(34), fill=_scale_alpha((30, 32, 37, 252), vis),
-                            outline=_scale_alpha((104, 110, 120, 230), vis), width=max(1, S(2)))
-        d.rounded_rectangle([S(3), S(3), card_w - 1 - S(3), card_h - 1 - S(3)], radius=S(31), outline=_scale_alpha((12, 13, 16, 255), vis), width=max(1, S(2)))
-        # buttons live on the bottom edge only (as on the real unit) - three tiny nubs in the lower bezel
-        for bx in (card_w // 2 - S(92), card_w // 2 - S(18), card_w // 2 + S(56)):
-            d.rounded_rectangle([bx, card_h - S(17), bx + S(36), card_h - S(10)], radius=S(3), fill=_scale_alpha((74, 79, 88, 255), vis))
-        # --- screen ---
-        sx0, sy0, sx1, sy1 = S(13), S(13), card_w - S(13), card_h - S(26)
-        d.rounded_rectangle([sx0, sy0, sx1, sy1], radius=S(20), fill=_scale_alpha((9, 11, 15, 255), vis))
-        pad = S(18)
-        d.text((sx0 + pad, sy0 + S(8)), title, font=f_title, fill=_scale_alpha((176, 186, 200, 255), vis))
-        # --- four data fields (identical to the standard HUD) ---
-        zcol = _power_zone_color(cur_w, ftp, vis)
-        white = _scale_alpha((246, 247, 250, 255), vis)
-        muted = _scale_alpha((140, 150, 165, 255), vis)
-        if is_metric:
-            v_txt, v_unit, labels = f"{cur_v * 1.609344:.1f}", "км/ч", ("СКОРОСТЬ", "МОЩНОСТЬ", "ПУЛЬС", "УКЛОН")
-            ele_txt, ele_unit = f"{cur_ele:.0f} м", "м"
-            go_txt = f"{to_go_m / 1000.0:.2f} км"
-            go_lbl = "ОСТАЛОСЬ"
-        else:
-            v_txt, v_unit, labels = f"{cur_v:.1f}", "mph", ("SPEED", "POWER", "HEART RATE", "GRADE")
-            ele_txt, ele_unit = f"{cur_ele * 3.28084:.0f} ft", "ft"
-            go_txt = f"{to_go_m / 1609.344:.2f} mi"
-            go_lbl = "TO GO"
-        fields = [
-            (labels[0], v_txt, v_unit, white),
-            (labels[1], f"{cur_w:.0f}", "W" if not is_metric else "Вт", zcol),
-            (labels[2], f"{cur_hr:.0f}", "bpm" if not is_metric else "уд/м", _scale_alpha((255, 120, 120, 255), vis)),
-            (labels[3], f"{cur_gr:+.1f}", "%", _slope_col(cur_gr, vis) if abs(cur_gr) >= 0.0 else white),
-        ]
-        fx0 = sx0 + pad
-        col_w = (sx1 - sx0 - 2 * pad) // 4
-        for i, (lab, val, unit, colr) in enumerate(fields):
-            x = fx0 + i * col_w
-            d.text((x, sy0 + S(34)), lab, font=f_lbl, fill=muted)
-            d.text((x, sy0 + S(50)), val, font=f_num, fill=white if i == 0 else colr)
-            vb = d.textbbox((x, sy0 + S(50)), val, font=f_num)
-            d.text((x, vb[3] + S(2)), unit, font=f_unit, fill=muted)
-        # --- rolling profile, fixed cursor ---
-        gx0, gx1 = sx0 + pad, sx1 - pad
-        gy0, gy1 = sy0 + S(146), sy1 - S(14)
-        gw, gh = gx1 - gx0, gy1 - gy0
-        cx = gx0 + int(round(cursor_frac * gw))
-        win_a = cur_d - cursor_frac * window_m
-        step = max(2, S(4))
-        for px in range(gx0, gx1, step):
-            dm = win_a + (px - gx0) / gw * window_m
-            if dm < 0.0 or dm > climb_len:
-                continue
-            e = (_ele_at_dist(dm) - e_min) / e_span
-            top = gy1 - int(round((0.16 + 0.70 * e) * gh))
-            g_a, g_b = max(0.0, dm - 100.0), min(climb_len, dm + 100.0)
-            gr = ((_ele_at_dist(g_b) - _ele_at_dist(g_a)) / max(1.0, g_b - g_a)) * 100.0
-            behind = px <= cx
-            d.rectangle([px, top, px + step, gy1], fill=_slope_col(gr, vis * (0.95 if behind else 0.50)))
-        win_b = win_a + window_m
-        for mark_d in (0.0, climb_len):
-            if win_a <= mark_d <= win_b:
-                mx = gx0 + int(round((mark_d - win_a) / window_m * gw))
-                d.line([(mx, gy0), (mx, gy1)], fill=_scale_alpha((255, 255, 255, 200), vis * 0.7), width=max(1, S(2)))
-        d.line([(cx, gy0 - S(2)), (cx, gy1)], fill=_scale_alpha((255, 255, 255, 255), vis), width=max(2, S(3)))
-        # elevation bubble rides the cursor; distance-to-go sits at the strip's right edge
-        bb = d.textbbox((0, 0), ele_txt, font=f_bub)
-        bw_, bh_ = (bb[2] - bb[0]) + S(16), S(26)
-        bx0 = max(gx0, min(gx1 - bw_, cx - bw_ // 2))
-        d.rounded_rectangle([bx0, gy0 - bh_ + S(2), bx0 + bw_, gy0 + S(2)], radius=bh_ // 2, fill=_scale_alpha((245, 247, 250, 255), vis))
-        d.text((bx0 + S(8), gy0 - bh_ + S(4)), ele_txt, font=f_bub, fill=_scale_alpha((18, 20, 26, 255), vis))
-        gb = d.textbbox((0, 0), go_txt, font=f_go)
-        d.text((gx1 - (gb[2] - gb[0]), gy0 - S(24)), go_txt, font=f_go, fill=white)
-        lb = d.textbbox((0, 0), go_lbl, font=f_lbl)
-        d.text((gx1 - (gb[2] - gb[0]) - (lb[2] - lb[0]) - S(8), gy0 - S(22)), go_lbl, font=f_lbl, fill=muted)
-        canvas.alpha_composite(card, (base_x, base_y))
-        return canvas
+        u = min(1.0, max(0.0, t_s / max(1e-6, dur_s)))
+        cur_idx = s_idx + u * (e_idx - s_idx)
+        return render_edge1040_course_map_frame(
+            canvas_size=(cw, ch),
+            gpx_points=pts_all,
+            cur_idx_float=cur_idx,
+            scene_label=str(label),
+            is_metric=is_metric,
+            position=pos,
+            basemap_bundle=bundle,
+            vis=vis,
+            ss=1,
+        )
 
     return _encode_frames_prores4444(out_mov, (cw, ch), fps, total_frames, _frame)

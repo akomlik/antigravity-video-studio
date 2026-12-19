@@ -2981,10 +2981,12 @@ def render_declarative_overlays(
     edition: str | None = None,
     cuts_spec: list[dict] | None = None,
     hud_mode: str = "auto",
-    hud_position: str = "top_left",
+    hud_position: str = "bottom_right",
     hud_opacity: float = DEFAULT_HUD_OPACITY,
     canvas_size: tuple[int, int] = (3840, 2160),
     overlay_render_mode: str = "vector_graphics",
+    hud_theme: str = "edge1040",
+    hud_layout: str = "landscape",
 ) -> dict[str, list[dict]] | list[dict]:
     """Render declarative overlays (FilmCraft v0.21.1+ vector graphics on V2/V3 by default, or RGBA PNGs) and expand edition-specific timeline item lists."""
     overlays_dir.mkdir(parents=True, exist_ok=True)
@@ -3007,10 +3009,25 @@ def render_declarative_overlays(
 
     auto_gpx_pts: list[dict] = []
     any_cut_hud_override = any(c.get("hud") is True for c in (cuts_spec or []))
+    manifest_utc_by_name: dict[str, dt.datetime] = {}
+    if raw_dir and (raw_dir / "project_manifest.json").exists():
+        try:
+            m_data = json.loads((raw_dir / "project_manifest.json").read_text(encoding="utf-8"))
+            for m_it in (m_data.get("media_inventory") or []):
+                fn_low = str(m_it.get("filename") or "").strip().lower()
+                ct_u = str(m_it.get("creation_time_utc") or "").strip()
+                if fn_low and ct_u:
+                    manifest_utc_by_name[fn_low] = dt.datetime.fromisoformat(ct_u.replace("Z", "+00:00"))
+        except Exception:
+            pass
+
     if raw_dir and raw_dir.exists() and cuts_spec and ((hud_mode or "auto").lower() != "off" or any_cut_hud_override):
         primary_gpx, _ = select_primary_ride_gpx(raw_dir)
         if primary_gpx:
             auto_gpx_pts = get_gpx(primary_gpx.name)
+            for idx_gp, gp_pt in enumerate(auto_gpx_pts):
+                w3 = [float(auto_gpx_pts[k].get("pwr") or 0.0) for k in range(max(0, idx_gp - 2), idx_gp + 1)]
+                gp_pt["pwr_3s"] = sum(w3) / max(1, len(w3))
 
     expanded_items_en: list[dict] = []
     expanded_items_ru: list[dict] = []
@@ -3034,7 +3051,7 @@ def render_declarative_overlays(
         t0, t1 = float(ov["start_s"]), float(ov["start_s"]) + float(ov["dur_s"])
         ov_pos = (
             ov.get("position")
-            or ("top_right" if ov_kind in ("corner_map", "polaroid_popin") else "bottom_left")
+            or ("top_right" if ov_kind in ("corner_map", "animated_course_map", "polaroid_popin") else "bottom_left")
         ).strip().lower()
         if ov_pos in ("bottom_left", "bottom_right") and any(t0 < s_end and t1 > s_start for s_start, s_end in subtitle_windows):
             ov_pos = "top_left"
@@ -3077,23 +3094,26 @@ def render_declarative_overlays(
             if not cp or not cp.exists():
                 continue
 
-            ct = None
-            try:
-                cmd = [
-                    ffprobe_bin, "-v", "error",
-                    "-show_entries", "format_tags=creation_time",
-                    "-of", "default=noprint_wrappers=1:nokey=1",
-                    str(cp),
-                ]
-                out_ct = subprocess.check_output(cmd).decode().strip()
-                if out_ct:
-                    ct = dt.datetime.fromisoformat(out_ct.replace("Z", "+00:00"))
-            except Exception:
-                pass
+            ct = manifest_utc_by_name.get(src.lower())
+            if ct is None:
+                try:
+                    cmd = [
+                        ffprobe_bin, "-v", "error",
+                        "-show_entries", "format_tags=com.apple.quicktime.creationdate,creation_time",
+                        "-of", "default=noprint_wrappers=1:nokey=1",
+                        str(cp),
+                    ]
+                    lines_ct = [ln.strip() for ln in subprocess.check_output(cmd).decode().splitlines() if ln.strip()]
+                    if lines_ct:
+                        ct = dt.datetime.fromisoformat(lines_ct[0].replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+                except Exception:
+                    pass
             if ct is None:
                 continue
 
-            cut_hud_pos = str(cut.get("hud_position") or hud_position or "top_left")
+            is_edge1040_theme = str(cut.get("hud_theme") or hud_theme or "edge1040").strip().lower() == "edge1040"
+            cut_hud_layout = str(cut.get("hud_layout") or hud_layout or "landscape").strip().lower()
+            cut_hud_pos = str(cut.get("hud_position") or hud_position or "bottom_right")
             cut_hud_op = float(cut.get("hud_opacity", hud_opacity))
             src_in = float(cut.get("gpx_ref_src_in", cut.get("src_in", 0.0)))
             t = 0.0
@@ -3130,17 +3150,29 @@ def render_declarative_overlays(
                     rolling_power_w=best_pt.get("pwr", 0.0),
                     grade_pct=best_pt.get("grad_pct", 0.0),
                     mode=eff_hud_mode,
+                    speed_threshold_mph=2.0 if is_edge1040_theme else None,
                 ):
                     continue
 
                 pt = dict(best_pt)
                 pos_sfx = _HUD_POS_SUFFIXES.get(eff_pos, "")
-                rel_fname_en = f"live_hud/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}.png"
+                lay_sfx = "_p" if (is_edge1040_theme and cut_hud_layout == "portrait") else ""
+                rel_fname_en = f"live_hud/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}{lay_sfx}.png"
                 out_png_en = overlays_dir / rel_fname_en
                 if not skip_render:
-                    render_telemetry_hud_widget(
-                        pt, out_png_en, canvas_size=canvas_size, units="imperial", lang="en", position=eff_pos, opacity=cut_hud_op
-                    )
+                    if is_edge1040_theme:
+                        from agvs_core.athlete_zones import render_edge1040_flat_hud_image
+                        hud_cv = (1920, 1080) if canvas_size[0] >= 1920 else canvas_size
+                        im_en = render_edge1040_flat_hud_image(
+                            pt, canvas_size=hud_cv, units="imperial", lang="en",
+                            position=eff_pos, layout=cut_hud_layout, ss=2 if hud_cv[0] <= 1920 else 1,
+                        )
+                        out_png_en.parent.mkdir(parents=True, exist_ok=True)
+                        im_en.save(out_png_en, "PNG", compress_level=1)
+                    else:
+                        render_telemetry_hud_widget(
+                            pt, out_png_en, canvas_size=canvas_size, units="imperial", lang="en", position=eff_pos, opacity=cut_hud_op
+                        )
                 expanded_items_en.append({
                     "file": rel_fname_en,
                     "start_s": step_tl_s,
@@ -3149,15 +3181,25 @@ def render_declarative_overlays(
                     "hud_position": eff_pos,
                     "fade_in_s": 0.0,
                     "fade_out_s": 0.0,
-                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s ({src}, {eff_pos})",
+                    "desc": f"Live Telemetry HUD @ {step_tl_s:.1f}s ({src}, {eff_pos}, {cut_hud_layout})",
                 })
 
-                rel_fname_ru = f"live_hud_ru/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}.png"
+                rel_fname_ru = f"live_hud_ru/hud_{int(round(step_tl_s * 10)):04d}{pos_sfx}{lay_sfx}.png"
                 out_png_ru = overlays_dir / rel_fname_ru
                 if not skip_render:
-                    render_telemetry_hud_widget(
-                        pt, out_png_ru, canvas_size=canvas_size, units="metric", lang="ru", position=eff_pos, opacity=cut_hud_op
-                    )
+                    if is_edge1040_theme:
+                        from agvs_core.athlete_zones import render_edge1040_flat_hud_image
+                        hud_cv = (1920, 1080) if canvas_size[0] >= 1920 else canvas_size
+                        im_ru = render_edge1040_flat_hud_image(
+                            pt, canvas_size=hud_cv, units="metric", lang="ru",
+                            position=eff_pos, layout=cut_hud_layout, ss=2 if hud_cv[0] <= 1920 else 1,
+                        )
+                        out_png_ru.parent.mkdir(parents=True, exist_ok=True)
+                        im_ru.save(out_png_ru, "PNG", compress_level=1)
+                    else:
+                        render_telemetry_hud_widget(
+                            pt, out_png_ru, canvas_size=canvas_size, units="metric", lang="ru", position=eff_pos, opacity=cut_hud_op
+                        )
                 expanded_items_ru.append({
                     "file": rel_fname_ru,
                     "start_s": step_tl_s,
@@ -3488,7 +3530,7 @@ def render_declarative_overlays(
                             expanded_items_es.append(sub_es_entry)
             continue
 
-        is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll")
+        is_animated_mov = kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll", "animated_course_map") or (kind == "corner_map" and ov.get("end_idx") is not None)
         file_en = ov["file"]
         stem = Path(file_en).stem
         ext = ".mov" if is_animated_mov else (Path(file_en).suffix or ".png")
@@ -3751,16 +3793,32 @@ def render_declarative_overlays(
                     badge1_text=b1_ru,
                     badge2_text=b2_ru,
                 )
-            elif kind == "corner_map":
-                pts = get_gpx(ov.get("gpx_file", ""))
+            elif kind == "corner_map" and not is_animated_mov:
+                pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
                 if pts:
                     t_idx = int(ov.get("target_idx", len(pts) // 3))
-                    render_corner_map_widget(pts, t_idx, ov.get("scene_label", "Route Progress"), out_png_en, lang="en")
-                    render_corner_map_widget(pts, t_idx, ov.get("scene_label_ru", "Маршрут"), out_png_ru, lang="ru")
-            elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll"):
+                    if str(hud_theme or "edge1040").strip().lower() == "edge1040":
+                        from agvs_core.athlete_zones import render_edge1040_course_map_frame
+                        map_cv = (1920, 1080) if canvas_size[0] >= 1920 else canvas_size
+                        im_m_en = render_edge1040_course_map_frame(
+                            canvas_size=map_cv, gpx_points=pts, cur_idx_float=float(t_idx),
+                            scene_label=ov.get("scene_label", "Route Progress"), is_metric=False, ss=2,
+                        )
+                        im_m_ru = render_edge1040_course_map_frame(
+                            canvas_size=map_cv, gpx_points=pts, cur_idx_float=float(t_idx),
+                            scene_label=ov.get("scene_label_ru", "Маршрут"), is_metric=True, ss=2,
+                        )
+                        out_png_en.parent.mkdir(parents=True, exist_ok=True)
+                        im_m_en.save(out_png_en, "PNG", compress_level=1)
+                        im_m_ru.save(out_png_ru, "PNG", compress_level=1)
+                    else:
+                        render_corner_map_widget(pts, t_idx, ov.get("scene_label", "Route Progress"), out_png_en, lang="en")
+                        render_corner_map_widget(pts, t_idx, ov.get("scene_label_ru", "Маршрут"), out_png_ru, lang="ru")
+            elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll", "animated_course_map") or (kind == "corner_map" and is_animated_mov):
                 from agvs_core.motion_graphics import (
                     render_animated_climb_profile_mov,
                     render_animated_climb_scroll_mov,
+                    render_animated_course_map_mov,
                     render_animated_lower_third_mov,
                     render_animated_power_trace_mov,
                     render_animated_stat_gauge_mov,
@@ -3777,6 +3835,11 @@ def render_declarative_overlays(
                     pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
                     render_animated_climb_scroll_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
                     render_animated_climb_scroll_mov(ov_eff, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
+                elif kind in ("animated_course_map", "corner_map"):
+                    pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
+                    ov_map = {**ov_eff, "position": ov.get("position") or "top_right"}
+                    render_animated_course_map_mov(ov_map, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)
+                    render_animated_course_map_mov(ov_map, out_png_ru, gpx_points=pts, lang="ru", canvas_size=mov_canvas, fps=mov_fps)
                 elif kind == "animated_power_trace":
                     pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
                     render_animated_power_trace_mov(ov_eff, out_png_en, gpx_points=pts, lang="en", canvas_size=mov_canvas, fps=mov_fps)

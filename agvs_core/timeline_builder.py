@@ -4925,10 +4925,12 @@ def build_project_timeline(
         skip_render=mux_audio_only,
         cuts_spec=cuts_spec,
         hud_mode=spec.get("hud_mode", "auto"),
-        hud_position=spec.get("hud_position", "top_left"),
-        hud_opacity=float(spec.get("hud_opacity", 0.50)),
+        hud_position=spec.get("hud_position", "bottom_right"),
+        hud_opacity=float(spec.get("hud_opacity", 1.0)),
         canvas_size=(seq_w, seq_h),
         overlay_render_mode=ov_render_mode,
+        hud_theme=str(spec.get("hud_theme", "edge1040")),
+        hud_layout=str(spec.get("hud_layout", "landscape")),
     )
     expanded_overlays_en = expanded_overlays_map["en"]
     expanded_overlays_ru = expanded_overlays_map["ru"]
