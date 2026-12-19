@@ -151,9 +151,16 @@ def test_ingest_and_ai_creative_idr_safe_frame_seeks_and_luma_fade_sanitization(
     ff_calls: list[list[str]] = []
 
     def _mock_ff(cmd: list[str], **_kw: Any) -> Any:
+        import random
+
+        from PIL import Image
+
         ff_calls.append([str(x) for x in cmd])
         Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
-        Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xd9")
+        rnd = random.Random(7)
+        im = Image.new("RGB", (64, 36))
+        im.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(64 * 36)])
+        im.save(cmd[-1], format="JPEG", quality=90)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(ai_creative_mod.subprocess, "run", _mock_ff)
@@ -172,9 +179,19 @@ def test_ingest_and_ai_creative_idr_safe_frame_seeks_and_luma_fade_sanitization(
 
     ff_calls.clear()
     ingest_sync_mod.generate_video_proxy_thumb(vid, tmp_path / ".proxies", duration_s=40.0)
-    assert len(ff_calls) == 3  # head, 25% thumb, 3x2 contact strip
-    strip_cmd = " ".join(ff_calls[2])
-    assert "trim=start=" in strip_cmd and "setpts=PTS-STARTPTS" in strip_cmd
+    # v3.4 low-memory design: head + 25% thumb + 6 single-frame tiles (accurate `-ss` before `-i`, `-threads 1`),
+    # stitched in-memory by Pillow instead of one 6-input 3 GB `filter_complex` HEVC graph.
+    assert len(ff_calls) == 8
+    for tile_cmd in ff_calls[2:]:
+        assert "-threads" in tile_cmd and tile_cmd[tile_cmd.index("-threads") + 1] == "1"
+        assert tile_cmd.index("-ss") < tile_cmd.index("-i")
+        assert "-filter_complex" not in tile_cmd
+    strip_jpg = tmp_path / ".proxies" / "DJI_0017_strip.jpg"
+    assert strip_jpg.exists()
+    from PIL import Image
+
+    with Image.open(strip_jpg) as sheet_im:
+        assert sheet_im.size == (64 * 3, 36 * 2)
 
     # Auto-generated luma_fade transitions across still->video cycles must be sanitized to cross_dissolve
     raw_dir = tmp_path / "raw_tr"

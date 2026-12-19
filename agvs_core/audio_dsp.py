@@ -1977,6 +1977,8 @@ def prepare_boosted_dialog_stems(
                 f"afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin"
             )
 
+        import os
+
         from agvs_core.config import apply_background_media_qos, get_ffmpeg_threads_per_worker
 
         bd["_applied_filter_chain"] = chain
