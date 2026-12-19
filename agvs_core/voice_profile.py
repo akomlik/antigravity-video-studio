@@ -593,8 +593,15 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     p.add_argument("--recreate-voice", action="store_true")
     p.add_argument("--only", help="Optional comma-separated lang:part filter, e.g. en:cue01,ru:cue01")
     p.add_argument("--skip-existing", action="store_true")
+    from agvs_core.config import get_cloud_io_workers
+
     p.add_argument("--no-cache", action="store_true", help="Bypass SHA-256 TTS disk cache")
-    p.add_argument("--max-workers", type=int, default=6, help="Concurrent TTS synthesis threads (default: 6)")
+    p.add_argument(
+        "--max-workers",
+        type=int,
+        default=get_cloud_io_workers(),
+        help="Concurrent TTS synthesis threads (default: studio.conf performance.cloud_io_workers = 4)",
+    )
     args = p.parse_args(argv)
 
     voice_id_file = get_local_secret_voice_cache_file()

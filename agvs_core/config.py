@@ -113,6 +113,8 @@ def load_config() -> dict:
                 defaults["catalogs"].update(user_conf["catalogs"])
             if "models" in user_conf and isinstance(user_conf["models"], dict):
                 defaults["models"].update(user_conf["models"])
+            if "performance" in user_conf and isinstance(user_conf["performance"], dict):
+                defaults.setdefault("performance", {}).update(user_conf["performance"])
             if "studio_name" in user_conf:
                 defaults["studio_name"] = user_conf["studio_name"]
             if "version" in user_conf:
@@ -127,6 +129,169 @@ _CONFIG = load_config()
 _STORAGE = _CONFIG.get("storage", {})
 _CATALOGS = _CONFIG.get("catalogs", {})
 _MODELS = _CONFIG.get("models", {})
+_PERF = _CONFIG.get("performance", {})
+
+
+def detect_host_hardware() -> dict[str, Any]:
+    """Detects total logical CPUs, Apple Silicon Performance/Efficiency core split, and unified RAM GiB."""
+    total_cpus = max(1, int(os.cpu_count() or 4))
+    perf_cores = total_cpus
+    eff_cores = 0
+    mem_gb = 16.0
+    if sys.platform == "darwin":
+        try:
+            out_p = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if out_p.returncode == 0 and out_p.stdout.strip().isdigit():
+                perf_cores = max(1, int(out_p.stdout.strip()))
+            out_e = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel1.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if out_e.returncode == 0 and out_e.stdout.strip().isdigit():
+                eff_cores = max(0, int(out_e.stdout.strip()))
+            out_m = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if out_m.returncode == 0 and out_m.stdout.strip().isdigit():
+                mem_gb = round(int(out_m.stdout.strip()) / (1024.0**3), 1)
+        except Exception:
+            pass
+    return {
+        "total_cpus": total_cpus,
+        "perf_cores": perf_cores,
+        "eff_cores": eff_cores,
+        "mem_gb": mem_gb,
+    }
+
+
+_HOST_HW = detect_host_hardware()
+
+
+def get_ffmpeg_threads_per_worker() -> int:
+    """Internal decoder/filter thread cap per concurrent `ffmpeg` worker to prevent `N_workers * N_cpus` thread storms."""
+    raw = os.environ.get("AGVS_FFMPEG_THREADS_PER_WORKER") or _PERF.get("ffmpeg_threads_per_worker", 2)
+    try:
+        return max(1, min(4, int(raw)))
+    except (TypeError, ValueError):
+        return 2
+
+
+def get_reserved_ui_cores(hw: Optional[dict[str, Any]] = None) -> int:
+    """Cores strictly reserved for macOS WindowServer, mouse responsiveness, IDE, and browser."""
+    info = hw or _HOST_HW
+    total = max(1, int(info.get("total_cpus", 4)))
+    raw = os.environ.get("AGVS_RESERVED_UI_CORES") or _PERF.get("reserved_ui_cores", "auto")
+    if str(raw).strip().lower() not in ("", "auto"):
+        try:
+            return max(1, min(total - 1, int(raw)))
+        except (TypeError, ValueError):
+            pass
+    if total <= 4:
+        return 1
+    return max(3, (total + 1) // 3)
+
+
+def get_local_media_workers(
+    task_count: Optional[int] = None,
+    *,
+    threads_per_worker: Optional[int] = None,
+    hw: Optional[dict[str, Any]] = None,
+) -> int:
+    """
+    Computes safe concurrent local `ffmpeg`/`ffprobe` worker count leaving generous CPU, P-core, and RAM headroom
+    so macOS UI (`WindowServer`), mouse cursor, IntelliJ, and Chrome never stutter or swap.
+    On a 10-core (4P+6E) 24 GB MacBook, deterministically returns `3` workers (`3 * 2 = 6` low-priority threads, 4 cores free).
+    """
+    info = hw or _HOST_HW
+    total = max(1, int(info.get("total_cpus", 4)))
+    perf = max(1, int(info.get("perf_cores", total)))
+    mem_gb = float(info.get("mem_gb", 16.0))
+    tpw = max(1, int(threads_per_worker or get_ffmpeg_threads_per_worker()))
+
+    raw_override = os.environ.get("AGVS_MAX_LOCAL_WORKERS") or _PERF.get("max_local_media_workers", "auto")
+    if str(raw_override).strip().lower() not in ("", "auto"):
+        try:
+            workers = max(1, int(raw_override))
+            return min(workers, max(1, int(task_count))) if task_count is not None else workers
+        except (TypeError, ValueError):
+            pass
+
+    reserved = get_reserved_ui_cores(info)
+    usable_threads = max(1, total - reserved)
+    by_core_budget = max(1, usable_threads // tpw)
+    by_pcore_headroom = max(2, perf - 1) if total >= 6 else max(1, perf - 1)
+    by_ram = 2 if mem_gb <= 16.5 else (3 if mem_gb <= 28.0 else (4 if mem_gb <= 40.0 else 6))
+    workers = max(1, min(by_core_budget, by_pcore_headroom, by_ram, 6))
+    if task_count is not None:
+        return max(1, min(workers, int(task_count)))
+    return workers
+
+
+def get_whisper_gpu_workers() -> int:
+    """Single Metal GPU batch worker by default on Apple Silicon so unified GPU never starves macOS WindowServer VSync."""
+    raw = os.environ.get("AGVS_WHISPER_GPU_WORKERS") or _PERF.get("whisper_gpu_workers", 1)
+    try:
+        return max(1, min(2, int(raw)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def get_whisper_cpu_threads(hw: Optional[dict[str, Any]] = None) -> int:
+    """CPU helper threads passed to `whisper-cli -t` (leaves >=1 P-core + all UI reserve cores free)."""
+    info = hw or _HOST_HW
+    perf = max(1, int(info.get("perf_cores", 4)))
+    return max(2, min(4, perf - 1))
+
+
+def get_cloud_io_workers(task_count: Optional[int] = None) -> int:
+    """Moderate concurrency for network-bound cloud API calls (Gemini TTS, online catalog probes)."""
+    raw = os.environ.get("AGVS_CLOUD_IO_WORKERS") or _PERF.get("cloud_io_workers", 4)
+    try:
+        w = max(1, min(8, int(raw)))
+    except (TypeError, ValueError):
+        w = 4
+    return max(1, min(w, int(task_count))) if task_count is not None else w
+
+
+def apply_background_media_qos() -> None:
+    """
+    `subprocess.run(..., preexec_fn=apply_background_media_qos)` hook on macOS/POSIX:
+    Lowers child process scheduling priority (`nice +10`) and sets macOS `IOPOL_UTILITY` disk I/O policy
+    so heavy `ffmpeg` / `whisper-cli` jobs run fast when idle while yielding instantaneously to interactive UI and mouse input.
+    """
+    if os.name != "posix":
+        return
+    try:
+        inc = int(_PERF.get("background_nice", 10))
+    except (TypeError, ValueError):
+        inc = 10
+    if inc > 0:
+        try:
+            os.nice(inc)
+        except OSError:
+            pass
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            # IOPOL_TYPE_DISK = 0, IOPOL_SCOPE_PROCESS = 0, IOPOL_UTILITY = 4
+            libc.setiopolicy_np(0, 0, 4)
+        except Exception:
+            pass
 
 
 def get_studio_root() -> Path:

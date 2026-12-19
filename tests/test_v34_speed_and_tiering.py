@@ -150,3 +150,33 @@ def test_prepare_paced_voiceovers_skips_up_to_date_paced_wavs(
     assert pace_calls == 0
     assert "en" in res and len(res["en"]) == 1
     assert "ru" not in res
+
+
+def test_hardware_aware_worker_governor_reserves_macbook_ui_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agvs_core.config import (
+        get_local_media_workers,
+        get_reserved_ui_cores,
+        get_whisper_cpu_threads,
+        get_whisper_gpu_workers,
+    )
+
+    monkeypatch.delenv("AGVS_MAX_LOCAL_WORKERS", raising=False)
+    monkeypatch.delenv("AGVS_RESERVED_UI_CORES", raising=False)
+    monkeypatch.delenv("AGVS_WHISPER_GPU_WORKERS", raising=False)
+
+    # 1. Alexander's 10-core (4P + 6E) 24 GB MacBook -> 3 workers * 2 threads = 6 threads max (4 cores + >18 GB RAM free!)
+    hw_10c_24g = {"total_cpus": 10, "perf_cores": 4, "eff_cores": 6, "mem_gb": 24.0}
+    assert get_reserved_ui_cores(hw_10c_24g) == 3
+    assert get_local_media_workers(50, threads_per_worker=2, hw=hw_10c_24g) == 3
+    assert get_whisper_gpu_workers() == 1
+    assert get_whisper_cpu_threads(hw_10c_24g) == 3
+
+    # 2. 8-core 16 GB MacBook Air -> 2 workers max
+    hw_8c_16g = {"total_cpus": 8, "perf_cores": 4, "eff_cores": 4, "mem_gb": 16.0}
+    assert get_local_media_workers(50, threads_per_worker=2, hw=hw_8c_16g) == 2
+
+    # 3. 16-core (12P + 4E) 64 GB MacBook Pro Max -> scales up cleanly to 5 workers
+    hw_16c_64g = {"total_cpus": 16, "perf_cores": 12, "eff_cores": 4, "mem_gb": 64.0}
+    assert get_reserved_ui_cores(hw_16c_64g) == 5
+    assert get_local_media_workers(50, threads_per_worker=2, hw=hw_16c_64g) == 5
+

@@ -164,8 +164,10 @@ def build_or_load_catalog(refresh: bool = False, bgm_root: Optional[Path] = None
         except Exception:
             pass
 
+    from agvs_core.config import get_cloud_io_workers
+
     print("Fetching complete CreatorMix catalog (probing albums 1..104)...")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=get_cloud_io_workers()) as ex:
         res = list(ex.map(fetch_album_tracks, range(1, 105)))
 
     all_tracks = [t for sub in res for t in sub]

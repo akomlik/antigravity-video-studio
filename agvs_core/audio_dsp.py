@@ -917,7 +917,9 @@ def prepare_paced_voiceovers(
         rw, pw, md = pace_jobs[0]
         pace_and_normalize_vo_cue(rw, pw, max_dur_s=md)
     elif len(pace_jobs) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(pace_jobs))) as ex:
+        from agvs_core.config import get_local_media_workers
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=get_local_media_workers(len(pace_jobs))) as ex:
             futs = [ex.submit(pace_and_normalize_vo_cue, rw, pw, max_dur_s=md) for rw, pw, md in pace_jobs]
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()
@@ -1975,17 +1977,22 @@ def prepare_boosted_dialog_stems(
                 f"afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin"
             )
 
+        from agvs_core.config import apply_background_media_qos, get_ffmpeg_threads_per_worker
+
         bd["_applied_filter_chain"] = chain
         subprocess.run(
             [
                 ffmpeg_bin, "-y",
+                "-threads", str(get_ffmpeg_threads_per_worker()),
                 "-i", str(src),
+                "-vn",
                 "-filter:a", chain,
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
                 str(dst),
             ],
             check=True,
             capture_output=True,
+            preexec_fn=apply_background_media_qos if os.name == "posix" else None,
         )
 
     active_bds = [bd for bd in boosted_dialogs if not bd.get("stem_only", False) and bd.get("source")]
@@ -1993,7 +2000,9 @@ def prepare_boosted_dialog_stems(
         for bd in active_bds:
             _build_one_stem(bd)
     else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(active_bds))) as ex:
+        from agvs_core.config import get_local_media_workers
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=get_local_media_workers(len(active_bds))) as ex:
             futs = [ex.submit(_build_one_stem, bd) for bd in active_bds]
             for fut in concurrent.futures.as_completed(futs):
                 fut.result()

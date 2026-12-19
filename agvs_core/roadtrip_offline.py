@@ -18,6 +18,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,18 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-from agvs_core.config import find_binary, get_cache_dir, get_exports_dir, get_hot_media_dir, get_studio_root
+from agvs_core.config import (
+    apply_background_media_qos,
+    find_binary,
+    get_cache_dir,
+    get_exports_dir,
+    get_ffmpeg_threads_per_worker,
+    get_hot_media_dir,
+    get_local_media_workers,
+    get_studio_root,
+    get_whisper_cpu_threads,
+    get_whisper_gpu_workers,
+)
 from agvs_core.export_cleanup import verify_project_publish_completion
 from agvs_core.telemetry_gpx import parse_gpx_with_summary, select_primary_ride_gpx
 
@@ -267,13 +279,16 @@ def _sanitize_whisper_segments(raw_segments: list[dict[str, Any]]) -> list[dict[
 
 
 def _extract_16k_wav_for_whisper(ffmpeg_bin: str, video_path: Path, wav_path: Path) -> bool:
-    """Extracts 16 kHz mono PCM WAV from primary audio stream (`0:a:0`) with light 100 Hz wind-rumble cut."""
+    """Extracts 16 kHz mono PCM WAV from primary audio stream (`0:a:0`) with light 100 Hz wind-rumble cut under Utility QoS."""
+    tpw = str(get_ffmpeg_threads_per_worker())
     proc_ff = subprocess.run(
         [
             ffmpeg_bin,
             "-y",
             "-v",
             "error",
+            "-threads",
+            tpw,
             "-i",
             str(video_path),
             "-map",
@@ -292,6 +307,7 @@ def _extract_16k_wav_for_whisper(ffmpeg_bin: str, video_path: Path, wav_path: Pa
         capture_output=True,
         text=True,
         check=False,
+        preexec_fn=apply_background_media_qos if os.name == "posix" else None,
     )
     if proc_ff.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size < 4096:
         return False
@@ -380,7 +396,13 @@ def transcribe_clip_whisper_cpp(
             str(out_prefix),
             "-np",
         ]
-        subprocess.run(cmd, capture_output=True, text=True, check=False)
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            preexec_fn=apply_background_media_qos if os.name == "posix" else None,
+        )
         return _parse_whisper_json_output(Path(f"{out_prefix}.json"), fallback_lang=language)
 
 
@@ -714,7 +736,7 @@ def transcribe_project_offline(
     media_items: Optional[list[dict[str, Any]]] = None,
     gpx_points: Optional[list[dict[str, Any]]] = None,
     gpx_file_name: Optional[str] = None,
-    whisper_workers: int = 2,
+    whisper_workers: Optional[int] = None,
 ) -> Path:
     """
     Transcribes all video clips in `project_dir` locally with Apple Silicon Metal `whisper-cli`
@@ -771,7 +793,8 @@ def transcribe_project_offline(
             if res.get("full_text"):
                 print(f"    -> [{res.get('language')}] {res['full_text'][:110]}")
         else:
-            print(f"  [Whisper M5 Batch] Extracting 16 kHz audio across {len(pending)} clips (8-way parallel)...")
+            wav_workers = get_local_media_workers(len(pending))
+            print(f"  [Whisper M5 Batch] Extracting 16 kHz audio across {len(pending)} clips ({wav_workers}-way Utility QoS)...")
             with tempfile.TemporaryDirectory(prefix="agvs_whisper_batch_") as tmpdir:
                 tmp = Path(tmpdir)
 
@@ -781,7 +804,7 @@ def transcribe_project_offline(
                     ok = _extract_16k_wav_for_whisper(ffmpeg_bin, clip_p, w_path)
                     return clip_p, (w_path if ok else None)
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(pending))) as ex:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=wav_workers) as ex:
                     prepped = list(ex.map(_prep_one, enumerate(pending)))
 
                 voiced_pairs: list[tuple[Path, Path]] = []
@@ -792,11 +815,13 @@ def transcribe_project_offline(
                         voiced_pairs.append((clip_p, w_path))
 
                 if voiced_pairs:
-                    n_workers = max(1, min(int(whisper_workers), 2, len(voiced_pairs)))
+                    eff_gpu_w = whisper_workers if whisper_workers is not None else get_whisper_gpu_workers()
+                    n_workers = max(1, min(int(eff_gpu_w), 2, len(voiced_pairs)))
+                    w_threads = str(get_whisper_cpu_threads())
                     shards: list[list[tuple[Path, Path]]] = [voiced_pairs[i::n_workers] for i in range(n_workers)]
                     print(
-                        f"  [Whisper M5 Batch] Running {n_workers} Metal GPU worker(s) across "
-                        f"{len(voiced_pairs)} active audio track(s) (single model load per worker)..."
+                        f"  [Whisper M5 Batch] Running {n_workers} Metal GPU worker(s) (-t {w_threads}, Utility QoS) across "
+                        f"{len(voiced_pairs)} active audio track(s)..."
                     )
 
                     def _run_shard(shard: list[tuple[Path, Path]]) -> None:
@@ -809,12 +834,18 @@ def transcribe_project_offline(
                             "-mc",
                             "64",
                             "-t",
-                            "4",
+                            w_threads,
                             "-oj",
                             "-np",
                             *[str(wp) for _, wp in shard],
                         ]
-                        subprocess.run(cmd, capture_output=True, text=True, check=False)
+                        subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            preexec_fn=apply_background_media_qos if os.name == "posix" else None,
+                        )
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as ex:
                         list(ex.map(_run_shard, shards))
