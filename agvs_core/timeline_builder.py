@@ -2250,6 +2250,17 @@ def resolve_cut_media_path(
     """Resolves a cut source filename across generated AI restore assets, overlays, raw media, archival folders, and `.HEIC` masters."""
     src_p = Path(src)
     ext_low = src_p.suffix.lower()
+    # Still-Level Law: BleeqUP Rover snapshots (`IMG_<epoch_ms>.JPG`) MUST come from the Lightroom-curated, leveled export.
+    # If `lr_curated/<stem>.jp(e)g` exists it always wins over the raw dump (which is typically head-tilted).
+    if re.fullmatch(r"IMG_\d{13}\.jpe?g", src_p.name, flags=re.IGNORECASE):
+        for lr_ext in (".jpg", ".jpeg"):
+            lr_cand = raw_dir / "lr_curated" / f"{src_p.stem}{lr_ext}"
+            if lr_cand.exists():
+                return lr_cand
+        print(
+            f"  [STILL-LEVEL-LAW WARNING] Raw BleeqUP Rover snapshot '{src_p.name}' is used without a Lightroom-curated export "
+            f"(`lr_curated/`); raw Rover stills are head-tilted — run Stage 0.5 `import-stills --open-lr`, level in Lightroom, then re-export."
+        )
     if ext_low == ".heic":
         converted = _convert_heic_master_to_scratch_jpeg(
             src_p.stem,

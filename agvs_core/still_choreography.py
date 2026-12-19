@@ -275,7 +275,7 @@ def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 
 
     target_w = 320
     target_h = max(48, int(round(target_w * (float(h0) / float(w0)))))
-    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.BILINEAR)
+    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.LANCZOS)  # anti-aliased: BILINEAR from 4K+ aliased and gave resolution-dependent (0.0 vs -10.8 deg) tilt estimates
     gray = gray.filter(ImageFilter.GaussianBlur(radius=1.0))
     px = gray.load()
 
@@ -364,7 +364,7 @@ def detect_vertical_plumb_lean_deg(img_rgb: Image.Image, *, max_abs_deg: float =
 
     target_w = 320
     target_h = max(48, int(round(target_w * (float(h0) / float(w0)))))
-    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.BILINEAR)
+    gray = img_rgb.convert("L").resize((target_w, target_h), Image.Resampling.LANCZOS)  # anti-aliased: BILINEAR from 4K+ aliased and gave resolution-dependent (0.0 vs -10.8 deg) tilt estimates
     gray = gray.filter(ImageFilter.GaussianBlur(radius=1.0))
     px = gray.load()
 
