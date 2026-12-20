@@ -8,9 +8,13 @@ description: Interactive & one-command 4K timeline builder (AGVS v3.3 / agvs_cor
 ## Purpose & Conversational Zero-IDE Workflow
 Use `/build-timeline <folder>` to turn an approved `Storyboard.md` into a finished, broadcast-quality 4K `.mp4` video.
 
-### Core Philosophy: Zero-IDE, Chat-First
+### Core Philosophy: Zero-IDE, Chat-First & Zero-Leak Context Discipline
 - **No Spreadsheets (`cut_table.md` retired):** You never have to inspect or edit a massive spreadsheet of timecodes. Visual review happens where it belongs: by watching the rendered video or scrubbing the live timeline in FilmCraft.
 - **No Manual YAML/Markdown Editing:** You never have to switch to IntelliJ IDEA to tweak settings like `primary_audio_language` or `publishing_mode`. The agent presents an **interactive, clickable multiple-choice card** (`ask_question`) directly in the chat, updates `Storyboard.md` on disk automatically, and can play 10-second audio previews of candidate music tracks on your Mac speakers (`afplay`).
+- **Strict Anti-Token-Leak Execution Law (Black-Box CLIs & Zero Timer Polling):**
+  - **NEVER** `read_file` on `agvs_core/*.py` engine modules or full `.system_generated/tasks/*.log` files inside a movie build chat (run the CLI scripts directly; on error inspect only `tail -n 35` of stderr/stdout).
+  - **NEVER** call `schedule` timers or `manage_task(status)` polling loops while waiting on `generate_voiceover.py`, `build_timeline.py`, `qa_critic`, or 4K exports — pass `NotificationTimeoutSeconds: 1200` (`20 min`) to `run_command` and end your turn immediately so the reactive completion wakeup fires **once** without cold-busting `400k+`-token KV caches every 5 minutes!
+  - Use targeted `edit_file` hunks on `timeline_spec.json` / `Storyboard.md` rather than writing `patch_spec_v1..v7.py` generator scripts repeatedly into conversation history.
 
 ---
 
