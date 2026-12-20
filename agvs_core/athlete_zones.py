@@ -138,15 +138,20 @@ def annotate_gpx_with_xert_mpa(
 
     h_rem = hie
     prev_t: float | None = None
+    recent_pwr: list[tuple[float, float]] = []  # (timestamp_s, watts) within trailing 3s Garmin window
     for idx_p, pt in enumerate(gpx_points):
-        w3 = [float(gpx_points[k].get("pwr") or gpx_points[k].get("power") or 0.0) for k in range(max(0, idx_p - 2), idx_p + 1)]
-        pt.setdefault("pwr_3s", sum(w3) / max(1, len(w3)))
         p_inst = float(pt.get("pwr") or pt.get("power") or 0.0)
-
         t_obj = pt.get("time")
         t_s = t_obj.timestamp() if hasattr(t_obj, "timestamp") else float(pt.get("t_s", idx_p))
         raw_dt = 1.0 if prev_t is None else max(0.2, t_s - prev_t)
         prev_t = t_s
+
+        # Reset 3s rolling buffer across auto-pause stops (> 3.0s) and keep trailing 3 samples ([t-2s .. t])
+        if raw_dt > 3.0:
+            recent_pwr.clear()
+        recent_pwr.append((t_s, p_inst))
+        recent_pwr = [(ts_w, pw_v) for ts_w, pw_v in recent_pwr if (t_s - ts_w) <= 2.5][-3:]
+        pt["pwr_3s"] = round(sum(pw_v for _, pw_v in recent_pwr) / max(1, len(recent_pwr)), 1)
 
         # Account for Garmin Auto-Pause rest stops (raw_dt > 3.0s at 0 W) so HIE/MPA recovers realistically!
         if raw_dt > 3.0:

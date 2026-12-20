@@ -895,8 +895,13 @@ def render_animated_climb_scroll_mov(
     ele_m = [float(p.get("ele", p.get("ele_m", float(p.get("ele_ft", 0.0)) * 0.3048))) for p in sub]
     ele_sm = [sum(ele_m[max(0, i - 6) : i + 7]) / len(ele_m[max(0, i - 6) : i + 7]) for i in range(len(ele_m))]
     raw_p = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
-    # 3-second rolling power average (matching Edge-1040 3s power data field)
-    pwr_3s = [sum(raw_p[max(0, i - 2) : i + 1]) / len(raw_p[max(0, i - 2) : i + 1]) for i in range(len(raw_p))]
+    # Exact Garmin Edge-1040 3-second trailing rolling power average ([t-2s, t-1s, t])
+    pwr_3s = [
+        float(p["pwr_3s"])
+        if p.get("pwr_3s") is not None
+        else (sum(raw_p[max(0, i - 2) : i + 1]) / len(raw_p[max(0, i - 2) : i + 1]))
+        for i, p in enumerate(sub)
+    ]
     # Live cumulative lap average power (`⚡LAP` / `AVG W` from lap start up to current second)
     avg_pwr_cum: list[float] = []
     _running_w = 0.0
@@ -949,13 +954,26 @@ def render_animated_climb_scroll_mov(
     windows = ov.get("windows") or [{"t0": 0.0, "t1": dur_s, "lap0": 0.0, "lap1": min(lap_total, dur_s)}]
     windows = sorted(windows, key=lambda w: float(w["t0"]))
 
-    def _target_lap_s(t_s: float) -> float:
-        for w in windows:
-            if float(w["t0"]) <= t_s <= float(w["t1"]):
-                span = max(1e-6, float(w["t1"]) - float(w["t0"]))
-                return float(w["lap0"]) + (t_s - float(w["t0"])) / span * (float(w["lap1"]) - float(w["lap0"]))
-        prev = [w for w in windows if float(w["t1"]) < t_s]
-        return float(prev[-1]["lap1"]) if prev else float(windows[0]["lap0"])
+    def _window_and_lap_s(t_s: float) -> tuple[int, float, float]:
+        """Return `(window_index, exact_lap_s, quantized_1hz_lap_s)` so:
+          - montage cuts snap immediately to the new cut's GPX timestamp (zero chaotic slewing across skipped minutes!),
+          - digital numerals (`WATTS` 3s avg, `AVG W`, `MPH`, `BPM`, `% GRADE`) refresh cleanly at 1 Hz like a real Edge-1040
+            instead of spinning through 30 interpolated integers per second!
+        """
+        for idx_w, w in enumerate(windows):
+            wt0, wt1 = float(w["t0"]), float(w["t1"])
+            if wt0 <= t_s <= wt1 + 1e-6:
+                span = max(1e-6, wt1 - wt0)
+                lap0, lap1 = float(w["lap0"]), float(w["lap1"])
+                exact_s = lap0 + (t_s - wt0) / span * (lap1 - lap0)
+                q_local = min(span, math.floor(max(0.0, t_s - wt0) + 1e-6))
+                quant_s = lap0 + (q_local / span) * (lap1 - lap0)
+                return idx_w, exact_s, quant_s
+        prev = [(i, w) for i, w in enumerate(windows) if float(w["t1"]) < t_s]
+        if prev:
+            i_last, w_last = prev[-1]
+            return i_last, float(w_last["lap1"]), float(w_last["lap1"])
+        return 0, float(windows[0]["lap0"]), float(windows[0]["lap0"])
 
     is_metric = lang.lower() != "en"
     title = strip_unicode_emojis(
@@ -964,7 +982,6 @@ def render_animated_climb_scroll_mov(
     cw, ch = int(canvas_size[0]), int(canvas_size[1])
     total_frames = max(12, int(round(dur_s * fps)))
     in_s, out_s = float(ov.get("entry_s", 0.28)), float(ov.get("exit_s", 0.28))
-    state = {"disp": _target_lap_s(0.0)}
 
     def _frame(f_idx: int) -> Image.Image:
         t_s = f_idx / float(fps)
@@ -974,19 +991,25 @@ def render_animated_climb_scroll_mov(
             vis = 1.0 - ease_in_cubic((t_s - (dur_s - out_s)) / out_s)
         else:
             vis = 1.0
-        state["disp"] += (_target_lap_s(t_s) - state["disp"]) * 0.35
-        cur_s = max(0.0, min(lap_total, state["disp"]))
+        _w_idx, exact_lap_s, quant_1hz_s = _window_and_lap_s(t_s)
+        cur_s = max(0.0, min(lap_total, exact_lap_s))
+        num_s = max(0.0, min(lap_total, quant_1hz_s))
+
+        # Smooth 30fps cursor motion on the static profile:
         cur_d = _interp(dist, cur_s)
         cur_ele = _interp(ele_sm, cur_s)
-        cur_w = _interp(pwr_3s, cur_s)
-        cur_avg_w = _interp(avg_pwr_cum, cur_s)
-        cur_v = _interp(spd_sm, cur_s)
-        cur_hr = _interp(hr_all, cur_s)
-        cur_mpa = _interp(mpa_all, cur_s)
-        a_d, b_d = max(0.0, cur_d - 75.0), min(climb_len, cur_d + 75.0)
+        rem_ele_m = ele_sm[-1] - cur_ele
+
+        # Steady 1 Hz Garmin head-unit refresh on all digital readout numbers (3s rolling power, lap avg, speed, HR, grade):
+        num_d = _interp(dist, num_s)
+        cur_w = round(_interp(pwr_3s, num_s))
+        cur_avg_w = round(_interp(avg_pwr_cum, num_s))
+        cur_v = _interp(spd_sm, num_s)
+        cur_hr = round(_interp(hr_all, num_s))
+        cur_mpa = _interp(mpa_all, num_s)
+        a_d, b_d = max(0.0, num_d - 75.0), min(climb_len, num_d + 75.0)
         cur_gr = ((_ele_at_dist(b_d) - _ele_at_dist(a_d)) / max(1.0, b_d - a_d)) * 100.0
         cur_gr = max(-25.0, min(30.0, cur_gr))
-        rem_ele_m = ele_sm[-1] - cur_ele
         return render_edge1040_climb_hud_frame(
             canvas_size=(cw, ch),
             layout=layout,
