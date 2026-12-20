@@ -212,8 +212,14 @@ With **Google AI Ultra (`20x` continuous headroom)**, AGVS v3 runs **Gemini 4 Ca
 | :--- | :--- | :--- |
 | **1. Pre-Processing (`/ingest-media`)** | **Gemini 4 Carbon / Argon** + `agvs_core.ingest_sync` | Runs `ranger_sync` v0.2, `sips`, `ffmpeg`, 40m GPX telemetry, and contact-strip landmark/stop-sync vision analysis. |
 | **2. Co-Developing `/storyboard`** | **Gemini 4 Carbon / Argon** | Inspects `.proxies/*_thumb.jpg` & contact sheets, weaves `my_digital_brain.md` flashbacks, and drafts `Storyboard.md`. |
-| **3. Curating Music (`/find-music`, `/swap-music`)** | **Gemini 4 Carbon / Argon** + `agvs_core.music_catalog` | Enforces Anti-Monotony Non-Reuse across `04_Project_Catalog/` and fetches `< 3:00` tracks from CreatorMix / YouTube Audio Library. |
-| **4. Building & Publishing (`/build-timeline`, `/publish-youtube`, `/publish-flickr`)** | **Gemini 4 Carbon / Argon** + `agvs_core.services` | Validates Pydantic v2 schemas, renders Warm Vintage cards & 4K timelines, pauses at human gates, and publishes via YouTube/Flickr APIs. |
+| **3. Curating Music (`/find-music`, `/swap-music`)** | **Gemini 4 Carbon / Neon** + `agvs_core.music_catalog` | Enforces Anti-Monotony Non-Reuse across `04_Project_Catalog/` and curates Epidemic Sound / CreatorMix / local `personal_music/`. |
+| **4. Building & Publishing (`/build-timeline`, `/publish-youtube`, `/publish-flickr`)** | **Gemini 4 Carbon / Neon** + `agvs_core.qa_critic` | Builds 4K `.fcproj`, runs the closed-loop Multimodal QA Critic (`P0=0, P1=0`), pauses for FilmCraft sign-off, and publishes via `agvs-semaphore` + `agvs-release-queue`. |
+
+### Optimal Multi-Movie Rhythm ("1 Interactive Movie at a Time, Unlimited Background Renders/Uploads")
+Because Google's server-side prompt KV-cache expires after **`~5 minutes` idle**, hopping back and forth across 3–4 interactive movie chats every 6–10 minutes evicts the KV cache and re-bills `350k–500k` uncached tokens per pause:
+1. **Interactive Co-Design (`/storyboard` $\rightarrow$ tweaks $\rightarrow$ FilmCraft sign-off):** Drive **`1` movie chat continuously** inside `< 5 min` turns (`97–99%` KV-cache hit rate).
+2. **Fire-and-Forget Render & Upload:** Once Movie #1 enters `4K` render + YouTube/Flickr upload (`0` timer polls, `0` tokens spent while `agvs-semaphore` runs), **open Movie #2** and work interactively on Movie #2 while Movie #1 finishes in the background.
+3. **Live Zero-Token Profiler & `/compact`:** Run `./.venv/bin/agvs-token-profiler --watch` (or `--days 7` / `--inspect "<movie>"`) to monitor live context size and `4m 10s` KV-cache expiry alerts; run `/compact` before resuming any heavy (`> 250k`-token) chat after a long break.
 
 ---
 

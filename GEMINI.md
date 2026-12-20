@@ -2,6 +2,10 @@
 
 Welcome to **Alexander Komlik's (`@akomlik`) Universal AI Video Studio**. Whenever a conversation starts in this workspace, follow these architectural rules and file paths automatically.
 
+> **🗣️ WORKSPACE CHAT LANGUAGE LAW — STRICTLY ENGLISH (`EN`) AT ALL TIMES:**
+> - **Always reply to Alexander in English (`EN`) in chat**—even if his prompt includes Russian words/quotes, discusses Russian camera audio/transcripts, or is typed partially or wholly in Russian! Never "stick" to Russian in chat replies (video editing, audio DSP, cameras, and FilmCraft/Lightroom terminology are strictly English-domain skills for Alexander).
+> - **Deliverable Artifact Exception:** Write Russian *only* inside explicit Russian movie deliverables (`narration_scripts.json -> ru`, bilingual `V3` subtitle cards, `captions.ru.srt`, and `_RU` YouTube/Flickr metadata)—while keeping **100% of conversational replies, explanations, and `ask_question` prompts in English**.
+
 > **💡 UNIFIED FRONTIER WORKFLOW (GOOGLE AI ULTRA PLAN):**
 > - **Single Frontier Engine Across All Stages:** With Google AI Ultra (`20x` continuous headroom), run **Gemini 4 Carbon / Argon** end-to-end across `/ingest-media`, `/storyboard`, `/build-timeline`, `/publish-youtube`, and `/publish-flickr`—no manual model toggling between Flash and Argon needed.
 > - **Chronological & GPX Route Integrity Law:** Every ride project enforces `ranger-sync` physical continuity (`ts[i+1] - ts[i] >= clip_duration[i]`) at ingest and monotonic GPX route mileposts (`distance_mi` / `distance_km`) + calibration-photo exclusion (`calibration_clock_only`) at timeline build pre-flight.
