@@ -897,6 +897,12 @@ def render_animated_climb_scroll_mov(
     raw_p = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
     # 3-second rolling power average (matching Edge-1040 3s power data field)
     pwr_3s = [sum(raw_p[max(0, i - 2) : i + 1]) / len(raw_p[max(0, i - 2) : i + 1]) for i in range(len(raw_p))]
+    # Live cumulative lap average power (`⚡LAP` / `AVG W` from lap start up to current second)
+    avg_pwr_cum: list[float] = []
+    _running_w = 0.0
+    for _idx_w, _pw in enumerate(raw_p):
+        _running_w += _pw
+        avg_pwr_cum.append(_running_w / float(_idx_w + 1))
     spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
     spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
     hr_all = [float(p.get("hr") or 0.0) for p in sub]
@@ -973,6 +979,7 @@ def render_animated_climb_scroll_mov(
         cur_d = _interp(dist, cur_s)
         cur_ele = _interp(ele_sm, cur_s)
         cur_w = _interp(pwr_3s, cur_s)
+        cur_avg_w = _interp(avg_pwr_cum, cur_s)
         cur_v = _interp(spd_sm, cur_s)
         cur_hr = _interp(hr_all, cur_s)
         cur_mpa = _interp(mpa_all, cur_s)
@@ -987,6 +994,7 @@ def render_animated_climb_scroll_mov(
             is_metric=is_metric,
             cur_spd_mph=cur_v,
             cur_pwr_w=cur_w,
+            cur_avg_pwr_w=cur_avg_w,
             cur_hr_bpm=cur_hr,
             cur_gr_pct=cur_gr,
             cur_ele_m=cur_ele,

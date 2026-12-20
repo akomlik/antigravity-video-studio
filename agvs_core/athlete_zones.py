@@ -639,8 +639,9 @@ def render_edge1040_climb_hud_frame(
     is_metric: bool,
     cur_spd_mph: float,
     cur_pwr_w: float,
-    cur_hr_bpm: float,
-    cur_gr_pct: float,
+    cur_avg_pwr_w: float | None = None,
+    cur_hr_bpm: float = 0.0,
+    cur_gr_pct: float = 0.0,
     cur_ele_m: float,
     cur_d_m: float,
     climb_len_m: float,
@@ -673,9 +674,12 @@ def render_edge1040_climb_hud_frame(
     eff_ftp = float(ftp_w or zones["ftp_w"])
     eff_lthr = float(lthr_bpm or zones["lthr_bpm"])
 
+    eff_avg_pwr = float(cur_avg_pwr_w) if cur_avg_pwr_w is not None else float(cur_pwr_w)
     pz = power_zone_key(cur_pwr_w, eff_ftp, mpa_w=cur_mpa_w)
+    apz = power_zone_key(eff_avg_pwr, eff_ftp, mpa_w=cur_mpa_w)
     hz = hr_zone_key(cur_hr_bpm, eff_lthr)
     p_col = xert_zone_color(pz, vis)
+    ap_col = xert_zone_color(apz, vis)
     h_col = xert_zone_color(hz, vis)
     g_col = slope_grade_color(cur_gr_pct, 1.0, vis=vis)
     esp = _scale_alpha(ESPRESSO_INK, vis)
@@ -689,14 +693,14 @@ def render_edge1040_climb_hud_frame(
 
     if is_metric:
         spd_txt, u_spd = f"{cur_spd_mph * 1.609344:.1f}", "КМ/Ч"
-        u_pwr, u_hr, u_gr = "ВАТТ", "УД/М", "% УКЛОН"
+        u_pwr, u_avg_pwr, u_hr, u_gr = "ВАТТ", "СР. ВТ", "УД/М", "% УКЛОН"
         ele_pill = f"{cur_ele_m:.0f} м"
         togo_val, togo_u = f"{to_go_m / 1000.0:.2f}", "КМ"
         rem_e_val, rem_e_u = f"{rem_ele_m:+.0f}", "М"
         togo_inline = f"{rem_ele_m:+.0f} м  ·  {to_go_m / 1000.0:.2f} км"
     else:
         spd_txt, u_spd = f"{cur_spd_mph:.1f}", "MPH"
-        u_pwr, u_hr, u_gr = "WATTS", "BPM", "% GRADE"
+        u_pwr, u_avg_pwr, u_hr, u_gr = "WATTS", "AVG W", "BPM", "% GRADE"
         ele_pill = f"{cur_ele_m * 3.28084:.0f} ft"
         togo_val, togo_u = f"{to_go_m / 1609.344:.2f}", "MI"
         rem_e_val, rem_e_u = f"{rem_ele_m * 3.28084:+.0f}", "FT"
@@ -824,26 +828,27 @@ def render_edge1040_climb_hud_frame(
         d.text((px0 + S(7.5), py0 + S(2)), ele_pill, font=f_bub, fill=_scale_alpha((250, 246, 238, 255), vis))
 
     if not is_portrait:
-        # ---------------- STYLE A: LANDSCAPE ALL-METRICS + CLIMBPRO ----------------
-        unit_w, unit_h = int(round(564 * sc)), int(round(286 * sc))
+        # ---------------- STYLE A: LANDSCAPE ALL-METRICS (WITH LIVE LAP AVG W!) + CLIMBPRO ----------------
+        unit_w, unit_h = int(round(656 * sc)), int(round(286 * sc))
         im, d, (sx0, sy0, sx1, sy1), pad_ss = draw_edge1040_parchment_chassis(
             unit_w, unit_h, ss=ss, portrait_chin=False, vis=vis, font_loader=load_apple_font
         )
-        f_num = load_apple_font("card_title", S(48), text="0123456789.-+")
-        f_unit = load_apple_font("card_title", S(14.5), text=f"{u_spd} {u_pwr} {u_hr} {u_gr}")
+        f_num = load_apple_font("card_title", S(45), text="0123456789.-+")
+        f_unit = load_apple_font("card_title", S(14.0), text=f"{u_spd} {u_pwr} {u_avg_pwr} {u_hr} {u_gr}")
         f_seg = load_apple_font("card_title", S(14.5), text=title)
         f_meta = load_apple_font("card_subtitle", S(13.5), text=togo_inline)
 
         cols = [
             (spd_txt, u_spd, esp, None, False, None),
             (f"{cur_pwr_w:.0f}", u_pwr, p_col, p_col, False, pz),
+            (f"{eff_avg_pwr:.0f}", u_avg_pwr, ap_col, ap_col, False, apz),
             (f"{cur_hr_bpm:.0f}", u_hr, h_col, h_col, True, hz),
             (f"{cur_gr_pct:+.1f}", u_gr, g_col, None, False, None),
         ]
         sw = sx1 - sx0
-        fracs = [0.0, 0.255, 0.50, 0.735, 1.0]
+        fracs = [0.0, 0.205, 0.398, 0.590, 0.785, 1.0]
         row1_bot = sy0 + S(93)
-        num_y, unit_y = sy0 + S(9), sy0 + S(67)
+        num_y, unit_y = sy0 + S(10), sy0 + S(67)
         for i, (val, unit, colr, zbar, is_hr, skey) in enumerate(cols):
             cx0 = sx0 + int(round(fracs[i] * sw))
             cx1 = sx0 + int(round(fracs[i + 1] * sw))
@@ -857,12 +862,12 @@ def render_edge1040_climb_hud_frame(
             if is_hr:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
                 uw = ub[2] - ub[0]
-                ux = ccx - (S(16) + uw) // 2
-                draw_heart_icon(d, ux + S(6), unit_y + S(8), S(6), h_col)
-                _draw_xert_metric_text(d, (ux + S(16), unit_y), unit, font=f_unit, fill=h_col, step_key=skey, stroke_px=S(0.6), vis=vis)
+                ux = ccx - (S(15) + uw) // 2
+                draw_heart_icon(d, ux + S(5.5), unit_y + S(7.5), S(5.5), h_col)
+                _draw_xert_metric_text(d, (ux + S(15), unit_y), unit, font=f_unit, fill=h_col, step_key=skey, stroke_px=S(0.6), vis=vis)
             else:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
-                u_col = zbar if zbar else (g_col if i == 3 else umb)
+                u_col = zbar if zbar else (g_col if i == 4 else umb)
                 _draw_xert_metric_text(d, (ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=u_col, step_key=skey, stroke_px=S(0.6), vis=vis)
 
         d.line([(sx0 + S(4), row1_bot), (sx1 - S(4), row1_bot)], fill=div_c, width=S(1.5))
@@ -1348,11 +1353,13 @@ def render_lap_summary_card_image(
         gain_m = float(stats.get("gain_ft", 0.0)) * 0.3048
         loss_m = float(stats.get("loss_ft", 0.0)) * 0.3048
         el_main = f"-{loss_m:.0f} м" if is_descent else f"+{gain_m:.0f} м"
-        el_sub = f"+{gain_m:.0f} м набор  ·  {avg_gr:+.1f}% уклон" if is_descent else f"-{loss_m:.0f} м сброс  ·  {avg_gr:+.1f}% уклон"
+        gain_note_m = f"+{gain_m:.0f} м набор" if gain_m >= 0.5 else "Набор --"
+        loss_note_m = f"-{loss_m:.0f} м сброс" if loss_m >= 0.5 else "Сброс --"
+        el_sub = f"{gain_note_m}  ·  {avg_gr:+.1f}% уклон" if is_descent else f"{loss_note_m}  ·  {avg_gr:+.1f}% уклон"
         e0_lbl = f"{float(stats.get('start_ele_ft', 0.0)) * 0.3048:.0f} м"
         e1_lbl = f"{float(stats.get('end_ele_ft', 0.0)) * 0.3048:.0f} м"
         lbl_time, lbl_dist, lbl_spd = "ВРЕМЯ", "ДИСТАНЦИЯ", "СР. СКОРОСТЬ"
-        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "СР. МОЩНОСТЬ (NP)", "ПУЛЬС", "СБРОС / НАБОР ВЫСОТЫ" if is_descent else "НАБОР / СБРОС ВЫСОТЫ", "VAM (ВЕРТ. СКОРОСТЬ)"
+        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "СР. МОЩНОСТЬ", "ПУЛЬС", "СБРОС / НАБОР ВЫСОТЫ" if is_descent else "НАБОР / СБРОС ВЫСОТЫ", "VAM (ВЕРТ. СКОРОСТЬ)"
         pwr_sub = f"NP {np_w:.0f} Вт  ·  Макс {max_pwr:.0f} Вт"
         hr_sub = f"Макс {max_hr:.0f} уд/м"
         vam_val, vam_u = f"{abs(vam_mh):.0f}" if not is_descent else f"{vam_mh:.0f}", "м/ч"
@@ -1363,11 +1370,13 @@ def render_lap_summary_card_image(
         gain_ft = float(stats.get("gain_ft", 0.0))
         loss_ft = float(stats.get("loss_ft", 0.0))
         el_main = f"-{loss_ft:.0f} ft" if is_descent else f"+{gain_ft:.0f} ft"
-        el_sub = f"+{gain_ft:.0f} ft gain  ·  {avg_gr:+.1f}% avg grade" if is_descent else f"-{loss_ft:.0f} ft loss  ·  {avg_gr:+.1f}% avg grade"
+        gain_note = f"+{gain_ft:.0f} ft gain" if gain_ft >= 0.5 else "El. Loss --"
+        loss_note = f"-{loss_ft:.0f} ft loss" if loss_ft >= 0.5 else "El. Loss --"
+        el_sub = f"{('+%.0f ft gain' % gain_ft) if gain_ft >= 0.5 else 'El. Gain --'}  ·  {avg_gr:+.1f}% avg grade" if is_descent else f"{loss_note}  ·  {avg_gr:+.1f}% avg grade"
         e0_lbl = f"{float(stats.get('start_ele_ft', 0.0)):.0f} ft"
         e1_lbl = f"{float(stats.get('end_ele_ft', 0.0)):.0f} ft"
         lbl_time, lbl_dist, lbl_spd = "TIME", "DISTANCE", "AVG SPEED"
-        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "AVG POWER (NP)", "HEART RATE", "EL. LOSS / GAIN" if is_descent else "EL. GAIN / LOSS", "VAM"
+        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "AVG POWER", "HEART RATE", "EL. LOSS / GAIN" if is_descent else "EL. GAIN / LOSS", "VAM"
         pwr_sub = f"NP {np_w:.0f} W  ·  Max {max_pwr:.0f} W"
         hr_sub = f"Max {max_hr:.0f} bpm"
         vam_val, vam_u = f"{vam_mh:.0f}" if is_descent else f"{abs(vam_mh):.0f}", "m/h"

@@ -1725,6 +1725,7 @@ def make_bgm_ducking_effects(
     duck_db: float = DEFAULT_BGM_DUCK_DB,
     ramp_s: float = BGM_DUCK_RAMP_S,
     intro_fade_s: float = 0.0,
+    outro_fade_s: float = 0.0,
     source_in_s: float = 0.0,
     lift_points: list[tuple[float, float]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1775,19 +1776,43 @@ def make_bgm_ducking_effects(
                 val = min(val, duck_val * (1.0 - (t_global - b0) / ramp))
         return round(val, 2)
 
+    eff_in_fade = min(max(0.0, float(intro_fade_s)), clip_dur_s * 0.48)
+    eff_out_fade = min(max(0.0, float(outro_fade_s)), clip_dur_s * 0.48)
+
     def eval_total_db(t_global: float) -> float:
         local_s = max(0.0, min(clip_dur_s, t_global - clip_start_s))
-        if intro_fade_s > 0.0 and t_global < intro_fade_s:
-            if t_global <= 0.01:
-                return -48.0
-            target_after = eval_env_db_no_intro(intro_fade_s) + eval_lift_db(max(0.0, intro_fade_s - clip_start_s))
-            frac_in = max(0.0, min(1.0, t_global / intro_fade_s))
-            return round(-48.0 + (target_after - (-48.0)) * frac_in, 2)
-        return round(eval_env_db_no_intro(t_global) + eval_lift_db(local_s), 2)
+        base_target = eval_env_db_no_intro(t_global) + eval_lift_db(local_s)
+        if eff_in_fade > 0.02 and local_s < eff_in_fade:
+            if local_s <= 0.01:
+                return -44.0
+            end_in_g = clip_start_s + eff_in_fade
+            target_after = eval_env_db_no_intro(end_in_g) + eval_lift_db(eff_in_fade)
+            u = max(0.0, min(1.0, local_s / eff_in_fade))
+            s_curve = 0.5 - 0.5 * math.cos(math.pi * u)
+            base_target = min(base_target, -44.0 + (target_after - (-44.0)) * s_curve)
+        if eff_out_fade > 0.02 and local_s > clip_dur_s - eff_out_fade:
+            rem_s = clip_dur_s - local_s
+            if rem_s <= 0.01:
+                return -44.0
+            st_out_local = max(0.0, clip_dur_s - eff_out_fade)
+            st_out_g = clip_start_s + st_out_local
+            target_before = eval_env_db_no_intro(st_out_g) + eval_lift_db(st_out_local)
+            u = max(0.0, min(1.0, rem_s / eff_out_fade))
+            s_curve = 0.5 - 0.5 * math.cos(math.pi * u)
+            base_target = min(base_target, -44.0 + (target_before - (-44.0)) * s_curve)
+        return round(base_target, 2)
 
     bp_globals: list[float] = [clip_start_s, clip_end_s]
-    if intro_fade_s > 0.0 and clip_start_s < intro_fade_s < clip_end_s:
-        bp_globals.append(intro_fade_s)
+    if eff_in_fade > 0.02:
+        for frac_f in (0.2, 0.45, 0.72, 1.0):
+            gf = clip_start_s + eff_in_fade * frac_f
+            if clip_start_s + 0.02 < gf < clip_end_s - 0.02:
+                bp_globals.append(gf)
+    if eff_out_fade > 0.02:
+        for frac_f in (0.0, 0.28, 0.55, 0.8):
+            gf = (clip_end_s - eff_out_fade) + eff_out_fade * frac_f
+            if clip_start_s + 0.02 < gf < clip_end_s - 0.02:
+                bp_globals.append(gf)
     for st, ed in merged:
         for gpt in (max(0.0, st - ramp), st, ed, ed + ramp):
             if clip_start_s + 0.03 < gpt < clip_end_s - 0.03:
@@ -2844,10 +2869,11 @@ def build_fcproj_document(
             bd_cfg = bd_by_cut[cnum]
             if bd_cfg.get("duck_bgm", True):
                 stem_file_p = resolve_project_scratch_file(proj_dir, str(bd_cfg["stem_file"]))
-                if "duck_start_offset_s" in bd_cfg or duration_lookup is not None or not stem_file_p.exists():
+                if "duck_start_offset_s" in bd_cfg or "duck_end_offset_s" in bd_cfg or duration_lookup is not None or not stem_file_p.exists():
                     duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
-                    if cut_start_s + duck_off < cut_start_s + dur:
-                        dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + dur))
+                    duck_end = min(dur, float(bd_cfg["duck_end_offset_s"])) if "duck_end_offset_s" in bd_cfg else dur
+                    if cut_start_s + duck_off < cut_start_s + duck_end:
+                        dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + duck_end))
                 else:
                     dialog_speech_windows.extend(
                         detect_stem_speech_subwindows(
@@ -3188,9 +3214,17 @@ def build_fcproj_document(
             else:
                 track_gain_db = float(riding_gain_db)
                 track_duck_db = bgm_duck_db
+            prev_same_song = b_idx > 0 and str(bgm_tracks_spec[b_idx - 1].get("file")) == str(b_item.get("file"))
+            next_same_song = (b_idx + 1 < len(bgm_tracks_spec)) and str(bgm_tracks_spec[b_idx + 1].get("file")) == str(b_item.get("file"))
+            default_track_fin = 0.6 if b_idx == 0 else (0.0 if prev_same_song else 2.4)
+            default_track_fout = 2.4 if b_idx == len(bgm_tracks_spec) - 1 else (0.0 if next_same_song else 3.0)
+            track_fin_s = float(b_item["fade_in_s"]) if b_item.get("fade_in_s") is not None else default_track_fin
+            track_fout_s = float(b_item["fade_out_s"]) if b_item.get("fade_out_s") is not None else default_track_fout
+            first_seg_of_track = True
             while rem_frames > 0:
                 avail_frames = max(1, int(round((bp_dur - cur_src_in_s) * 30)))
                 seg_frames = min(avail_frames, rem_frames)
+                is_last_seg_of_track = (rem_frames - seg_frames) <= 0
                 seg_cursor_s = seg_cursor_frames / 30.0
                 seg_dur = seg_frames / 30.0
                 seg_lift_pts = (
@@ -3220,7 +3254,8 @@ def build_fcproj_document(
                         all_speech_windows,
                         duck_db=track_duck_db,
                         ramp_s=BGM_DUCK_RAMP_S,
-                        intro_fade_s=0.6 if seg_cursor_frames == 0 else 0.0,
+                        intro_fade_s=track_fin_s if first_seg_of_track else 0.0,
+                        outro_fade_s=track_fout_s if is_last_seg_of_track else 0.0,
                         source_in_s=cur_src_in_s,
                         lift_points=seg_lift_pts,
                     ),
@@ -3229,6 +3264,7 @@ def build_fcproj_document(
                     "frame_hold": None,
                     "scale_to_frame": False,
                 })
+                first_seg_of_track = False
                 cur_src_in_s = 0.0
                 seg_cursor_frames += seg_frames
                 rem_frames -= seg_frames
@@ -3289,8 +3325,10 @@ def build_fcproj_document(
         c_prev = a2_items[idx_a2]
         c_next = a2_items[idx_a2 + 1]
         cut_ticks = c_next["start"]
-        if abs((c_prev["start"] + c_prev["duration"]) - cut_ticks) <= ticks_per_frame * 2:
-            xfade_ticks = int(round(1.5 * 30)) * ticks_per_frame
+        # Only use CenterAtCut constant_power when c_next has >= 0.8s of source_in pre-roll handle (e.g. same-song loop/re-lock);
+        # different-song transitions already use smooth multi-second S-curve volume fade-out & fade-in keyframes!
+        if abs((c_prev["start"] + c_prev["duration"]) - cut_ticks) <= ticks_per_frame * 2 and int(c_next.get("source_in", 0)) >= int(0.8 * TICKS_PER_SEC):
+            xfade_ticks = int(round(1.0 * 30)) * ticks_per_frame
             if c_prev["duration"] > xfade_ticks * 2 and c_next["duration"] > xfade_ticks * 2:
                 tid_xf = next_id
                 next_id += 1

@@ -2098,10 +2098,11 @@ def build_broadcast_audio_mixes(
             )
             cam_labels.append(f"[c{cut_num}]")
             if bd.get("duck_bgm", True):
-                if "duck_start_offset_s" in bd:
+                if "duck_start_offset_s" in bd or "duck_end_offset_s" in bd:
                     duck_off = max(0.0, float(bd.get("duck_start_offset_s", 0.0)))
-                    if curr_t + duck_off < curr_t + eff_dlg_dur:
-                        dialog_windows.append((curr_t + duck_off, curr_t + eff_dlg_dur))
+                    duck_end = min(eff_dlg_dur, float(bd["duck_end_offset_s"])) if "duck_end_offset_s" in bd else eff_dlg_dur
+                    if curr_t + duck_off < curr_t + duck_end:
+                        dialog_windows.append((curr_t + duck_off, curr_t + duck_end))
                 else:
                     dialog_windows.extend(
                         detect_stem_speech_subwindows(stem_p, cut_start_s=curr_t, stem_in_s=stem_in, dur_s=eff_dlg_dur)
@@ -2293,8 +2294,14 @@ def build_broadcast_audio_mixes(
             lift_pts = compute_bgm_dynamic_lift_curve(bp, src_in_s=b_src_in, seg_dur_s=bdur, riding_gain_db=bg_gain)
             lift_expr = build_dynamic_lift_volume_expr(lift_pts)
             lift_filter = f"volume='exp({lift_expr})':eval=frame," if lift_expr else ""
-            fin = min(bdur * 0.45, 0.6 if b_idx == 0 else 1.8)
-            fout = min(bdur * 0.45, 2.2 if b_idx == len(clamped_bgm_specs) - 1 else 1.8)
+            prev_same = b_idx > 0 and str(clamped_bgm_specs[b_idx - 1].get("file")) == str(b_item.get("file"))
+            next_same = (b_idx + 1 < len(clamped_bgm_specs)) and str(clamped_bgm_specs[b_idx + 1].get("file")) == str(b_item.get("file"))
+            def_fin = 0.6 if b_idx == 0 else (0.35 if prev_same else 2.4)
+            def_fout = 2.4 if b_idx == len(clamped_bgm_specs) - 1 else (0.35 if next_same else 3.0)
+            req_fin = float(b_item["fade_in_s"]) if b_item.get("fade_in_s") is not None else def_fin
+            req_fout = float(b_item["fade_out_s"]) if b_item.get("fade_out_s") is not None else def_fout
+            fin = min(bdur * 0.45, max(0.02, req_fin))
+            fout = min(bdur * 0.45, max(0.02, req_fout))
             b_inputs.extend(["-stream_loop", "-1", "-i", str(bp)])
             b_parts.append(
                 f"[{b_idx}:a]{trim_prefix}atrim=0:{bdur:.6f},asetpts=PTS-STARTPTS,{beq}volume={bg_gain:.1f}dB,{lift_filter}"
