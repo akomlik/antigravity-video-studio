@@ -1357,7 +1357,8 @@ def render_lap_summary_card_image(
         max_spd_txt = f"Макс {float(stats.get('max_spd_mph', 0.0)) * 1.609344:.1f} км/ч"
         gain_m = float(stats.get("gain_ft", 0.0)) * 0.3048
         loss_m = float(stats.get("loss_ft", 0.0)) * 0.3048
-        el_main = f"-{loss_m:.0f} м" if is_descent else f"+{gain_m:.0f} м"
+        el_main = f"-{loss_m:.0f}" if is_descent else f"+{gain_m:.0f}"
+        el_u = "м"
         gain_note_m = f"+{gain_m:.0f} м набор" if gain_m >= 0.5 else "Набор --"
         loss_note_m = f"-{loss_m:.0f} м сброс" if loss_m >= 0.5 else "Сброс --"
         el_sub = f"{gain_note_m}  ·  {avg_gr:+.1f}% уклон" if is_descent else f"{loss_note_m}  ·  {avg_gr:+.1f}% уклон"
@@ -1374,7 +1375,8 @@ def render_lap_summary_card_image(
         max_spd_txt = f"Max {float(stats.get('max_spd_mph', 0.0)):.1f} mph"
         gain_ft = float(stats.get("gain_ft", 0.0))
         loss_ft = float(stats.get("loss_ft", 0.0))
-        el_main = f"-{loss_ft:.0f} ft" if is_descent else f"+{gain_ft:.0f} ft"
+        el_main = f"-{loss_ft:.0f}" if is_descent else f"+{gain_ft:.0f}"
+        el_u = "ft"
         gain_note = f"+{gain_ft:.0f} ft gain" if gain_ft >= 0.5 else "El. Loss --"
         loss_note = f"-{loss_ft:.0f} ft loss" if loss_ft >= 0.5 else "El. Loss --"
         el_sub = f"{('+%.0f ft gain' % gain_ft) if gain_ft >= 0.5 else 'El. Gain --'}  ·  {avg_gr:+.1f}% avg grade" if is_descent else f"{loss_note}  ·  {avg_gr:+.1f}% avg grade"
@@ -1395,7 +1397,7 @@ def render_lap_summary_card_image(
     f_sub = load_apple_font("card_subtitle", S(22), text=clean_sub or " ")
     f_lbl = load_apple_font("card_title", S(18), text=f"{lbl_time} {lbl_dist} {lbl_spd} {lbl_pwr} {lbl_hr} {lbl_el} {lbl_vam}")
     f_hero = load_apple_font("card_title", S(74), text="0123456789:.-+")
-    f_hero_u = load_apple_font("card_title", S(30), text=f"{dist_u} {spd_u} W bpm ft м м/ч m/h")
+    f_hero_u = load_apple_font("card_title", S(30), text=f"{dist_u} {spd_u} W Вт bpm уд/м ft м м/ч m/h")
     f_grid_num = load_apple_font("card_title", S(60), text="0123456789:.-+")
     f_note = load_apple_font("card_subtitle", S(21), text=f"{pwr_sub} {hr_sub} {el_sub} {max_spd_txt}")
 
@@ -1471,7 +1473,7 @@ def render_lap_summary_card_image(
     grid_cells = [
         ((in_x0, g_top, g_mid_x, g_mid_y), lbl_pwr, f"{avg_pwr:.0f}", "Вт" if is_metric else "W", pwr_sub, p_col, pz, p_col, False),
         ((g_mid_x, g_top, in_x1, g_mid_y), lbl_hr, f"{avg_hr:.0f}", "уд/м" if is_metric else "bpm", hr_sub, h_col, hz, h_col, True),
-        ((in_x0, g_mid_y, g_mid_x, g_bot), lbl_el, el_main, "", el_sub, acc_col, None, None, False),
+        ((in_x0, g_mid_y, g_mid_x, g_bot), lbl_el, el_main, el_u, el_sub, acc_col, None, None, False),
         ((g_mid_x, g_mid_y, in_x1, g_bot), lbl_vam, vam_val, vam_u, vam_sub, ESPRESSO_INK, None, None, False),
     ]
     for (ax0, ay0, ax1, ay1), c_lbl, c_val, c_unit, c_sub, c_col, c_skey, c_zbar, c_heart in grid_cells:
