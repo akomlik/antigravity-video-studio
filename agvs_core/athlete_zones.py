@@ -30,21 +30,42 @@ ESPRESSO_INK: tuple[int, int, int, int] = (35, 31, 29, 255)          # #231F1D
 UMBER_INK: tuple[int, int, int, int] = (86, 73, 60, 255)             # #56493C
 WARM_DIVIDER: tuple[int, int, int, int] = (194, 181, 162, 255)       # crisp warm cell divider
 
-# Xert effort color progression tuned for rich legibility on #F4EFE6 Warm Parchment
+# Official Xert "MPA & Power" Connect IQ 7-step daylight palette tuned for #F4EFE6 Warm Parchment:
+#   - grey   : Recovery (< 70% LTP)
+#   - blue   : Endurance / Below LTP (70% LTP .. LTP)
+#   - green  : Tempo / Sweet Spot (Between LTP and TP)
+#   - yellow : Threshold / Above TP (W > TP, TTE > 180s)
+#   - orange : High Intensity (TTE <= 180s / ~3 min to exhaustion at live MPA)
+#   - red    : Severe Intensity (TTE <= 30s to exhaustion approaching live MPA)
+#   - purple : Breakthrough! (Power >= live MPA ceiling)
+XERT_MPA_STEP_COLORS: dict[str, tuple[int, int, int, int]] = {
+    "grey":   (108, 114, 122, 255),  # Recovery / Coasting
+    "blue":   (0, 114, 206, 255),    # Below LTP (Xert Connect IQ Blue)
+    "green":  (18, 154, 66, 255),    # LTP -> TP (Xert Connect IQ Green)
+    "yellow": (224, 166, 0, 255),    # Just above TP (Xert Connect IQ Yellow-Gold)
+    "orange": (234, 102, 0, 255),    # <= 180s TTE (Xert Connect IQ Orange)
+    "red":    (216, 24, 34, 255),    # <= 30s TTE (Xert Connect IQ Red)
+    "purple": (148, 24, 192, 255),   # >= MPA Breakthrough (Xert Connect IQ Purple)
+}
+
+# Legacy alias mapping Z1..Z5c -> Xert 7-step palette for backward compatibility
 XERT_CHAPPEL_ZONE_COLORS: dict[str, tuple[int, int, int, int]] = {
-    "Z1":  (102, 108, 116, 255),  # Grey   - Recovery (<58% FTP | <=107 bpm)
-    "Z2":  (20, 104, 188, 255),   # Blue   - LTP / Endurance (58-80% | 108-119 bpm)
-    "Z3":  (24, 134, 68, 255),    # Green  - Tempo (80-90% | 120-124 bpm)
-    "Z4":  (184, 112, 0, 255),    # Gold   - Upper Threshold (90-100% | 125-133 bpm)
-    "Z5a": (214, 80, 12, 255),    # Orange - 30 min TT (100-112% | 134-137 bpm)
-    "Z5b": (196, 30, 42, 255),    # Red    - VO2 Max (112-130% | 138-142 bpm)
-    "Z5c": (128, 28, 164, 255),   # Purple - Peak / Xert MPA (>130% | 143+ bpm)
+    "Z1":  XERT_MPA_STEP_COLORS["grey"],
+    "Z2":  XERT_MPA_STEP_COLORS["blue"],
+    "Z3":  XERT_MPA_STEP_COLORS["green"],
+    "Z4":  XERT_MPA_STEP_COLORS["yellow"],
+    "Z5a": XERT_MPA_STEP_COLORS["orange"],
+    "Z5b": XERT_MPA_STEP_COLORS["red"],
+    "Z5c": XERT_MPA_STEP_COLORS["purple"],
+    **XERT_MPA_STEP_COLORS,
 }
 
 DEFAULT_ATHLETE_ZONES: dict[str, Any] = {
     "source": "Health_Fitness_Profile",
     "ftp_w": 198.0,
     "ltp_w": 151.0,
+    "hie_j": 19000.0,
+    "pp_w": 821.0,
     "lthr_bpm": 134.0,
     "max_hr_bpm": 157.0,
 }
@@ -57,7 +78,7 @@ def _scale_alpha(rgba: tuple[int, int, int, int], mult: float) -> tuple[int, int
 
 
 def sync_athlete_zones_from_markdown(md_text: str, save_cache: bool = True) -> dict[str, Any]:
-    """Parse live FTP, LTP, LTHR, and Max HR from exported `Health_Fitness_Profile` Markdown."""
+    """Parse live Xert Fitness Signature (TP, LTP, HIE, PP) + LTHR & Max HR from `Health_Fitness_Profile`."""
     zones = dict(DEFAULT_ATHLETE_ZONES)
     m_ftp = re.search(r"Threshold Power \(TP / FTP\):\*\*\s*(\d+(?:\.\d+)?)\s*W", md_text)
     if m_ftp:
@@ -65,6 +86,12 @@ def sync_athlete_zones_from_markdown(md_text: str, save_cache: bool = True) -> d
     m_ltp = re.search(r"Lower Threshold Power \(LTP\):\*\*\s*(\d+(?:\.\d+)?)\s*W", md_text)
     if m_ltp:
         zones["ltp_w"] = float(m_ltp.group(1))
+    m_hie = re.search(r"High Intensity Energy \(HIE\):\*\*\s*(\d+(?:\.\d+)?)\s*kJ", md_text)
+    if m_hie:
+        zones["hie_j"] = float(m_hie.group(1)) * 1000.0
+    m_pp = re.search(r"Peak Power \(PP\):\*\*\s*(\d+(?:\.\d+)?)\s*W", md_text)
+    if m_pp:
+        zones["pp_w"] = float(m_pp.group(1))
     m_lthr = re.search(r"LTHR:\s*\*\*(\d+(?:\.\d+)?)\s*bpm\*\*", md_text)
     if m_lthr:
         zones["lthr_bpm"] = float(m_lthr.group(1))
@@ -83,7 +110,7 @@ def sync_athlete_zones_from_markdown(md_text: str, save_cache: bool = True) -> d
 
 @lru_cache(maxsize=1)
 def load_athlete_zones() -> dict[str, Any]:
-    """Return cached `Health_Fitness_Profile` thresholds (instant offline-safe lookup)."""
+    """Return cached `Health_Fitness_Profile` Xert signature & HR thresholds."""
     if ATHLETE_ZONES_CACHE_PATH.exists():
         try:
             data = json.loads(ATHLETE_ZONES_CACHE_PATH.read_text(encoding="utf-8"))
@@ -94,44 +121,164 @@ def load_athlete_zones() -> dict[str, Any]:
     return dict(DEFAULT_ATHLETE_ZONES)
 
 
-def power_zone_key(w: float, ftp_w: float | None = None) -> str:
-    ftp = float(ftp_w or load_athlete_zones()["ftp_w"])
-    sc = ftp / 198.0
-    if w <= 114.4 * sc:
-        return "Z1"
-    if w <= 157.4 * sc:
-        return "Z2"
-    if w <= 177.4 * sc:
-        return "Z3"
-    if w <= 197.4 * sc:
-        return "Z4"
-    if w <= 221.4 * sc:
-        return "Z5a"
-    if w <= 256.4 * sc:
-        return "Z5b"
-    return "Z5c"
+def annotate_gpx_with_xert_mpa(
+    gpx_points: list[dict[str, Any]],
+    *,
+    tp_w: float | None = None,
+    hie_j: float | None = None,
+    pp_w: float | None = None,
+) -> None:
+    """Integrate 1 Hz Xert reserve & Maximal Power Available (`xert_mpa_w`) in-place across a ride GPX."""
+    if not gpx_points:
+        return
+    zones = load_athlete_zones()
+    tp = float(tp_w or zones.get("ftp_w", 198.0))
+    hie = max(5000.0, float(hie_j or zones.get("hie_j", 19000.0)))
+    pp = max(tp + 150.0, float(pp_w or zones.get("pp_w", 821.0)))
+
+    h_rem = hie
+    prev_t: float | None = None
+    for idx_p, pt in enumerate(gpx_points):
+        w3 = [float(gpx_points[k].get("pwr") or gpx_points[k].get("power") or 0.0) for k in range(max(0, idx_p - 2), idx_p + 1)]
+        pt.setdefault("pwr_3s", sum(w3) / max(1, len(w3)))
+        p_inst = float(pt.get("pwr") or pt.get("power") or 0.0)
+
+        t_obj = pt.get("time")
+        t_s = t_obj.timestamp() if hasattr(t_obj, "timestamp") else float(pt.get("t_s", idx_p))
+        raw_dt = 1.0 if prev_t is None else max(0.2, t_s - prev_t)
+        prev_t = t_s
+
+        # Account for Garmin Auto-Pause rest stops (raw_dt > 3.0s at 0 W) so HIE/MPA recovers realistically!
+        if raw_dt > 3.0:
+            rest_s = min(3600.0, raw_dt - 1.0)
+            tau_rest = 546.0 * math.exp(-0.01 * tp) + 316.0
+            h_rem = hie - (hie - h_rem) * math.exp(-rest_s / tau_rest)
+            dt_s = 1.0
+        else:
+            dt_s = raw_dt
+
+        mpa = tp + (pp - tp) * max(0.0, min(1.0, h_rem / hie))
+        pt["xert_mpa_w"] = round(mpa, 1)
+        pt["xert_h_rem_j"] = round(h_rem, 1)
+
+        if p_inst > tp:
+            # Xert reserve-limited HIE depletion above TP (capacity factor slows final tail unless P >= MPA)
+            cap_k = max(0.35, min(1.0, (mpa - tp) / max(1.0, pp - tp)))
+            h_rem = max(0.0, h_rem - (p_inst - tp) * dt_s * cap_k)
+        else:
+            # Asymmetric exponential replenishment below TP
+            tau = 546.0 * math.exp(-0.01 * max(0.0, tp - p_inst)) + 316.0
+            h_rem = min(hie, h_rem + (hie - h_rem) * (1.0 - math.exp(-dt_s / tau)))
 
 
-def hr_zone_key(bpm: float, lthr_bpm: float | None = None) -> str:
-    lthr = float(lthr_bpm or load_athlete_zones()["lthr_bpm"])
+def xert_power_step_key(
+    w: float,
+    *,
+    tp_w: float | None = None,
+    ltp_w: float | None = None,
+    hie_j: float | None = None,
+    pp_w: float | None = None,
+    mpa_w: float | None = None,
+) -> str:
+    """Official Xert `MPA & Power` Connect IQ 7-step power color classifier:
+      - `grey`   : Recovery (< 70% LTP)
+      - `blue`   : Below LTP (70% LTP .. LTP)
+      - `green`  : Between LTP and TP (LTP < W <= TP)
+      - `yellow` : Above TP with > 180s Time-To-Exhaustion
+      - `orange` : High intensity — <= 180s (~3 min) until exhaustion at current MPA
+      - `red`    : Severe intensity — <= 30s until exhaustion approaching MPA
+      - `purple` : Breakthrough — Power >= current MPA ceiling!
+    """
+    zones = load_athlete_zones()
+    tp = float(tp_w or zones.get("ftp_w", 198.0))
+    ltp = float(ltp_w or zones.get("ltp_w", round(0.7626 * tp, 1)))
+    if ltp_w is None and tp_w is not None and abs(tp - float(zones.get("ftp_w", 198.0))) > 1.0:
+        ltp = float(zones.get("ltp_w", 151.0)) * (tp / float(zones.get("ftp_w", 198.0)))
+    hie = max(5000.0, float(hie_j or zones.get("hie_j", 19000.0)))
+    pp = max(tp + 150.0, float(pp_w or zones.get("pp_w", 821.0)))
+    eff_mpa = float(mpa_w) if (mpa_w is not None and float(mpa_w) > tp) else pp
+
+    if w < 0.70 * ltp:
+        return "grey"
+    if w <= ltp:
+        return "blue"
+    if w <= tp:
+        return "green"
+    if w >= eff_mpa - 0.5:
+        return "purple"
+
+    # Exact Xert reserve-limited Time-To-Exhaustion (seconds until MPA drops to W)
+    tte_s = (hie / max(1.0, w - tp)) * ((eff_mpa - w) / max(1.0, pp - tp))
+    if tte_s <= 30.0:
+        return "red"
+    if tte_s <= 180.0:
+        return "orange"
+    return "yellow"
+
+
+def xert_hr_step_key(
+    bpm: float,
+    *,
+    lthr_bpm: float | None = None,
+    max_hr_bpm: float | None = None,
+) -> str:
+    """Matching 7-step Xert color progression for Heart Rate (`LTHR` <-> `TP`, `Max HR` <-> `MPA`)."""
+    zones = load_athlete_zones()
+    lthr = float(lthr_bpm or zones.get("lthr_bpm", 134.0))
+    max_hr = max(lthr + 12.0, float(max_hr_bpm or zones.get("max_hr_bpm", 157.0)))
     sc = lthr / 134.0
-    if bpm <= 107.4 * sc:
-        return "Z1"
+    if bpm < 103.0 * sc:
+        return "grey"
     if bpm <= 119.4 * sc:
-        return "Z2"
-    if bpm <= 124.4 * sc:
-        return "Z3"
-    if bpm <= 133.4 * sc:
-        return "Z4"
-    if bpm <= 137.4 * sc:
-        return "Z5a"
-    if bpm <= 142.4 * sc:
-        return "Z5b"
-    return "Z5c"
+        return "blue"
+    if bpm < lthr - 0.5:
+        return "green"
+    if bpm >= max_hr - 0.5:
+        return "purple"
+    above_span = max(8.0, max_hr - lthr)
+    frac = (bpm - lthr) / above_span
+    if frac >= 0.68:
+        return "red"
+    if frac >= 0.34:
+        return "orange"
+    return "yellow"
+
+
+def power_zone_key(w: float, ftp_w: float | None = None, mpa_w: float | None = None) -> str:
+    return xert_power_step_key(w, tp_w=ftp_w, mpa_w=mpa_w)
+
+
+def hr_zone_key(bpm: float, lthr_bpm: float | None = None, max_hr_bpm: float | None = None) -> str:
+    return xert_hr_step_key(bpm, lthr_bpm=lthr_bpm, max_hr_bpm=max_hr_bpm)
 
 
 def xert_zone_color(zone_key: str, vis: float = 1.0) -> tuple[int, int, int, int]:
-    return _scale_alpha(XERT_CHAPPEL_ZONE_COLORS.get(zone_key, XERT_CHAPPEL_ZONE_COLORS["Z1"]), vis)
+    return _scale_alpha(XERT_CHAPPEL_ZONE_COLORS.get(zone_key, XERT_MPA_STEP_COLORS["grey"]), vis)
+
+
+def _draw_xert_metric_text(
+    d: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    *,
+    font: Any,
+    fill: tuple[int, int, int, int],
+    step_key: str | None = None,
+    stroke_px: int = 0,
+    vis: float = 1.0,
+) -> None:
+    """Draw metric numerals with a crisp subtle warm-amber edge on `yellow` so Xert Yellow pops on light parchment."""
+    if step_key == "yellow" and stroke_px > 0:
+        d.text(
+            xy,
+            text,
+            font=font,
+            fill=fill,
+            stroke_width=max(1, stroke_px),
+            stroke_fill=_scale_alpha((124, 86, 0, 220), vis),
+        )
+    else:
+        d.text(xy, text, font=font, fill=fill)
 
 
 def slope_grade_color(
@@ -383,8 +530,9 @@ def render_edge1040_flat_hud_image(
     is_metric = (units == "metric") or (lang.lower() in ("ru", "ua", "uk"))
     pwr_val = float(pt.get("pwr_3s", pt.get("pwr", 0.0)) or 0.0)
     hr_val = float(pt.get("hr", 0.0) or 0.0)
+    mpa_val = float(pt["xert_mpa_w"]) if pt.get("xert_mpa_w") is not None else None
 
-    pz = power_zone_key(pwr_val, eff_ftp)
+    pz = power_zone_key(pwr_val, eff_ftp, mpa_w=mpa_val)
     hz = hr_zone_key(hr_val, eff_lthr)
     p_col = xert_zone_color(pz)
     h_col = xert_zone_color(hz)
@@ -411,15 +559,15 @@ def render_edge1040_flat_hud_image(
         f_unit = load_apple_font("card_title", S(14.5), text=f"{u_spd} {u_pwr} {u_hr} {u_ele}")
 
         cols = [
-            (f"{spd_val:.1f}", u_spd, ESPRESSO_INK, None, False),
-            (f"{pwr_val:.0f}", u_pwr, p_col, p_col, False),
-            (f"{hr_val:.0f}", u_hr, h_col, h_col, True),
-            (f"{ele_val:.0f}", u_ele, ESPRESSO_INK, None, False),
+            (f"{spd_val:.1f}", u_spd, ESPRESSO_INK, None, False, None),
+            (f"{pwr_val:.0f}", u_pwr, p_col, p_col, False, pz),
+            (f"{hr_val:.0f}", u_hr, h_col, h_col, True, hz),
+            (f"{ele_val:.0f}", u_ele, ESPRESSO_INK, None, False, None),
         ]
         sw = sx1 - sx0
         fracs = [0.0, 0.255, 0.50, 0.735, 1.0]
         num_y, unit_y = sy0 + S(9), sy0 + S(67)
-        for i, (val, unit, colr, zbar, is_hr) in enumerate(cols):
+        for i, (val, unit, colr, zbar, is_hr, skey) in enumerate(cols):
             cx0 = sx0 + int(round(fracs[i] * sw))
             cx1 = sx0 + int(round(fracs[i + 1] * sw))
             ccx = (cx0 + cx1) // 2
@@ -428,16 +576,16 @@ def render_edge1040_flat_hud_image(
             if zbar is not None:
                 d.rounded_rectangle([cx0 + S(6), sy0 + S(2), cx1 - S(6), sy0 + S(6)], radius=max(1, S(2)), fill=zbar)
             vb = d.textbbox((0, 0), val, font=f_num)
-            d.text((ccx - (vb[2] - vb[0]) // 2, num_y), val, font=f_num, fill=colr)
+            _draw_xert_metric_text(d, (ccx - (vb[2] - vb[0]) // 2, num_y), val, font=f_num, fill=colr, step_key=skey, stroke_px=S(0.9))
             if is_hr:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
                 uw = ub[2] - ub[0]
                 ux = ccx - (S(16) + uw) // 2
                 draw_heart_icon(d, ux + S(6), unit_y + S(8), S(6), h_col)
-                d.text((ux + S(16), unit_y), unit, font=f_unit, fill=h_col)
+                _draw_xert_metric_text(d, (ux + S(16), unit_y), unit, font=f_unit, fill=h_col, step_key=skey, stroke_px=S(0.6))
             else:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
-                d.text((ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=zbar if zbar else UMBER_INK)
+                _draw_xert_metric_text(d, (ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=zbar if zbar else UMBER_INK, step_key=skey, stroke_px=S(0.6))
     else:
         # Style B: Portrait Garmin Edge-1040 (2x2 clean big-block grid matching IMG_0288 portrait silhouette)
         unit_w, unit_h = int(round(256 * sc)), int(round(244 * sc))
@@ -506,6 +654,7 @@ def render_edge1040_climb_hud_frame(
     position: str = "bottom_right",
     ftp_w: float | None = None,
     lthr_bpm: float | None = None,
+    cur_mpa_w: float | None = None,
     vis: float = 1.0,
     ss: int = 1,
 ) -> Image.Image:
@@ -524,7 +673,7 @@ def render_edge1040_climb_hud_frame(
     eff_ftp = float(ftp_w or zones["ftp_w"])
     eff_lthr = float(lthr_bpm or zones["lthr_bpm"])
 
-    pz = power_zone_key(cur_pwr_w, eff_ftp)
+    pz = power_zone_key(cur_pwr_w, eff_ftp, mpa_w=cur_mpa_w)
     hz = hr_zone_key(cur_hr_bpm, eff_lthr)
     p_col = xert_zone_color(pz, vis)
     h_col = xert_zone_color(hz, vis)
@@ -686,16 +835,16 @@ def render_edge1040_climb_hud_frame(
         f_meta = load_apple_font("card_subtitle", S(13.5), text=togo_inline)
 
         cols = [
-            (spd_txt, u_spd, esp, None, False),
-            (f"{cur_pwr_w:.0f}", u_pwr, p_col, p_col, False),
-            (f"{cur_hr_bpm:.0f}", u_hr, h_col, h_col, True),
-            (f"{cur_gr_pct:+.1f}", u_gr, g_col, None, False),
+            (spd_txt, u_spd, esp, None, False, None),
+            (f"{cur_pwr_w:.0f}", u_pwr, p_col, p_col, False, pz),
+            (f"{cur_hr_bpm:.0f}", u_hr, h_col, h_col, True, hz),
+            (f"{cur_gr_pct:+.1f}", u_gr, g_col, None, False, None),
         ]
         sw = sx1 - sx0
         fracs = [0.0, 0.255, 0.50, 0.735, 1.0]
         row1_bot = sy0 + S(93)
         num_y, unit_y = sy0 + S(9), sy0 + S(67)
-        for i, (val, unit, colr, zbar, is_hr) in enumerate(cols):
+        for i, (val, unit, colr, zbar, is_hr, skey) in enumerate(cols):
             cx0 = sx0 + int(round(fracs[i] * sw))
             cx1 = sx0 + int(round(fracs[i + 1] * sw))
             ccx = (cx0 + cx1) // 2
@@ -704,17 +853,17 @@ def render_edge1040_climb_hud_frame(
             if zbar is not None:
                 d.rounded_rectangle([cx0 + S(6), sy0 + S(2), cx1 - S(6), sy0 + S(6)], radius=S(2), fill=zbar)
             vb = d.textbbox((0, 0), val, font=f_num)
-            d.text((ccx - (vb[2] - vb[0]) // 2, num_y), val, font=f_num, fill=colr)
+            _draw_xert_metric_text(d, (ccx - (vb[2] - vb[0]) // 2, num_y), val, font=f_num, fill=colr, step_key=skey, stroke_px=S(0.9), vis=vis)
             if is_hr:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
                 uw = ub[2] - ub[0]
                 ux = ccx - (S(16) + uw) // 2
                 draw_heart_icon(d, ux + S(6), unit_y + S(8), S(6), h_col)
-                d.text((ux + S(16), unit_y), unit, font=f_unit, fill=h_col)
+                _draw_xert_metric_text(d, (ux + S(16), unit_y), unit, font=f_unit, fill=h_col, step_key=skey, stroke_px=S(0.6), vis=vis)
             else:
                 ub = d.textbbox((0, 0), unit, font=f_unit)
                 u_col = zbar if zbar else (g_col if i == 3 else umb)
-                d.text((ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=u_col)
+                _draw_xert_metric_text(d, (ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=u_col, step_key=skey, stroke_px=S(0.6), vis=vis)
 
         d.line([(sx0 + S(4), row1_bot), (sx1 - S(4), row1_bot)], fill=div_c, width=S(1.5))
         in_pad = S(12)
@@ -1030,4 +1179,369 @@ def render_edge1040_course_map_frame(
     mx, my = int(round(46 * sc)), int(round(40 * sc))
     xy = resolve_hud_xy(position, unit_w, unit_h, cw, ch, mx, my)
     composite_supersampled(canvas, im, pad_ss, xy, ss=ss)
+    return canvas
+
+
+def compute_segment_summary_stats(
+    gpx_points: list[dict[str, Any]],
+    start_idx: int,
+    end_idx: int,
+    *,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute TrainingPeaks-compatible Lap / Segment summary metrics from a GPX slice `[start_idx..end_idx]`."""
+    s_i = max(0, min(len(gpx_points) - 2, int(start_idx)))
+    e_i = max(s_i + 1, min(len(gpx_points) - 1, int(end_idx)))
+    sub = gpx_points[s_i : e_i + 1]
+
+    t0_obj, t1_obj = sub[0].get("time"), sub[-1].get("time")
+    if hasattr(t0_obj, "timestamp") and hasattr(t1_obj, "timestamp"):
+        dur_s = max(1.0, float((t1_obj - t0_obj).total_seconds()))
+    else:
+        dur_s = max(1.0, float(len(sub) - 1))
+
+    d0_mi = float(sub[0].get("dist_mi", float(sub[0].get("dist_km", 0.0)) / 1.609344))
+    d1_mi = float(sub[-1].get("dist_mi", float(sub[-1].get("dist_km", 0.0)) / 1.609344))
+    dist_mi = max(0.01, d1_mi - d0_mi)
+
+    pwrs = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
+    hrs = [float(p.get("hr") or 0.0) for p in sub if float(p.get("hr") or 0.0) > 0]
+    spds_mph = [float(p.get("spd_mph") or (float(p.get("spd_kmh") or 0.0) / 1.609344)) for p in sub]
+    eles_m = [float(p.get("ele_m", float(p.get("ele_ft", 0.0)) * 0.3048)) for p in sub]
+
+    avg_pwr = sum(pwrs) / max(1, len(pwrs))
+    max_pwr = max(pwrs) if pwrs else 0.0
+    win = min(30, max(5, len(pwrs)))
+    rolling = [sum(pwrs[i - win + 1 : i + 1]) / float(win) for i in range(win - 1, len(pwrs))]
+    np_w = (sum(x**4 for x in rolling) / max(1, len(rolling))) ** 0.25 if rolling else avg_pwr
+
+    avg_hr = (sum(hrs) / len(hrs)) if hrs else 0.0
+    max_hr = max(hrs) if hrs else 0.0
+    avg_spd_mph = (dist_mi / (dur_s / 3600.0)) if dur_s > 0 else 0.0
+    max_spd_mph = max(spds_mph) if spds_mph else avg_spd_mph
+
+    # Hysteresis-filtered cumulative gain/loss (1.2 m barometric step filter) + TrainingPeaks net VAM (m/h)
+    sm_e = [
+        sum(eles_m[max(0, i - 3) : min(len(eles_m), i + 4)]) / len(eles_m[max(0, i - 3) : min(len(eles_m), i + 4)])
+        for i in range(len(eles_m))
+    ]
+    anchor = sm_e[0]
+    gain_m, loss_m = 0.0, 0.0
+    for ev in sm_e[1:]:
+        diff = ev - anchor
+        if diff >= 1.2:
+            gain_m += diff
+            anchor = ev
+        elif diff <= -1.2:
+            loss_m += -diff
+            anchor = ev
+    net_m = sm_e[-1] - sm_e[0]
+    if net_m > 0 and gain_m < net_m:
+        gain_m = net_m
+    if net_m < 0 and loss_m < -net_m:
+        loss_m = -net_m
+    vam_mh = net_m / max(1e-6, dur_s / 3600.0)
+    avg_grade_pct = (net_m / max(20.0, dist_mi * 1609.344)) * 100.0
+
+    # End-of-segment live MPA if annotated
+    end_mpa = min((float(p.get("xert_mpa_w", 821.0)) for p in sub), default=821.0)
+
+    stats: dict[str, Any] = {
+        "duration_s": dur_s,
+        "dist_mi": dist_mi,
+        "avg_spd_mph": avg_spd_mph,
+        "max_spd_mph": max_spd_mph,
+        "avg_pwr_w": avg_pwr,
+        "np_w": np_w,
+        "max_pwr_w": max_pwr,
+        "avg_hr_bpm": avg_hr,
+        "max_hr_bpm": max_hr,
+        "gain_ft": gain_m * 3.28084,
+        "loss_ft": loss_m * 3.28084,
+        "start_ele_ft": sm_e[0] * 3.28084,
+        "end_ele_ft": sm_e[-1] * 3.28084,
+        "vam_mh": vam_mh,
+        "avg_grade_pct": avg_grade_pct,
+        "min_mpa_w": end_mpa,
+        "ele_series_m": sm_e,
+        "dist_series_m": [
+            max(0.0, (float(p.get("dist_mi", float(p.get("dist_km", 0.0)) / 1.609344)) - d0_mi) * 1609.344)
+            for p in sub
+        ],
+    }
+    if overrides:
+        stats.update({k: v for k, v in overrides.items() if v is not None})
+    return stats
+
+
+def render_lap_summary_card_image(
+    *,
+    title: str,
+    subtitle: str = "",
+    lap_badge: str = "LAP SUMMARY",
+    stats: dict[str, Any],
+    backdrop_image: Image.Image | None = None,
+    canvas_size: tuple[int, int] = (3840, 2160),
+    is_metric: bool = False,
+    ftp_w: float | None = None,
+    lthr_bpm: float | None = None,
+) -> Image.Image:
+    """Render a full-screen TrainingPeaks-inspired Lap / Segment Summary Card (~3s hold at end of climb/descent).
+
+    Displays only the core rider-selected metrics cleanly without clutter:
+      - Duration (Time), Distance, Speed (Avg + Max)
+      - Average Power + NP (+ Max), Heart Rate (Avg + Max)
+      - Elevation Gain / Loss, VAM (m/h)
+      - Completed grade-colored elevation profile ribbon across the bottom.
+    """
+    from agvs_core.vintage_cards import load_apple_font, strip_unicode_emojis
+
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    sc = cw / 1920.0
+    S = lambda v: max(1, int(round(v * sc))) if v > 0 else 0  # noqa: E731
+
+    # 1. Softly darkened & blurred full-screen backdrop (or translucent cinema veil over live V1 video!)
+    if backdrop_image is not None:
+        bg = backdrop_image.convert("RGB").resize((cw, ch), Image.Resampling.LANCZOS)
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=max(6, S(18))))
+        veil = Image.new("RGBA", (cw, ch), (20, 18, 17, 162))
+        canvas = bg.convert("RGBA")
+        canvas.alpha_composite(veil)
+    else:
+        canvas = Image.new("RGBA", (cw, ch), (18, 16, 15, 204))
+
+    # 2. Large centered Edge-1040 Brushed-Silver + Warm-Parchment (#F4EFE6) Full-Screen Summary Sheet
+    card_w, card_h = int(round(1540 * sc)), int(round(880 * sc))
+    cx0, cy0 = (cw - card_w) // 2, (ch - card_h) // 2
+    unit_im, d, (sx0, sy0, sx1, sy1), pad_ss = draw_edge1040_parchment_chassis(
+        card_w, card_h, ss=1, portrait_chin=False, font_loader=load_apple_font
+    )
+    sw, sh_in = sx1 - sx0, sy1 - sy0
+
+    dur_s = float(stats.get("duration_s", 0.0))
+    mins = int(dur_s // 60)
+    secs = dur_s - mins * 60
+    time_str = f"{mins:02d}:{secs:04.1f}" if dur_s < 3600 else f"{mins // 60}:{mins % 60:02d}:{int(secs):02d}"
+
+    avg_pwr = float(stats.get("avg_pwr_w", 0.0))
+    np_w = float(stats.get("np_w", avg_pwr))
+    max_pwr = float(stats.get("max_pwr_w", avg_pwr))
+    avg_hr = float(stats.get("avg_hr_bpm", 0.0))
+    max_hr = float(stats.get("max_hr_bpm", avg_hr))
+    vam_mh = float(stats.get("vam_mh", 0.0))
+    avg_gr = float(stats.get("avg_grade_pct", 0.0))
+    is_descent = vam_mh < -40.0 or avg_gr < -1.0 or "DESCENT" in title.upper() or "СПУСК" in title.upper()
+
+    zones = load_athlete_zones()
+    eff_ftp = float(ftp_w or zones["ftp_w"])
+    eff_lthr = float(lthr_bpm or zones["lthr_bpm"])
+    pz = power_zone_key(avg_pwr, eff_ftp, mpa_w=float(stats.get("min_mpa_w", zones.get("pp_w", 821.0))))
+    hz = hr_zone_key(avg_hr, eff_lthr)
+    p_col = xert_zone_color(pz)
+    h_col = xert_zone_color(hz)
+    acc_col = (34, 112, 204, 255) if is_descent else (196, 30, 42, 255)
+
+    if is_metric:
+        dist_val, dist_u = f"{float(stats.get('dist_mi', 0.0)) * 1.609344:.2f}", "км"
+        spd_val, spd_u = f"{float(stats.get('avg_spd_mph', 0.0)) * 1.609344:.1f}", "км/ч"
+        max_spd_txt = f"Макс {float(stats.get('max_spd_mph', 0.0)) * 1.609344:.1f} км/ч"
+        gain_m = float(stats.get("gain_ft", 0.0)) * 0.3048
+        loss_m = float(stats.get("loss_ft", 0.0)) * 0.3048
+        el_main = f"-{loss_m:.0f} м" if is_descent else f"+{gain_m:.0f} м"
+        el_sub = f"+{gain_m:.0f} м набор  ·  {avg_gr:+.1f}% уклон" if is_descent else f"-{loss_m:.0f} м сброс  ·  {avg_gr:+.1f}% уклон"
+        e0_lbl = f"{float(stats.get('start_ele_ft', 0.0)) * 0.3048:.0f} м"
+        e1_lbl = f"{float(stats.get('end_ele_ft', 0.0)) * 0.3048:.0f} м"
+        lbl_time, lbl_dist, lbl_spd = "ВРЕМЯ", "ДИСТАНЦИЯ", "СР. СКОРОСТЬ"
+        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "СР. МОЩНОСТЬ (NP)", "ПУЛЬС", "СБРОС / НАБОР ВЫСОТЫ" if is_descent else "НАБОР / СБРОС ВЫСОТЫ", "VAM (ВЕРТ. СКОРОСТЬ)"
+        pwr_sub = f"NP {np_w:.0f} Вт  ·  Макс {max_pwr:.0f} Вт"
+        hr_sub = f"Макс {max_hr:.0f} уд/м"
+        vam_val, vam_u = f"{abs(vam_mh):.0f}" if not is_descent else f"{vam_mh:.0f}", "м/ч"
+    else:
+        dist_val, dist_u = f"{float(stats.get('dist_mi', 0.0)):.2f}", "mi"
+        spd_val, spd_u = f"{float(stats.get('avg_spd_mph', 0.0)):.1f}", "mph"
+        max_spd_txt = f"Max {float(stats.get('max_spd_mph', 0.0)):.1f} mph"
+        gain_ft = float(stats.get("gain_ft", 0.0))
+        loss_ft = float(stats.get("loss_ft", 0.0))
+        el_main = f"-{loss_ft:.0f} ft" if is_descent else f"+{gain_ft:.0f} ft"
+        el_sub = f"+{gain_ft:.0f} ft gain  ·  {avg_gr:+.1f}% avg grade" if is_descent else f"-{loss_ft:.0f} ft loss  ·  {avg_gr:+.1f}% avg grade"
+        e0_lbl = f"{float(stats.get('start_ele_ft', 0.0)):.0f} ft"
+        e1_lbl = f"{float(stats.get('end_ele_ft', 0.0)):.0f} ft"
+        lbl_time, lbl_dist, lbl_spd = "TIME", "DISTANCE", "AVG SPEED"
+        lbl_pwr, lbl_hr, lbl_el, lbl_vam = "AVG POWER (NP)", "HEART RATE", "EL. LOSS / GAIN" if is_descent else "EL. GAIN / LOSS", "VAM"
+        pwr_sub = f"NP {np_w:.0f} W  ·  Max {max_pwr:.0f} W"
+        hr_sub = f"Max {max_hr:.0f} bpm"
+        vam_val, vam_u = f"{vam_mh:.0f}" if is_descent else f"{abs(vam_mh):.0f}", "m/h"
+
+    clean_title = strip_unicode_emojis(title).replace("→", "–").replace("➔", "–").upper().strip()
+    clean_sub = strip_unicode_emojis(subtitle).replace("→", " to ").replace("➔", " to ").strip()
+    clean_badge = strip_unicode_emojis(lap_badge).replace("→", "·").upper().strip()
+
+    f_pill = load_apple_font("card_title", S(17), text=clean_badge)
+    f_title = load_apple_font("card_title", S(40), text=clean_title)
+    f_sub = load_apple_font("card_subtitle", S(22), text=clean_sub or " ")
+    f_lbl = load_apple_font("card_title", S(18), text=f"{lbl_time} {lbl_dist} {lbl_spd} {lbl_pwr} {lbl_hr} {lbl_el} {lbl_vam}")
+    f_hero = load_apple_font("card_title", S(74), text="0123456789:.-+")
+    f_hero_u = load_apple_font("card_title", S(30), text=f"{dist_u} {spd_u} W bpm ft м м/ч m/h")
+    f_grid_num = load_apple_font("card_title", S(60), text="0123456789:.-+")
+    f_note = load_apple_font("card_subtitle", S(21), text=f"{pwr_sub} {hr_sub} {el_sub} {max_spd_txt}")
+
+    in_x0, in_x1 = sx0 + S(48), sx1 - S(48)
+
+    # Header bar
+    hy = sy0 + S(26)
+    pb = d.textbbox((0, 0), clean_badge, font=f_pill)
+    pw_b, ph_b = (pb[2] - pb[0]) + S(28), S(34)
+    d.rounded_rectangle([in_x0, hy + S(5), in_x0 + pw_b, hy + S(5) + ph_b], radius=ph_b // 2, fill=acc_col)
+    d.text((in_x0 + S(14), hy + S(11)), clean_badge, font=f_pill, fill=(252, 249, 242, 255))
+
+    tx = in_x0 + pw_b + S(22)
+    d.text((tx, hy), clean_title, font=f_title, fill=ESPRESSO_INK)
+    if clean_sub:
+        sb = d.textbbox((0, 0), clean_sub, font=f_sub)
+        d.text((in_x1 - (sb[2] - sb[0]), hy + S(12)), clean_sub, font=f_sub, fill=UMBER_INK)
+
+    div1_y = hy + S(60)
+    d.line([(in_x0, div1_y), (in_x1, div1_y)], fill=WARM_DIVIDER, width=S(2))
+
+    # Row 1: TrainingPeaks 3-Column Hero Summary (TIME | DISTANCE | AVG SPEED)
+    r1_top = div1_y + S(18)
+    r1_bot = r1_top + S(162)
+    col3_w = (in_x1 - in_x0) / 3.0
+    hero_items = [
+        (lbl_time, time_str, "", ""),
+        (lbl_dist, dist_val, dist_u, ""),
+        (lbl_spd, spd_val, spd_u, max_spd_txt),
+    ]
+    for idx_h, (lbl_h, val_h, unit_h, sub_h) in enumerate(hero_items):
+        ax0 = int(round(in_x0 + idx_h * col3_w))
+        ax1 = int(round(in_x0 + (idx_h + 1) * col3_w))
+        acx = (ax0 + ax1) // 2
+        if idx_h > 0:
+            d.line([(ax0, r1_top + S(10)), (ax0, r1_bot - S(10))], fill=WARM_DIVIDER, width=S(1.6))
+        lb = d.textbbox((0, 0), lbl_h, font=f_lbl)
+        d.text((acx - (lb[2] - lb[0]) // 2, r1_top + S(4)), lbl_h, font=f_lbl, fill=UMBER_INK)
+
+        vb = d.textbbox((0, 0), val_h, font=f_hero)
+        vw_h = vb[2] - vb[0]
+        if unit_h:
+            ub = d.textbbox((0, 0), unit_h, font=f_hero_u)
+            uw_h = ub[2] - ub[0]
+            tot_w = vw_h + S(10) + uw_h
+            vx = acx - tot_w // 2
+            d.text((vx, r1_top + S(32)), val_h, font=f_hero, fill=ESPRESSO_INK)
+            d.text((vx + vw_h + S(10), r1_top + S(68)), unit_h, font=f_hero_u, fill=UMBER_INK)
+        else:
+            d.text((acx - vw_h // 2, r1_top + S(32)), val_h, font=f_hero, fill=ESPRESSO_INK)
+
+        if sub_h:
+            nb = d.textbbox((0, 0), sub_h, font=f_note)
+            d.text((acx - (nb[2] - nb[0]) // 2, r1_top + S(124)), sub_h, font=f_note, fill=UMBER_INK)
+
+    div2_y = r1_bot + S(10)
+    d.line([(in_x0, div2_y), (in_x1, div2_y)], fill=WARM_DIVIDER, width=S(2))
+
+    # Row 2: Clean 2x2 Main Metrics Grid (AVG POWER [NP] | HEART RATE  //  EL. GAIN/LOSS | VAM)
+    g_top = div2_y + S(16)
+    g_row_h = S(168)
+    g_mid_x = (in_x0 + in_x1) // 2
+    g_mid_y = g_top + g_row_h
+    g_bot = g_mid_y + g_row_h
+    d.line([(g_mid_x, g_top + S(8)), (g_mid_x, g_bot - S(8))], fill=WARM_DIVIDER, width=S(1.6))
+    d.line([(in_x0 + S(12), g_mid_y), (in_x1 - S(12), g_mid_y)], fill=WARM_DIVIDER, width=S(1.6))
+
+    vam_sub = (
+        ("Ср. скорость спуска" if is_descent else "Вертикальная скорость набора")
+        if is_metric
+        else ("Vertical descent rate" if is_descent else "Vertical ascent meters / hour")
+    )
+    grid_cells = [
+        ((in_x0, g_top, g_mid_x, g_mid_y), lbl_pwr, f"{avg_pwr:.0f}", "Вт" if is_metric else "W", pwr_sub, p_col, pz, p_col, False),
+        ((g_mid_x, g_top, in_x1, g_mid_y), lbl_hr, f"{avg_hr:.0f}", "уд/м" if is_metric else "bpm", hr_sub, h_col, hz, h_col, True),
+        ((in_x0, g_mid_y, g_mid_x, g_bot), lbl_el, el_main, "", el_sub, acc_col, None, None, False),
+        ((g_mid_x, g_mid_y, in_x1, g_bot), lbl_vam, vam_val, vam_u, vam_sub, ESPRESSO_INK, None, None, False),
+    ]
+    for (ax0, ay0, ax1, ay1), c_lbl, c_val, c_unit, c_sub, c_col, c_skey, c_zbar, c_heart in grid_cells:
+        acx = (ax0 + ax1) // 2
+        if c_zbar is not None:
+            d.rounded_rectangle([ax0 + S(44), ay0 + S(4), ax1 - S(44), ay0 + S(10)], radius=S(3), fill=c_zbar)
+        lb = d.textbbox((0, 0), c_lbl, font=f_lbl)
+        d.text((acx - (lb[2] - lb[0]) // 2, ay0 + S(18)), c_lbl, font=f_lbl, fill=UMBER_INK)
+
+        vb = d.textbbox((0, 0), c_val, font=f_grid_num)
+        vw_c = vb[2] - vb[0]
+        uw_c = 0
+        if c_unit:
+            ub = d.textbbox((0, 0), c_unit, font=f_hero_u)
+            uw_c = ub[2] - ub[0] + S(10)
+        hw_c = S(34) if c_heart else 0
+        vx = acx - (hw_c + vw_c + uw_c) // 2
+        if c_heart:
+            draw_heart_icon(d, vx + S(12), ay0 + S(80), S(12), c_col)
+            vx += hw_c
+        _draw_xert_metric_text(d, (vx, ay0 + S(46)), c_val, font=f_grid_num, fill=c_col, step_key=c_skey, stroke_px=S(1.1))
+        if c_unit:
+            _draw_xert_metric_text(d, (vx + vw_c + S(10), ay0 + S(72)), c_unit, font=f_hero_u, fill=c_col if c_zbar else UMBER_INK, step_key=c_skey, stroke_px=S(0.7))
+
+        nb = d.textbbox((0, 0), c_sub, font=f_note)
+        d.text((acx - (nb[2] - nb[0]) // 2, ay0 + S(126)), c_sub, font=f_note, fill=UMBER_INK)
+
+    # Row 3: Full-Width Completed Elevation Profile Ribbon across bottom
+    px0, py0 = in_x0, g_bot + S(16)
+    px1, py1 = in_x1, sy1 - S(24)
+    pw_box, ph_box = px1 - px0, py1 - py0
+    if ph_box >= S(70):
+        rad_w = S(10)
+        d.rounded_rectangle([px0, py0, px1, py1], radius=rad_w, fill=(*PARCHMENT_WELL, 255))
+        for fr in (0.32, 0.66):
+            gy_l = py0 + int(round(fr * ph_box))
+            d.line([(px0 + S(8), gy_l), (px1 - S(8), gy_l)], fill=(212, 200, 182, 255), width=S(1))
+
+        eles = list(stats.get("ele_series_m") or [0.0, 10.0])
+        dists = list(stats.get("dist_series_m") or [0.0, 100.0])
+        tot_m = max(10.0, dists[-1])
+        emin, emax = min(eles), max(eles)
+        espan = max(5.0, emax - emin)
+
+        def _e_at(dm: float) -> float:
+            dm = max(0.0, min(tot_m, dm))
+            lo, hi = 0, len(dists) - 1
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if dists[mid] <= dm:
+                    lo = mid
+                else:
+                    hi = mid
+            fr_d = (dm - dists[lo]) / max(1e-6, dists[hi] - dists[lo])
+            return eles[lo] * (1.0 - fr_d) + eles[hi] * fr_d
+
+        xl, xr = px0 + S(3), px1 - S(3)
+        p_bot = py1 - S(3)
+        p_span = ph_box - S(28)
+        step_x = max(1, S(3))
+        crest_pts: list[tuple[int, int]] = []
+        for x in range(xl, xr, step_x):
+            xe = min(xr, x + step_x)
+            dm = ((0.5 * (x + xe) - xl) / max(1.0, float(xr - xl))) * tot_m
+            en = (_e_at(dm) - emin) / espan
+            yy = p_bot - int(round((0.14 + 0.78 * en) * p_span))
+            ga, gb = max(0.0, dm - 55.0), min(tot_m, dm + 55.0)
+            gr = ((_e_at(gb) - _e_at(ga)) / max(1.0, gb - ga)) * 100.0
+            by_safe = min(p_bot, py1 - S(5)) if min(x - px0, px1 - xe) < rad_w // 2 else p_bot
+            if yy < by_safe:
+                d.rectangle([x, yy, xe, by_safe], fill=slope_grade_color(gr, 1.0, bg_rgb=PARCHMENT_WELL))
+            crest_pts.append((xl if x == xl else (xr if xe == xr else x), yy))
+        if len(crest_pts) >= 2:
+            d.line(crest_pts, fill=ESPRESSO_INK, width=S(2.6), joint="curve")
+        d.rounded_rectangle([px0, py0, px1, py1], radius=rad_w, outline=(180, 166, 146, 255), width=S(1.6))
+
+        f_ep = load_apple_font("card_title", S(16), text=f"{e0_lbl} {e1_lbl}")
+        for is_end, lbl_e in ((False, e0_lbl), (True, e1_lbl)):
+            eb = d.textbbox((0, 0), lbl_e, font=f_ep)
+            ew, eh = (eb[2] - eb[0]) + S(18), S(24)
+            bx = (px1 - ew - S(10)) if is_end else (px0 + S(10))
+            by = py0 + S(7)
+            d.rounded_rectangle([bx, by, bx + ew, by + eh], radius=eh // 2, fill=ESPRESSO_INK)
+            d.text((bx + S(9), by + S(3)), lbl_e, font=f_ep, fill=(250, 246, 238, 255))
+
+    composite_supersampled(canvas, unit_im, pad_ss, (cx0, cy0), ss=1)
     return canvas

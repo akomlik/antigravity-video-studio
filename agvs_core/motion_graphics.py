@@ -875,9 +875,11 @@ def render_animated_climb_scroll_mov(
     studio_root: Path | None = None,
 ) -> Path:
     """Unified Edge-1040 ClimbPro / DescentPro HUD (.mov) — supports `layout='landscape'` (Style A) and `'portrait'` (Style B)."""
-    from agvs_core.athlete_zones import render_edge1040_climb_hud_frame
+    from agvs_core.athlete_zones import annotate_gpx_with_xert_mpa, render_edge1040_climb_hud_frame
 
     pts_all = gpx_points or []
+    if pts_all and "xert_mpa_w" not in pts_all[0]:
+        annotate_gpx_with_xert_mpa(pts_all, tp_w=float(ov["ftp_w"]) if ov.get("ftp_w") else None)
     s_idx = max(0, int(ov.get("start_idx", 0)))
     e_idx = min(len(pts_all) - 1, int(ov.get("end_idx", len(pts_all) - 1)))
     if e_idx - s_idx < 20:
@@ -898,6 +900,7 @@ def render_animated_climb_scroll_mov(
     spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
     spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
     hr_all = [float(p.get("hr") or 0.0) for p in sub]
+    mpa_all = [float(p.get("xert_mpa_w", 821.0)) for p in sub]
 
     ftp_w = float(ov["ftp_w"]) if ov.get("ftp_w") else None
     lthr_bpm = float(ov["lthr_bpm"]) if ov.get("lthr_bpm") else None
@@ -972,6 +975,7 @@ def render_animated_climb_scroll_mov(
         cur_w = _interp(pwr_3s, cur_s)
         cur_v = _interp(spd_sm, cur_s)
         cur_hr = _interp(hr_all, cur_s)
+        cur_mpa = _interp(mpa_all, cur_s)
         a_d, b_d = max(0.0, cur_d - 75.0), min(climb_len, cur_d + 75.0)
         cur_gr = ((_ele_at_dist(b_d) - _ele_at_dist(a_d)) / max(1.0, b_d - a_d)) * 100.0
         cur_gr = max(-25.0, min(30.0, cur_gr))
@@ -998,6 +1002,7 @@ def render_animated_climb_scroll_mov(
             position=pos,
             ftp_w=ftp_w,
             lthr_bpm=lthr_bpm,
+            cur_mpa_w=cur_mpa,
             vis=vis,
             ss=1,
         )

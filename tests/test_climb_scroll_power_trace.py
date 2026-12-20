@@ -73,17 +73,21 @@ def test_edge1040_portrait_and_athlete_zones(tmp_path: Path):
     from agvs_core.motion_graphics import render_animated_climb_scroll_mov, render_animated_course_map_mov
 
     parsed = sync_athlete_zones_from_markdown(
-        "**Threshold Power (TP / FTP):** 198 W | **Lower Threshold Power (LTP):** 151 W | LTHR: **134 bpm** | Cycling Max HR: **157 bpm**",
+        "**Threshold Power (TP / FTP):** 198 W | **Lower Threshold Power (LTP):** 151 W | **High Intensity Energy (HIE):** 19.0 kJ | **Peak Power (PP):** 821 W | LTHR: **134 bpm** | Cycling Max HR: **157 bpm**",
         save_cache=False,
     )
-    assert parsed["ftp_w"] == 198.0 and parsed["lthr_bpm"] == 134.0
-    assert power_zone_key(100, 198) == "Z1"
-    assert power_zone_key(151, 198) == "Z2"
-    assert power_zone_key(185, 198) == "Z4"
-    assert power_zone_key(233, 198) == "Z5b"
-    assert power_zone_key(290, 198) == "Z5c"
-    assert hr_zone_key(107, 134) == "Z1"
-    assert hr_zone_key(145, 134) == "Z5c"
+    assert parsed["ftp_w"] == 198.0 and parsed["ltp_w"] == 151.0 and parsed["hie_j"] == 19000.0 and parsed["pp_w"] == 821.0 and parsed["lthr_bpm"] == 134.0
+    assert power_zone_key(95, 198) == "grey"
+    assert power_zone_key(145, 198) == "blue"
+    assert power_zone_key(185, 198) == "green"
+    assert power_zone_key(220, 198, mpa_w=800) == "yellow"
+    assert power_zone_key(295, 198, mpa_w=770) == "orange"
+    assert power_zone_key(490, 198, mpa_w=740) == "red"
+    assert power_zone_key(745, 198, mpa_w=740) == "purple"
+    assert hr_zone_key(98, 134) == "grey"
+    assert hr_zone_key(128, 134) == "green"
+    assert hr_zone_key(150, 134) == "red"
+    assert hr_zone_key(158, 134) == "purple"
 
     im_l = render_edge1040_flat_hud_image(
         {"spd_mph": 16.4, "pwr_3s": 154, "hr": 122, "ele_ft": 510},
@@ -111,3 +115,14 @@ def test_edge1040_portrait_and_athlete_zones(tmp_path: Path):
         mov_m, gpx_points=pts, canvas_size=(640, 360), fps=10,
     )
     assert mov_m.exists() and mov_m.stat().st_size > 4096
+
+    from agvs_core.athlete_zones import compute_segment_summary_stats, render_lap_summary_card_image
+    st = compute_segment_summary_stats(pts, 0, 59)
+    im_sum = render_lap_summary_card_image(
+        title="ANDREAS HILL CLIMB",
+        subtitle="3-Way Junction -> Overlook",
+        lap_badge="LAP #6 · CLIMB SUMMARY",
+        stats=st,
+        canvas_size=(960, 540),
+    )
+    assert im_sum.size == (960, 540) and im_sum.getpixel((480, 270))[3] == 255

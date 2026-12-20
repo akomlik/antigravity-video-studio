@@ -3024,10 +3024,9 @@ def render_declarative_overlays(
     if raw_dir and raw_dir.exists() and cuts_spec and ((hud_mode or "auto").lower() != "off" or any_cut_hud_override):
         primary_gpx, _ = select_primary_ride_gpx(raw_dir)
         if primary_gpx:
+            from agvs_core.athlete_zones import annotate_gpx_with_xert_mpa
             auto_gpx_pts = get_gpx(primary_gpx.name)
-            for idx_gp, gp_pt in enumerate(auto_gpx_pts):
-                w3 = [float(auto_gpx_pts[k].get("pwr") or 0.0) for k in range(max(0, idx_gp - 2), idx_gp + 1)]
-                gp_pt["pwr_3s"] = sum(w3) / max(1, len(w3))
+            annotate_gpx_with_xert_mpa(auto_gpx_pts)
 
     expanded_items_en: list[dict] = []
     expanded_items_ru: list[dict] = []
@@ -3548,7 +3547,7 @@ def render_declarative_overlays(
 
         has_ru_text = (
             any(k.endswith("_ru") for k in ov.keys())
-            or kind == "corner_map"
+            or kind in ("corner_map", "lap_summary_card")
             or (kind == "polaroid_popin" and bool(ov.get("caption_ru")))
             or is_animated_mov
         )
@@ -3818,6 +3817,44 @@ def render_declarative_overlays(
                     else:
                         render_corner_map_widget(pts, t_idx, ov.get("scene_label", "Route Progress"), out_png_en, lang="en")
                         render_corner_map_widget(pts, t_idx, ov.get("scene_label_ru", "Маршрут"), out_png_ru, lang="ru")
+            elif kind == "lap_summary_card":
+                from agvs_core.athlete_zones import (
+                    annotate_gpx_with_xert_mpa,
+                    compute_segment_summary_stats,
+                    render_lap_summary_card_image,
+                )
+
+                pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
+                if pts and "xert_mpa_w" not in pts[0]:
+                    annotate_gpx_with_xert_mpa(pts)
+                st_stats = compute_segment_summary_stats(
+                    pts or [],
+                    int(ov.get("start_idx", 0)),
+                    int(ov.get("end_idx", max(1, len(pts or []) - 1))),
+                    overrides=ov.get("stats_override") if isinstance(ov.get("stats_override"), dict) else None,
+                )
+                sum_cv = (3840, 2160) if canvas_size[0] >= 1920 else canvas_size
+                im_s_en = render_lap_summary_card_image(
+                    title=str(ov.get("title", "SEGMENT SUMMARY")),
+                    subtitle=str(ov.get("subtitle", "")),
+                    lap_badge=str(ov.get("lap_badge", "LAP SUMMARY")),
+                    stats=st_stats,
+                    canvas_size=sum_cv,
+                    is_metric=False,
+                    ftp_w=float(ov["ftp_w"]) if ov.get("ftp_w") else None,
+                )
+                im_s_ru = render_lap_summary_card_image(
+                    title=str(ov.get("title_ru") or ov.get("title", "ИТОГИ СЕГМЕНТА")),
+                    subtitle=str(ov.get("subtitle_ru") or ov.get("subtitle", "")),
+                    lap_badge=str(ov.get("lap_badge_ru") or ov.get("lap_badge", "ИТОГИ СЕГМЕНТА")),
+                    stats=st_stats,
+                    canvas_size=sum_cv,
+                    is_metric=True,
+                    ftp_w=float(ov["ftp_w"]) if ov.get("ftp_w") else None,
+                )
+                out_png_en.parent.mkdir(parents=True, exist_ok=True)
+                im_s_en.save(out_png_en, "PNG", compress_level=1)
+                im_s_ru.save(out_png_ru, "PNG", compress_level=1)
             elif kind in ("animated_climb_profile", "animated_stat_gauge", "animated_lower_third", "animated_power_trace", "animated_climb_scroll", "animated_course_map") or (kind == "corner_map" and is_animated_mov):
                 from agvs_core.motion_graphics import (
                     render_animated_climb_profile_mov,
