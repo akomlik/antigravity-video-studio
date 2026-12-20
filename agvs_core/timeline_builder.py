@@ -3584,18 +3584,27 @@ def build_fcproj_document(
         spec_for_mk = json.loads((proj_dir / "timeline_spec.json").read_text(encoding="utf-8")) if (proj_dir / "timeline_spec.json").exists() else {}
     except Exception:
         spec_for_mk = {}
+    _VALID_MARKER_COLORS = {
+        "Violet", "Iris", "Caribbean", "Lavender", "Cerulean", "Forest", "Rose", "Mango",
+        "Purple", "Blue", "Teal", "Magenta", "Tan", "Green", "Brown", "Yellow",
+    }
+    _MARKER_COLOR_ALIASES = {"Cyan": "Cerulean", "Orange": "Mango", "Red": "Rose"}
     for mk in (spec_for_mk.get("review_markers") or []):
         if not isinstance(mk, dict):
             continue
         mk_t = max(0.0, float(mk.get("time_s", 0.0)))
         mk_d = max(0.0, float(mk.get("dur_s", 0.0)))
+        raw_col = str(mk.get("color") or "Green").strip()
+        eff_col = _MARKER_COLOR_ALIASES.get(raw_col, raw_col)
+        if eff_col not in _VALID_MARKER_COLORS:
+            eff_col = "Green"
         seq_markers.append({
             "id": next_id,
             "start": int(round(mk_t * 30)) * ticks_per_frame,
             "duration": int(round(mk_d * 30)) * ticks_per_frame,
             "name": str(mk.get(f"name_{edition}") or mk.get("name") or "Review"),
             "comment": str(mk.get(f"comment_{edition}") or mk.get("comment") or ""),
-            "color": str(mk.get("color") or "Green"),
+            "color": eff_col,
             "kind": "Comment",
             "author": "AGVS",
             "url": "",
