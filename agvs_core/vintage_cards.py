@@ -1506,8 +1506,15 @@ def render_character_callout_badge(
     name_w = nb[2] - nb[0]
     role_w = rb[2] - rb[0]
 
+    max_badge_w = 2180 if (position or "bottom_left").strip().lower() == "bottom_left" else 2900
+    name_pt = 84
+    while name_pt > 44 and name_w > (max_badge_w - 160):
+        name_pt -= 3
+        font_name = load_apple_font("card_title", name_pt, text=clean_name)
+        nb = d_measure.textbbox((0, 0), clean_name, font=font_name)
+        name_w = nb[2] - nb[0]
     role_lines = [clean_role]
-    card_w = max(2200, min(2900, max(name_w, role_w) + 160))
+    card_w = max(1280, min(max_badge_w, max(name_w, role_w) + 160))
     max_text_w = card_w - 160
 
     if role_w > max_text_w:
@@ -1602,7 +1609,8 @@ def render_flashback_memory_badge(
 
     pill_w = pb[2] - pb[0] + 44
     content_w = max(pill_w, tb[2] - tb[0], db[2] - db[0])
-    card_w = max(2200, min(2900, content_w + 160))
+    max_fb_w = 2180 if (position or "bottom_left").strip().lower() == "bottom_left" else 2900
+    card_w = max(1280, min(max_fb_w, content_w + 160))
     card_h = 310
 
     if position == "bottom_left":
@@ -1821,9 +1829,9 @@ def render_translation_subtitle_card(
     dummy = Image.new("RGBA", (100, 100))
     d_measure = ImageDraw.Draw(dummy)
 
-    max_card_w = int(round(3160 * sx))
-    min_card_w = int(round(2200 * sx))
-    max_text_w = max_card_w - int(round(200 * sx))
+    max_card_w = int(round(2200 * sx))
+    min_card_w = int(round(1260 * sx))
+    max_text_w = max_card_w - int(round(176 * sx))
 
     translation_font_pt = max(24, int(round(76 * sf)))
     spoken_font_pt = 0
@@ -1850,7 +1858,7 @@ def render_translation_subtitle_card(
         calc_h = max(int(round(200 * sy)), pad_top + len(trans_lines) * line_h + pad_bot)
         card_h = max(calc_h, card_height) if card_height else calc_h
 
-        x0 = (w - card_w) // 2
+        x0 = int(round(96 * sx))
         y0 = min(int(round(1750 * sy)), max(int(round(1380 * sy)), h - int(round(108 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 
@@ -1915,7 +1923,7 @@ def render_translation_subtitle_card(
         )
         card_h = max(calc_h, card_height) if card_height else calc_h
 
-        x0 = (w - card_w) // 2
+        x0 = int(round(96 * sx))
         y0 = min(int(round(1700 * sy)), max(int(round(1320 * sy)), h - int(round(104 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 

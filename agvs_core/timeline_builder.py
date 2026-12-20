@@ -2868,10 +2868,11 @@ def build_fcproj_document(
         if cnum in bd_by_cut:
             bd_cfg = bd_by_cut[cnum]
             if bd_cfg.get("duck_bgm", True):
+                eff_bd_dur = max(dur, float(bd_cfg.get("stem_dur", bd_cfg.get("dur", dur))))
                 stem_file_p = resolve_project_scratch_file(proj_dir, str(bd_cfg["stem_file"]))
                 if "duck_start_offset_s" in bd_cfg or "duck_end_offset_s" in bd_cfg or duration_lookup is not None or not stem_file_p.exists():
                     duck_off = max(0.0, float(bd_cfg.get("duck_start_offset_s", 0.0)))
-                    duck_end = min(dur, float(bd_cfg["duck_end_offset_s"])) if "duck_end_offset_s" in bd_cfg else dur
+                    duck_end = min(eff_bd_dur, float(bd_cfg["duck_end_offset_s"])) if "duck_end_offset_s" in bd_cfg else eff_bd_dur
                     if cut_start_s + duck_off < cut_start_s + duck_end:
                         dialog_speech_windows.append((cut_start_s + duck_off, cut_start_s + duck_end))
                 else:
@@ -2880,7 +2881,7 @@ def build_fcproj_document(
                             stem_file_p,
                             cut_start_s=cut_start_s,
                             stem_in_s=float(bd_cfg.get("stem_in", 0.0)),
-                            dur_s=dur,
+                            dur_s=eff_bd_dur,
                         )
                     )
 
@@ -3578,6 +3579,29 @@ def build_fcproj_document(
             "transitions": transitions or [],
         }
 
+    seq_markers: list[dict[str, Any]] = []
+    try:
+        spec_for_mk = json.loads((proj_dir / "timeline_spec.json").read_text(encoding="utf-8")) if (proj_dir / "timeline_spec.json").exists() else {}
+    except Exception:
+        spec_for_mk = {}
+    for mk in (spec_for_mk.get("review_markers") or []):
+        if not isinstance(mk, dict):
+            continue
+        mk_t = max(0.0, float(mk.get("time_s", 0.0)))
+        mk_d = max(0.0, float(mk.get("dur_s", 0.0)))
+        seq_markers.append({
+            "id": next_id,
+            "start": int(round(mk_t * 30)) * ticks_per_frame,
+            "duration": int(round(mk_d * 30)) * ticks_per_frame,
+            "name": str(mk.get(f"name_{edition}") or mk.get("name") or "Review"),
+            "comment": str(mk.get(f"comment_{edition}") or mk.get("comment") or ""),
+            "color": str(mk.get("color") or "Green"),
+            "kind": "Comment",
+            "author": "AGVS",
+            "url": "",
+        })
+        next_id += 1
+
     seq_obj = {
         "settings": {
             "width": seq_w,
@@ -3623,7 +3647,7 @@ def build_fcproj_document(
                 else []
             ),
         ],
-        "markers": [],
+        "markers": seq_markers,
         "mark_in": None,
         "mark_out": None,
         "work_area": None,

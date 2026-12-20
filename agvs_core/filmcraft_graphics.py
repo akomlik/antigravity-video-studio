@@ -379,15 +379,18 @@ def build_vector_badge_layers(
     clean_pill = _clean_text(pill_text)
     accent_rgba = resolve_accent_srgb(accent)
 
-    max_raw_card_w = 3240.0
-    pad_horiz = 216.0
+    pos_norm_early = (position or "bottom_left").strip().lower()
+    max_raw_card_w = 2180.0 if pos_norm_early == "bottom_left" else 3240.0
+    pad_horiz = 176.0 if pos_norm_early == "bottom_left" else 216.0
     max_single_line_w = max_raw_card_w - pad_horiz
 
-    title_px = 72.0
-    while title_px > 46.0 and _estimate_inter_text_width_px(clean_title, title_px, bold=True) > max_single_line_w:
+    title_px = 70.0
+    while title_px > 38.0 and _estimate_inter_text_width_px(clean_title, title_px, bold=True) > max_single_line_w:
         title_px -= 2.0
 
-    sub_px = 50.0 if len(clean_sub) <= 58 else 45.0
+    sub_px = 48.0 if len(clean_sub) <= 58 else 43.0
+    while sub_px > 34.0 and _estimate_inter_text_width_px(clean_sub, sub_px, bold=False) > max_single_line_w:
+        sub_px -= 1.5
     full_sub_w = _estimate_inter_text_width_px(clean_sub, sub_px, bold=False)
 
     est_title_w = _estimate_inter_text_width_px(clean_title, title_px, bold=True)
@@ -568,7 +571,7 @@ def build_vector_subtitle_layers(
 
     font_px = 56.0 if len(clean_trans) <= 72 else 50.0
     full_trans_w = _estimate_inter_text_width_px(clean_trans, font_px, bold=True)
-    raw_card_w = max(1420.0, min(3120.0, min(full_trans_w, 2940.0) + 180.0))
+    raw_card_w = max(1260.0, min(2200.0, min(full_trans_w, 2040.0) + 160.0))
     card_w = round(raw_card_w * sx, 1)
 
     raw_sub_box_w = max(420.0, raw_card_w - 116.0)
@@ -576,11 +579,11 @@ def build_vector_subtitle_layers(
     raw_card_h = (152.0 + (n_lines - 1) * 70.0) + (60.0 if clean_spoken else 0.0)
     card_h = round(raw_card_h * sy, 1)
 
-    cx = seq_w / 2.0
+    x0 = 96.0 * sx
+    cx = x0 + card_w / 2.0
     bottom_margin = 92.0 * sy
     y1 = seq_h - bottom_margin
     y0 = y1 - card_h
-    x0 = cx - card_w / 2.0
 
     layers: list[dict[str, Any]] = []
     uid = 1
