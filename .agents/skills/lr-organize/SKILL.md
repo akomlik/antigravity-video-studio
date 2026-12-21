@@ -42,6 +42,9 @@ This workflow uses a **Hybrid SQLite-Read + Live MCP-Write** architecture:
      - Deleting a `person` keyword in Lightroom Classic deletes its `AgLibraryKeywordFace` bounding-box links.
      - **If no nested duplicate exists yet:** A quick UI drag-and-drop of the root `person` tag onto its target parent folder in Lightroom Classic's **Keyword List** panel moves it into the hierarchy while preserving 100% of `AgLibraryFace` bounding boxes.
      - **If a nested duplicate already exists:** MCP `set_keywords` can safely add the canonical hierarchical path (`Family|<Name>`, `friends|<Name>`, etc.) to every photo carrying the flat Face tag without deleting the Face-linked node unless the user explicitly asks to remove it.
+   - **Pre-People Legacy Plain Keyword (`keywordType = None`) vs. `Person` (`keywordType = 'person'`) Split & Stack Sync (`docs/LIGHTROOM_CHEAT_SHEET.md`):**
+     - Archival scans imported before Lightroom People View often carry a plain keyword (`keywordType = None`) while newer face-tagged photos create a second `person`-type node with the same name (e.g. `165` plain `Nina Komlik` + `10` `person` `Nina Komlik`). When consolidating, always preserve the `person`-type node (keeping `AgLibraryKeywordFace` boxes intact); when only a plain keyword exists for a person, advise right-clicking it in **Keyword List -> "Convert Keyword Tags to Person Keywords"** (and scoping People View **`O`** to one folder/Smart Collection like `Institute-40` at a time).
+     - Also check `AgLibraryStackImage` pairs (`_AGVS_Stacked_Original` <-> `_AGVS_Restored`): propagate person keywords present on either stack member across all members of that stack via MCP `set_keywords(..., create_missing=False)` so restored `-NN.jpg` stack tops inherit 100% of person tags.
 
 ---
 

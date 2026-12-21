@@ -302,6 +302,17 @@ Whenever AGVS imports original `.HEIC` / RAW camera masters from `~/Movies/YEAR/
 
 ---
 
+## 6a-3. Lightroom Classic People / Face-Tagging Guide & 1-Page Cheat Sheet (`/lr-organize`)
+
+Full bookmarkable 1-page reference: [**`docs/LIGHTROOM_CHEAT_SHEET.md`**](./docs/LIGHTROOM_CHEAT_SHEET.md)
+
+Older archival scans imported before Adobe added **People View** often lack face boxes (`AgLibraryFace`) or use legacy plain keywords (`keywordType = None`) that split from newer `person`-type face tags:
+1. **Scope People View (`O`) to One Folder / Smart Collection:** Click a single folder (`1981`–`1985`) or Smart Collection (`Institute-40`) first, then press **`O`** so Lightroom clusters *only* that cohort under **Unnamed People** (Shift-click a cluster $\rightarrow$ confirm name once; press `Shift+O` in Loupe `E` to draw a manual face box on side profiles).
+2. **Convert Legacy Plain Name Keywords:** Right-click pre-People name tags in **Keyword List** $\rightarrow$ **"Convert Keyword Tags to Person Keywords"** (and enable **"Put New Person Keywords Inside This Keyword"** on your `People` container).
+3. **Merge Split Plain-vs-`Person` Duplicates & Sync `_AGVS_Restored` Stacks:** Run **`/lr-organize`** in chat to safely consolidate split plain + `person` keyword pairs without losing face bounding boxes, and ask Antigravity to batch-sync person tags across `Original ↔ _AGVS_Restored` photo stacks in seconds via the live `lightroom` MCP.
+
+---
+
 ## 6b. FilmCraft Version Gate (`>= v0.17.0`), CLI Auto-Sync & MCP Capability Diffing
 
 Because [`storytold/filmcraft`](https://github.com/storytold/filmcraft/releases) ships new releases every 48–72 hours via the **ArtCraft Launcher**, Studio v2 includes an automatic version gate and capability tracker ([`check_filmcraft_env.py`](./.agents/skills/build-timeline/scripts/check_filmcraft_env.py) + [`00_Archive_Indexes/filmcraft_capabilities.json`](./00_Archive_Indexes/filmcraft_capabilities.json)) wired directly into `ingest_and_sync_media.py` and `assemble_engine.py`:
