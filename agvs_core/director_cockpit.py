@@ -1,11 +1,28 @@
 """
-Self-Contained Side-Panel Multimedia Director Cockpit Generator (`agvs-cockpit`).
+Two-Stage Self-Contained Side-Panel Multimedia Director Cockpit (`agvs-cockpit`).
 
-Bundles clickable 18s stereo music candidate hooks, clickable high-res still/illustration/flashback
-previews (plus archival memory-dissolve clips), clickable 5s upright video+audio scene previews across
-the 3-Tier Thought-Line Matrix (`Short YT` / `Medium Compromise` / `Full Documentary`), and Stage 1
-settings pills (`Primary Language`, `Telemetry HUD`, `Publishing Mode`, `Flickr Privacy`) into ONE
-zero-server, CSP-safe self-contained HTML artifact (`< 8.5 MB`, `0` base64 bytes in LLM context).
+Eliminates 1990s-style multi-turn chat Q&A cards by splitting decisions along their natural dependency boundary:
+  - **Part 1 (`--stage creative`, Stage 0 / `/storyboard` -> `/build-timeline`):**
+      * Primary VO Language, Telemetry HUD Mode, and Review-Gate vs. Autopilot toggle
+      * 1-Click Stereo Music Candidate Audition Deck (`18s` scrubbable hooks)
+      * Side-by-Side Visual Archival & AI Treatment Comparison Groups (click to zoom/play actual
+        rendered examples — e.g. Original B&W vs. B&W->Color Memory Dissolve video vs. Colorized Still,
+        or Real Camera Frame vs. Warm Vintage Illustration Candidates vs. Skip)
+      * Curated Stills & Historical Flashbacks Gallery (`☑ Include` + Lightbox zoom)
+      * 3-Tier Click-to-Play Scene Matrix (`Short YT` / `Medium Compromise` / `Full Documentary`)
+        with `5s` upright video+audio previews and live Projected Movie Runtime.
+  - **Part 2 (`--stage publish`, Pre-Render & Multi-Platform Release Gate after timeline/QA build):**
+      * Live Editable YouTube Title (`<= 65` chars) with instant preview of Synced Strava Title (`<= 52` chars)
+        and Tight Antigravity Sidebar Chat Name (`YYYY-MM-DD <Short Hook>`)
+      * Side-by-Side Click-to-Zoom Composite Thumbnails (`EN` / `RU`) with `P0` Identity QA badge
+      * Orthogonal Per-Platform Publishing Columns (`YouTube EN`, `YouTube RU`, `Flickr`, and extensible
+        future platforms) where every platform column shares the exact same uniform controls:
+          1. `Publish?` (`☑ Enable / Skip`)
+          2. `Audio Track` (`en` / `ru` / `music_only`)
+          3. `Resolution` (`4k_uhd` / `1080p_hd` / `9x16_vertical`, with duration-aware file-size check)
+          4. `Visibility / Privacy` (`public` / `unlisted` / `private` / `unlisted_gear_lab` or Flickr `public` / `friends_family` / `family` / `private`)
+          5. `Flip-to-Public Policy` (`enqueue_84h_fifo` / `stagger_after_primary_18h` / `suspend_reserve` / `no_flip` / `na`)
+          6. `Queue Priority` (`normal` / `high_front` / `high` / `low`)
 """
 
 from __future__ import annotations
@@ -40,7 +57,7 @@ class TierOptionSpec(BaseModel):
 class CockpitMusicCandidate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
-    file: str = Field(description="Portable track path (03_Audio_Library/..., personal_music/..., or local path)")
+    file: str
     title: str
     artist: str = ""
     meta: str = ""
@@ -52,11 +69,36 @@ class CockpitMusicCandidate(BaseModel):
 class CockpitStillCandidate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
-    file: str = Field(description="Image or memory-dissolve video path relative to raw_dir, catalog_dir, or studio_root")
+    file: str
     title: str
     caption: str = ""
     kind: Literal["image", "video"] = "image"
     selected: bool = True
+
+
+class CockpitTreatmentOption(BaseModel):
+    """One clickable visual example inside an Archival / AI Treatment comparison group."""
+
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    label: str
+    desc: str = ""
+    file: Optional[str] = Field(default=None, description="Image or video path (None for a pure 'Skip cutaway' option)")
+    preview_start_s: float = Field(default=0.0, ge=0.0)
+    preview_dur_s: float = Field(default=5.0, ge=0.0, le=10.0)
+    kind: Literal["image", "video", "none"] = "image"
+
+
+class CockpitTreatmentGroup(BaseModel):
+    """Side-by-side visual audition group for an archival photo or AI illustration beat."""
+
+    model_config = ConfigDict(extra="ignore")
+    group_id: str
+    scene_ref: str = ""
+    title: str
+    prompt_note: str = ""
+    selected_option_id: str
+    options: list[CockpitTreatmentOption] = Field(default_factory=list)
 
 
 class CockpitSceneRow(BaseModel):
@@ -74,29 +116,133 @@ class CockpitSceneRow(BaseModel):
     default_tier: Literal["short", "medium", "full"] = "medium"
 
 
-class CockpitStageSettings(BaseModel):
+class CockpitCreativeSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
     primary_language: Literal["en", "ru", "none"] = "en"
-    publishing_mode: Literal["option_a", "en_only", "option_b", "lab_exercise"] = "option_a"
-    youtube_public_policy: Literal["enqueue_fifo", "suspend_reserve", "keep_unlisted", "keep_private"] = "enqueue_fifo"
-    youtube_queue_priority: Literal["normal", "high_front", "high", "low"] = "normal"
-    flickr_privacy: Literal["public", "friends_family", "family", "private", "skip"] = "public"
     hud_mode: Literal["auto", "always_on", "off"] = "auto"
-    archival_treatment: Literal["memory_dissolve", "living_parallax", "pure_stills"] = "memory_dissolve"
-    execution_flow: Literal["pause_for_filmcraft_review", "autopilot_end_to_end"] = "pause_for_filmcraft_review"
+    execution_flow: Literal["pause_for_part2_and_filmcraft", "autopilot_end_to_end"] = "pause_for_part2_and_filmcraft"
+
+
+class PlatformVisibilityOption(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    value: str
+    label: str
+
+
+class CockpitPlatformColumn(BaseModel):
+    """
+    Uniform orthogonal column for any publishing destination (`YouTube EN`, `YouTube RU`, `Flickr`,
+    and future `Instagram`, `Vimeo`, `Google Drive`, etc.).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+    platform_id: str
+    label: str
+    icon_badge: str = ""
+    enabled: bool = True
+    audio_track: Literal["en", "ru", "music_only"] = "en"
+    resolution: Literal["4k_uhd", "1080p_hd", "9x16_vertical"] = "4k_uhd"
+    max_size_mb: Optional[int] = Field(default=None, description="Platform upload size cap in MB (e.g. 980 for Flickr)")
+    visibility: str = "unlisted"
+    visibility_options: list[PlatformVisibilityOption] = Field(default_factory=list)
+    supports_flip_queue: bool = True
+    flip_policy: Literal["enqueue_84h_fifo", "stagger_after_primary_18h", "suspend_reserve", "no_flip", "na"] = "enqueue_84h_fifo"
+    next_open_slot_hint: str = ""
+    priority: Literal["normal", "high_front", "high", "low"] = "normal"
+
+
+class CockpitThumbnailPreview(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    label: str
+    file: str
+    qa_passed: bool = True
+    headline: str = ""
+
+
+class CockpitPackagingSpec(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    youtube_title_en: str = ""
+    youtube_title_ru: str = ""
+    timeline_duration_s: float = 0.0
+    qa_summary: str = ""
+    thumbnails: list[CockpitThumbnailPreview] = Field(default_factory=list)
+
+
+def default_platform_columns(next_en_slot: str = "", next_ru_slot: str = "") -> list[CockpitPlatformColumn]:
+    yt_vis = [
+        PlatformVisibilityOption(value="unlisted", label="Unlisted (Default staging)"),
+        PlatformVisibilityOption(value="public", label="Public (Immediate)"),
+        PlatformVisibilityOption(value="private", label="Private"),
+        PlatformVisibilityOption(value="unlisted_gear_lab", label="Unlisted · Gear Lab Playlist"),
+    ]
+    flickr_vis = [
+        PlatformVisibilityOption(value="public", label="Public"),
+        PlatformVisibilityOption(value="friends_family", label="Friends & Family"),
+        PlatformVisibilityOption(value="family", label="Family Only"),
+        PlatformVisibilityOption(value="private", label="Private (Only Me)"),
+    ]
+    return [
+        CockpitPlatformColumn(
+            platform_id="youtube_en",
+            label="YouTube (EN)",
+            icon_badge="YT · EN",
+            enabled=True,
+            audio_track="en",
+            resolution="4k_uhd",
+            visibility="unlisted",
+            visibility_options=yt_vis,
+            supports_flip_queue=True,
+            flip_policy="enqueue_84h_fifo",
+            next_open_slot_hint=next_en_slot,
+            priority="normal",
+        ),
+        CockpitPlatformColumn(
+            platform_id="youtube_ru",
+            label="YouTube (RU)",
+            icon_badge="YT · RU",
+            enabled=False,
+            audio_track="ru",
+            resolution="4k_uhd",
+            visibility="unlisted",
+            visibility_options=yt_vis,
+            supports_flip_queue=True,
+            flip_policy="stagger_after_primary_18h",
+            next_open_slot_hint=next_ru_slot,
+            priority="normal",
+        ),
+        CockpitPlatformColumn(
+            platform_id="flickr",
+            label="Flickr",
+            icon_badge="FLICKR",
+            enabled=True,
+            audio_track="ru",
+            resolution="1080p_hd",
+            max_size_mb=980,
+            visibility="public",
+            visibility_options=flickr_vis,
+            supports_flip_queue=False,
+            flip_policy="na",
+            priority="normal",
+        ),
+    ]
 
 
 class CockpitSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
+    stage: Literal["creative", "publish", "combined"] = "creative"
     project_name: str
     title: str
-    subtitle: str = "1-click audio audition, video clip preview, still/illustration lightbox & 3-tier scene matrix."
+    subtitle: str = ""
     controlling_idea: str = ""
     raw_dir: Optional[str] = None
-    settings: CockpitStageSettings = Field(default_factory=CockpitStageSettings)
+    settings: CockpitCreativeSettings = Field(default_factory=CockpitCreativeSettings)
     music_candidates: list[CockpitMusicCandidate] = Field(default_factory=list)
+    treatment_groups: list[CockpitTreatmentGroup] = Field(default_factory=list)
     stills: list[CockpitStillCandidate] = Field(default_factory=list)
     scenes: list[CockpitSceneRow] = Field(default_factory=list)
+    packaging: CockpitPackagingSpec = Field(default_factory=CockpitPackagingSpec)
+    platforms: list[CockpitPlatformColumn] = Field(default_factory=default_platform_columns)
 
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".tif", ".tiff"}
@@ -131,7 +277,7 @@ def _resolve_asset_path(
 
     search_roots = []
     if raw_dir:
-        search_roots.extend([raw_dir, raw_dir / "lr_curated", raw_dir / "archival"])
+        search_roots.extend([raw_dir, raw_dir / "lr_curated", raw_dir / "archival", raw_dir / ".proxies" / "ai_candidates"])
     search_roots.extend([spec_dir, get_studio_root()])
     for root in search_roots:
         p = (root / raw_val).resolve()
@@ -210,7 +356,7 @@ def _extract_scene_media(
             "-vf", f"{rot_vf}scale=426:240:force_original_aspect_ratio=decrease,pad=426:240:(ow-iw)/2:(oh-ih)/2,fps=20,format=yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", str(video_crf),
             "-c:a", "aac", "-b:a", "48k", "-ac", "1", "-ar", "32000",
-            "-movflags", "+faststart",
+            "-movflags", "+faststart", "-write_tmcd", "0",
             str(clip_out),
         ],
         check=True,
@@ -246,31 +392,39 @@ def _extract_music_hook(
     return item.id, _b64(out)
 
 
-def _extract_still_media(
+def _extract_visual_card_media(
     ffmpeg_bin: str,
     tmp_dir: Path,
-    item: CockpitStillCandidate,
+    item_id: str,
+    file_str: str,
+    kind: str,
     raw_dir: Optional[Path],
     spec_dir: Path,
+    start_s: float = 0.0,
+    dur_s: float = 5.0,
 ) -> tuple[str, str, str, str]:
-    src = _resolve_asset_path(item.file, raw_dir=raw_dir, spec_dir=spec_dir)
-    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in item.id)
-    thumb_out = tmp_dir / f"st_thumb_{safe_id}.jpg"
-    if item.kind == "video" or src.suffix.lower() in {".mp4", ".mov", ".m4v"}:
+    src = _resolve_asset_path(file_str, raw_dir=raw_dir, spec_dir=spec_dir)
+    safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in item_id)
+    thumb_out = tmp_dir / f"vc_thumb_{safe_id}.jpg"
+    is_vid_source = src.suffix.lower() in {".mp4", ".mov", ".m4v"}
+
+    if kind == "video" and is_vid_source:
+        ss_thumb = start_s + min(1.5, max(0.2, dur_s * 0.4))
         subprocess.run(
             [
                 ffmpeg_bin, "-y", "-loglevel", "error",
-                "-ss", "1.5", "-i", str(src), "-frames:v", "1",
+                "-ss", f"{ss_thumb:.2f}", "-i", str(src), "-frames:v", "1",
                 "-vf", "scale=360:202:force_original_aspect_ratio=increase,crop=360:202,format=yuvj420p",
                 "-q:v", "5", str(thumb_out),
             ],
             check=True,
         )
-        clip_out = tmp_dir / f"st_clip_{safe_id}.mp4"
+        clip_out = tmp_dir / f"vc_clip_{safe_id}.mp4"
         subprocess.run(
             [
                 ffmpeg_bin, "-y", "-loglevel", "error",
-                "-i", str(src), "-t", "5.0", "-dn",
+                "-ss", f"{start_s:.2f}", "-t", f"{max(1.0, dur_s):.2f}",
+                "-i", str(src), "-dn",
                 "-vf", "scale=512:288:force_original_aspect_ratio=decrease,pad=512:288:(ow-iw)/2:(oh-ih)/2,fps=24,format=yuv420p",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
                 "-an", "-movflags", "+faststart",
@@ -278,28 +432,30 @@ def _extract_still_media(
             ],
             check=True,
         )
-        return item.id, "video", _b64(thumb_out), _b64(clip_out)
+        return item_id, "video", _b64(thumb_out), _b64(clip_out)
 
+    # Image still OR single-frame extraction from a raw camera video clip (e.g. holding Fig Bar to lens at t=35s!)
+    ss_args = ["-ss", f"{start_s:.2f}"] if (is_vid_source and start_s > 0) else []
     subprocess.run(
         [
             ffmpeg_bin, "-y", "-loglevel", "error",
-            "-i", str(src), "-frames:v", "1",
+            *ss_args, "-i", str(src), "-frames:v", "1",
             "-vf", "scale=360:202:force_original_aspect_ratio=increase,crop=360:202,format=yuvj420p",
             "-q:v", "5", str(thumb_out),
         ],
         check=True,
     )
-    full_out = tmp_dir / f"st_full_{safe_id}.jpg"
+    full_out = tmp_dir / f"vc_full_{safe_id}.jpg"
     subprocess.run(
         [
             ffmpeg_bin, "-y", "-loglevel", "error",
-            "-i", str(src), "-frames:v", "1",
+            *ss_args, "-i", str(src), "-frames:v", "1",
             "-vf", "scale='min(960,iw)':-2,format=yuvj420p",
             "-q:v", "4", str(full_out),
         ],
         check=True,
     )
-    return item.id, "image", _b64(thumb_out), _b64(full_out)
+    return item_id, "image", _b64(thumb_out), _b64(full_out)
 
 
 _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
@@ -313,12 +469,12 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-3 sm:p-5 m-0">
   <div class="max-w-6xl mx-auto space-y-4 pb-10">
 
-    <!-- Top Cockpit Bar -->
+    <!-- Top Header -->
     <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
       <div class="flex flex-wrap items-start justify-between gap-4">
         <div class="space-y-1 min-w-0">
           <div class="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-[var(--muted-foreground)]">
-            <span>AGVS Multimedia Director Cockpit</span>
+            <span id="hdrStagePill" class="px-2 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-semibold text-[var(--primary)]"></span>
             <span>•</span>
             <span id="hdrProject"></span>
           </div>
@@ -327,123 +483,84 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <div class="flex flex-wrap items-center gap-3 shrink-0">
-          <div class="bg-[var(--background)] border border-[var(--border)] rounded-lg px-3.5 py-2 flex items-center gap-4">
+          <div id="runtimeBox" class="bg-[var(--background)] border border-[var(--border)] rounded-lg px-3.5 py-2 flex items-center gap-4">
             <div>
-              <div class="text-xs text-[var(--muted-foreground)]">Projected Runtime</div>
+              <div id="runtimeBoxLabel" class="text-xs text-[var(--muted-foreground)]">Projected Runtime</div>
               <div id="totalRuntime" class="text-xl font-bold font-mono tabular-nums text-[var(--primary)]">—</div>
             </div>
-            <div class="border-l border-[var(--border)] pl-3 text-xs font-mono space-y-0.5">
+            <div id="creativeCountsBox" class="border-l border-[var(--border)] pl-3 text-xs font-mono space-y-0.5">
               <div><span id="keptCount" class="font-semibold">0</span>/<span id="allCount">0</span> scenes</div>
               <div><span id="musicCount" class="font-semibold">0</span> songs • <span id="stillCount" class="font-semibold">0</span> stills</div>
             </div>
           </div>
-          <button onclick="copyRecipe()" class="px-3.5 py-2.5 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition">
-            Copy Unified Recipe for Chat
+          <button onclick="copyRecipe()" id="mainCopyBtn" class="px-3.5 py-2.5 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition">
+            Copy Recipe for Chat
           </button>
         </div>
       </div>
 
-      <!-- Complete Stage 1 + Stage 2 Production & Publishing Control Deck (Replaces All Sequential Q&A Dialogs) -->
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-3 border-t border-[var(--card-border)] text-xs">
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">1. Primary VO Language</span>
-          <select id="selLang" onchange="updateSettings('lang')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="en">English (Imperial mi/ft/mph)</option>
-            <option value="ru">Russian (Metric km/m/kmh)</option>
-            <option value="none">No Voice-Over (Music + Ambience)</option>
-          </select>
-        </label>
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">2. Edition Mode (YT + Flickr)</span>
-          <select id="selPub" onchange="updateSettings('pub')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="option_a">Option A: 4K YT EN + 1080p Flickr RU</option>
-            <option value="en_only">English Only: 4K YT EN (Skip Flickr)</option>
-            <option value="option_b">Option B: Dual 4K YT EN+RU (Skip Flickr)</option>
-            <option value="lab_exercise">Lab Exercise: Unlisted Gear Lab Playlist</option>
-          </select>
-        </label>
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">3. YouTube Public Flip Policy</span>
-          <select id="selYtPolicy" onchange="updateSettings('yt_policy')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="enqueue_fifo">Auto-Flip Public in 84h Daytime Queue</option>
-            <option value="suspend_reserve">Suspend in Dry-Spell Reserve Vault</option>
-            <option value="keep_unlisted">Keep Permanently Unlisted (No Public Flip)</option>
-            <option value="keep_private">Keep Private</option>
-          </select>
-        </label>
-        <label class="space-y-1" id="wrapYtPrio">
-          <span class="text-[var(--muted-foreground)] font-medium block">4. YouTube Queue Priority</span>
-          <select id="selYtPrio" onchange="updateSettings('yt_prio')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="normal">Normal Priority (Standard FIFO)</option>
-            <option value="high_front">High Priority — Jump to Front!</option>
-            <option value="high">High Priority (Ahead of Normal/Low)</option>
-            <option value="low">Low Priority (Backlog Lane)</option>
-          </select>
-        </label>
-        <label class="space-y-1" id="wrapFlickr">
-          <span class="text-[var(--muted-foreground)] font-medium block">5. Flickr Viewing Privacy</span>
-          <select id="selFlickr" onchange="updateSettings('flickr')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="public">Public on Flickr</option>
-            <option value="friends_family">Friends &amp; Family Only</option>
-            <option value="family">Family Only</option>
-            <option value="private">Private (Only Me)</option>
-            <option value="skip">Skip Flickr Upload</option>
-          </select>
-        </label>
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">6. Telemetry HUD Mode</span>
-          <select id="selHud" onchange="updateSettings('hud')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="auto">Auto (&gt;2 mph + ClimbPro / Xert Graph)</option>
-            <option value="always_on">Always ON</option>
-            <option value="off">OFF (Clean Cinema Screen)</option>
-          </select>
-        </label>
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">7. Archival &amp; AI Treatment</span>
-          <select id="selArchival" onchange="updateSettings('archival')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="memory_dissolve">Doc + B&amp;W -&gt; Color Memory Dissolve</option>
-            <option value="living_parallax">2.5D Living Parallax on Scans</option>
-            <option value="pure_stills">Pure Stills Only (No AI Dissolve)</option>
-          </select>
-        </label>
-        <label class="space-y-1">
-          <span class="text-[var(--muted-foreground)] font-medium block">8. Build &amp; Publish Execution</span>
-          <select id="selFlow" onchange="updateSettings('flow')" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-            <option value="pause_for_filmcraft_review">Pause at FilmCraft Review Before Render</option>
-            <option value="autopilot_end_to_end">Autopilot: Build -&gt; QA -&gt; Render -&gt; Publish</option>
-          </select>
-        </label>
-      </div>
-
-      <!-- Filter Tabs + 1-Click Master Cut Presets -->
-      <div class="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--card-border)]">
-        <div class="flex items-center gap-1.5 overflow-x-auto">
-          <button onclick="setTab('all')" id="tab-all" class="px-3 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">All Sections</button>
-          <button onclick="setTab('music')" id="tab-music" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Music</button>
-          <button onclick="setTab('stills')" id="tab-stills" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Stills &amp; Illustrations</button>
-          <button onclick="setTab('scenes')" id="tab-scenes" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Scene Matrix</button>
+      <!-- PART 1 CREATIVE BAR (Only shown in creative / combined stage) -->
+      <div id="creativeTopControls" class="space-y-3 hidden">
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2.5 border-t border-[var(--card-border)] text-xs">
+          <label class="space-y-1">
+            <span class="text-[var(--muted-foreground)] font-medium block">Primary Editing / VO Language</span>
+            <select id="selLang" onchange="updateCreativeSettings()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+              <option value="en">English (Imperial mi / ft / mph)</option>
+              <option value="ru">Russian (Metric km / m / km/h)</option>
+              <option value="none">No Voice-Over (Music + Live Ambience)</option>
+            </select>
+          </label>
+          <label class="space-y-1">
+            <span class="text-[var(--muted-foreground)] font-medium block">Telemetry HUD Mode</span>
+            <select id="selHud" onchange="updateCreativeSettings()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+              <option value="auto">Auto (&gt;2 mph + ClimbPro / 20s Xert Graph)</option>
+              <option value="always_on">Always ON</option>
+              <option value="off">OFF (Clean Cinema Screen)</option>
+            </select>
+          </label>
+          <label class="space-y-1">
+            <span class="text-[var(--muted-foreground)] font-medium block">Next Gate After Timeline Build &amp; QA</span>
+            <select id="selFlow" onchange="updateCreativeSettings()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+              <option value="pause_for_part2_and_filmcraft">Pause for FilmCraft Review + Part 2 Publishing Cockpit</option>
+              <option value="autopilot_end_to_end">1-Shot Autopilot (Configure Publishing Matrix Now)</option>
+            </select>
+          </label>
         </div>
 
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="text-xs text-[var(--muted-foreground)] mr-1">Scene Cut Preset:</span>
-          <button onclick="applyPreset('short')" id="btn-short" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
-            ⚡ Short YT (<span id="sum-short" class="font-mono"></span>)
-          </button>
-          <button onclick="applyPreset('medium')" id="btn-medium" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
-            ⭐ Medium (<span id="sum-medium" class="font-mono"></span>)
-          </button>
-          <button onclick="applyPreset('full')" id="btn-full" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
-            🎬 Full Doc (<span id="sum-full" class="font-mono"></span>)
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--card-border)]">
+          <div class="flex items-center gap-1.5 overflow-x-auto">
+            <button onclick="setTab('all')" id="tab-all" class="px-3 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">All Creative</button>
+            <button onclick="setTab('music')" id="tab-music" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Music</button>
+            <button onclick="setTab('treatments')" id="tab-treatments" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">AI &amp; Archival Examples</button>
+            <button onclick="setTab('stills')" id="tab-stills" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Stills</button>
+            <button onclick="setTab('scenes')" id="tab-scenes" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Scene Matrix</button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-xs text-[var(--muted-foreground)] mr-1">1-Click Cut Preset:</span>
+            <button onclick="applyPreset('short')" id="btn-short" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
+              ⚡ Short YT (<span id="sum-short" class="font-mono"></span>)
+            </button>
+            <button onclick="applyPreset('medium')" id="btn-medium" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
+              ⭐ Medium (<span id="sum-medium" class="font-mono"></span>)
+            </button>
+            <button onclick="applyPreset('full')" id="btn-full" class="px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)]">
+              🎬 Full Doc (<span id="sum-full" class="font-mono"></span>)
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- SECTION 1: MUSIC CANDIDATES -->
-    <div id="sec-music" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+    <!-- =================================================================== -->
+    <!-- PART 1 SECTIONS: MUSIC, VISUAL AI EXAMPLES, STILLS & 3-TIER SCENES  -->
+    <!-- =================================================================== -->
+
+    <!-- 1. MUSIC AUDITION DECK -->
+    <div id="sec-music" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 hidden">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-semibold">1. Music Candidates — Click ▶ to Play Hook &amp; Click Bar to Scrub</h2>
+          <h2 class="text-sm font-semibold">Music Candidates — Click ▶ to Play Hook &amp; Click Bar to Scrub</h2>
           <p class="text-xs text-[var(--muted-foreground)]">Instant stereo preview. Check one or more tracks for the movie score.</p>
         </div>
         <button onclick="stopAllAudio()" id="stopAudioBtn" class="hidden px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] text-[var(--error)]">⏹ Stop Audio</button>
@@ -452,25 +569,33 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       <div id="musicGrid" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
     </div>
 
-    <!-- SECTION 2: STILLS, ILLUSTRATIONS & FLASHBACKS -->
-    <div id="sec-stills" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3">
+    <!-- 2. SIDE-BY-SIDE ARCHIVAL & AI VISUAL TREATMENT EXAMPLES -->
+    <div id="sec-treatments" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4 hidden">
       <div>
-        <h2 class="text-sm font-semibold">2. Stills, AI Illustrations &amp; Archival Flashbacks — Click Any Card to Inspect / Play</h2>
-        <p class="text-xs text-[var(--muted-foreground)]">Inspect curated photos, flashbacks, and Warm Vintage illustrations (uncheck any card you want excluded or regenerated).</p>
+        <h2 class="text-sm font-semibold">Archival &amp; AI Visual Treatment Auditions — Compare Side-by-Side Examples</h2>
+        <p class="text-xs text-[var(--muted-foreground)]">Click any thumbnail to watch/zoom the actual rendered treatment, and select the radio button for the version that looks best.</p>
+      </div>
+      <div id="treatmentsContainer" class="space-y-4"></div>
+    </div>
+
+    <!-- 3. STILLS & FLASHBACKS GALLERY -->
+    <div id="sec-stills" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 hidden">
+      <div>
+        <h2 class="text-sm font-semibold">Curated Stills &amp; Historical Flashbacks — Click Any Card to Zoom</h2>
+        <p class="text-xs text-[var(--muted-foreground)]">Check the photos to weave into the film (selected Rover/iPhone stills also stage in Lightroom Classic).</p>
       </div>
       <div id="stillsGrid" class="grid grid-cols-2 sm:grid-cols-4 gap-3"></div>
     </div>
 
-    <!-- SECTION 3: 3-TIER SCENE MATRIX -->
-    <div id="sec-scenes" class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden">
+    <!-- 4. 3-TIER SCENE MATRIX -->
+    <div id="sec-scenes" class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden hidden">
       <div class="p-4 border-b border-[var(--card-border)] flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-semibold">3. Complete 3-Tier Scene &amp; Thought-Line Matrix (Click Any Thumbnail ▶ to Watch &amp; Hear Clip)</h2>
-          <p class="text-xs text-[var(--muted-foreground)]">Check/uncheck any row or click any Short / Medium / Full box to mix custom scene lengths.</p>
+          <h2 class="text-sm font-semibold">Complete 3-Tier Scene &amp; Thought-Line Matrix (Click Any Thumbnail ▶ to Play Clip)</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Check/uncheck any row or click any Short / Medium / Full cell to build a custom cut.</p>
         </div>
         <span id="activeModeTag" class="text-xs font-mono text-[var(--muted-foreground)]"></span>
       </div>
-
       <div class="overflow-x-auto">
         <table class="w-full text-left border-collapse text-xs">
           <thead>
@@ -500,10 +625,62 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
 
+    <!-- =================================================================== -->
+    <!-- PART 2 SECTIONS: PACKAGING, THUMBNAILS & ORTHOGONAL PLATFORM MATRIX -->
+    <!-- =================================================================== -->
+
+    <!-- 5. PACKAGING, LIVE TITLE SYNC & COMPOSITE THUMBNAILS -->
+    <div id="sec-packaging" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4 hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold">Title, 4-Surface Sync Preview &amp; Composite Thumbnails</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Edit the primary title once — Strava ride name, tight Antigravity chat sidebar name, and Finder <code class="text-[var(--code-foreground)]">.webloc</code> stay synchronized automatically.</p>
+        </div>
+        <span id="qaBadge" class="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-[var(--background)] border border-[var(--border)] text-[var(--success)] hidden"></span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+        <div class="space-y-1.5">
+          <div class="flex justify-between">
+            <span class="font-medium text-[var(--muted-foreground)]">YouTube Primary Title (EN, &le; 65 chars)</span>
+            <span id="ytTitleLen" class="font-mono">0 / 65</span>
+          </div>
+          <input id="inpYtTitleEn" type="text" oninput="updatePackaging()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
+          <div class="pt-1 space-y-1 font-mono text-xs text-[var(--muted-foreground)]">
+            <div>🧡 Strava Name (&le;52): <span id="prevStravaTitle" class="text-[var(--foreground)]"></span></div>
+            <div>💬 Chat Sidebar (&le;36): <span id="prevChatTitle" class="text-[var(--primary)] font-semibold"></span></div>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="flex justify-between">
+            <span class="font-medium text-[var(--muted-foreground)]">Russian Localized Title (RU, Flickr / YT RU)</span>
+            <span id="ruTitleLen" class="font-mono">0 / 65</span>
+          </div>
+          <input id="inpYtTitleRu" type="text" oninput="updatePackaging()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
+          <div id="thumbsRow" class="grid grid-cols-2 gap-2.5 pt-1"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6. ORTHOGONAL MULTI-PLATFORM PUBLISHING MATRIX (COLUMNS = PLATFORMS) -->
+    <div id="sec-platforms" class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden hidden">
+      <div class="p-4 border-b border-[var(--card-border)]">
+        <h2 class="text-sm font-semibold">Multi-Platform Publishing Matrix — Independent Per-Platform Columns</h2>
+        <p class="text-xs text-[var(--muted-foreground)]">No rigid "Option A / B" bundles — enable any combination of platforms and pick Visibility, Resolution, Public-Flip Policy, and Queue Priority independently per column.</p>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead id="platHead"></thead>
+          <tbody id="platBody" class="divide-y divide-[var(--card-border)]"></tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- UNIFIED RECIPE -->
     <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
       <div class="flex items-center justify-between">
-        <span class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Unified Director Recipe (Paste into Chat When Ready)</span>
+        <span id="recipeHeaderLabel" class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Director Recipe (Paste into Chat When Ready)</span>
         <span id="copyToast" class="text-xs font-semibold text-[var(--success)] hidden">Copied to clipboard!</span>
       </div>
       <pre id="recipePreview" class="text-xs font-mono text-[var(--code-foreground)] bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap"></pre>
@@ -519,8 +696,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           <div id="modalTitle" class="text-sm font-semibold truncate"></div>
         </div>
         <div class="flex items-center gap-2 shrink-0">
-          <button onclick="stepModal(-1)" class="px-2.5 py-1 rounded border border-[var(--border)] text-xs font-mono hover:border-[var(--primary)]">◀ Prev</button>
-          <button onclick="stepModal(1)" class="px-2.5 py-1 rounded border border-[var(--border)] text-xs font-mono hover:border-[var(--primary)]">Next ▶</button>
+          <button id="modalPrevBtn" onclick="stepModal(-1)" class="px-2.5 py-1 rounded border border-[var(--border)] text-xs font-mono hover:border-[var(--primary)]">◀ Prev</button>
+          <button id="modalNextBtn" onclick="stepModal(1)" class="px-2.5 py-1 rounded border border-[var(--border)] text-xs font-mono hover:border-[var(--primary)]">Next ▶</button>
           <button onclick="closeModal()" class="px-2.5 py-1 rounded border border-[var(--border)] text-xs font-semibold hover:border-[var(--error)]">✕ Close</button>
         </div>
       </div>
@@ -530,10 +707,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
       <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[var(--card)] border-t border-[var(--card-border)]">
         <div id="modalSubtitle" class="text-xs text-[var(--muted-foreground)] flex-1 min-w-[180px]"></div>
-        <label class="flex items-center gap-2 text-xs font-semibold cursor-pointer select-none">
-          <input id="modalKeepCheck" type="checkbox" onchange="toggleFromModal()" class="w-4 h-4 accent-[var(--primary)]" />
-          <span id="modalKeepLabel">Keep</span>
-        </label>
+        <button id="modalSelectBtn" onclick="selectFromModal()" class="px-3 py-1.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]"></button>
       </div>
     </div>
   </div>
@@ -542,103 +716,117 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     const SPEC = /*__SPEC_JSON__*/ {};
     const MEDIA_PACK = /*__MEDIA_PACK__*/ { thumbs: {}, clips: {}, music: {}, stills: {} };
 
+    const STAGE = SPEC.stage || "creative"; // 'creative' | 'publish' | 'combined'
     const MUSIC_CANDIDATES = SPEC.music_candidates || [];
+    const TREATMENT_GROUPS = SPEC.treatment_groups || [];
     const STILL_ITEMS = SPEC.stills || [];
     const SCENES = SPEC.scenes || [];
+    const PLATFORMS = SPEC.platforms || [];
+    const PACKAGING = Object.assign({ youtube_title_en: "", youtube_title_ru: "", timeline_duration_s: 0, qa_summary: "", thumbnails: [] }, SPEC.packaging || {});
     const settings = Object.assign({
       primary_language: "en",
-      publishing_mode: "option_a",
-      youtube_public_policy: "enqueue_fifo",
-      youtube_queue_priority: "normal",
-      flickr_privacy: "public",
       hud_mode: "auto",
-      archival_treatment: "memory_dissolve",
-      execution_flow: "pause_for_filmcraft_review"
+      execution_flow: "pause_for_part2_and_filmcraft"
     }, SPEC.settings || {});
 
+    const stageLabels = {
+      creative: "Cockpit Part 1 of 2 · Story, Scenes & Creative Audition",
+      publish: "Cockpit Part 2 of 2 · Packaging, Thumbnails & Platform Release Matrix",
+      combined: "Unified AGVS Cockpit · Part 1 Creative + Part 2 Publishing"
+    };
+    document.getElementById("hdrStagePill").textContent = stageLabels[STAGE] || stageLabels.creative;
     document.getElementById("hdrProject").textContent = SPEC.project_name || "";
     document.getElementById("hdrTitle").textContent = SPEC.title || SPEC.project_name || "";
     document.getElementById("hdrSubtitle").textContent = SPEC.controlling_idea
       ? `Controlling Idea: ${SPEC.controlling_idea}`
       : (SPEC.subtitle || "");
-    document.getElementById("selLang").value = settings.primary_language;
-    document.getElementById("selPub").value = settings.publishing_mode;
-    document.getElementById("selYtPolicy").value = settings.youtube_public_policy;
-    document.getElementById("selYtPrio").value = settings.youtube_queue_priority;
-    document.getElementById("selFlickr").value = settings.flickr_privacy;
-    document.getElementById("selHud").value = settings.hud_mode;
-    document.getElementById("selArchival").value = settings.archival_treatment;
-    document.getElementById("selFlow").value = settings.execution_flow;
-    document.getElementById("tab-music").textContent = `Music (${MUSIC_CANDIDATES.length})`;
-    document.getElementById("tab-stills").textContent = `Stills & Illustrations (${STILL_ITEMS.length})`;
-    document.getElementById("tab-scenes").textContent = `Scene Matrix (${SCENES.length})`;
+
+    const showCreative = (STAGE === "creative" || STAGE === "combined");
+    const showPublish = (STAGE === "publish" || STAGE === "combined");
+
+    document.getElementById("creativeTopControls").classList.toggle("hidden", !showCreative);
+    document.getElementById("creativeCountsBox").classList.toggle("hidden", !showCreative);
+    document.getElementById("mainCopyBtn").textContent = STAGE === "creative"
+      ? "Copy Part 1 Creative Recipe"
+      : STAGE === "publish"
+        ? "Copy Part 2 Render & Publish Recipe"
+        : "Copy Unified Recipe for Chat";
+
+    if (showCreative) {
+      document.getElementById("selLang").value = settings.primary_language;
+      document.getElementById("selHud").value = settings.hud_mode;
+      document.getElementById("selFlow").value = settings.execution_flow;
+      document.getElementById("tab-music").textContent = `Music (${MUSIC_CANDIDATES.length})`;
+      document.getElementById("tab-treatments").textContent = `AI & Archival (${TREATMENT_GROUPS.length})`;
+      document.getElementById("tab-stills").textContent = `Stills (${STILL_ITEMS.length})`;
+      document.getElementById("tab-scenes").textContent = `Scene Matrix (${SCENES.length})`;
+      if (TREATMENT_GROUPS.length === 0) document.getElementById("tab-treatments").classList.add("hidden");
+    }
 
     const sceneState = SCENES.map(sc => {
       const dt = sc.default_tier || "medium";
-      return { enabled: (sc[dt] && sc[dt].s > 0), tier: dt };
+      return { enabled: Boolean(sc[dt] && sc[dt].s > 0), tier: dt };
     });
     let currentPresetName = "Medium · Recommended";
+    let currentTab = "all";
     let playingMusicId = null;
-    let modalContext = null;
+    let modalContext = null; // { group: 'scenes'|'stills'|'treatment'|'thumbs', gIdx?: number, index: number }
 
     function fmtTime(sec) {
-      if (sec <= 0) return "0s";
-      const m = Math.floor(sec / 60);
-      const s = sec % 60;
+      const n = Math.round(sec || 0);
+      if (n <= 0) return "0s";
+      const m = Math.floor(n / 60);
+      const s = n % 60;
       return m > 0 ? `${m}m ${String(s).padStart(2, "0")}s` : `${s}s`;
     }
 
-    function syncControlDependencies(changedField) {
-      const pub = document.getElementById("selPub").value;
-      const flickrEl = document.getElementById("selFlickr");
-      const ytPolEl = document.getElementById("selYtPolicy");
-      const ytPrioEl = document.getElementById("selYtPrio");
-
-      if (changedField === "pub") {
-        if (pub === "en_only" || pub === "option_b" || pub === "lab_exercise") {
-          flickrEl.value = "skip";
-        } else if (pub === "option_a" && flickrEl.value === "skip") {
-          flickrEl.value = "public";
-        }
-        if (pub === "lab_exercise") {
-          ytPolEl.value = "keep_unlisted";
-        }
+    function activeMovieDurationSec() {
+      if (SCENES.length > 0) {
+        return SCENES.reduce((acc, sc, i) => acc + (sceneState[i].enabled ? sc[sceneState[i].tier].s : 0), 0);
       }
-      const noFlickr = (pub === "en_only" || pub === "option_b" || pub === "lab_exercise");
-      flickrEl.disabled = noFlickr;
-      document.getElementById("wrapFlickr").classList.toggle("opacity-55", noFlickr);
-
-      const pol = ytPolEl.value;
-      const noQueue = (pol === "keep_unlisted" || pol === "keep_private");
-      ytPrioEl.disabled = noQueue;
-      document.getElementById("wrapYtPrio").classList.toggle("opacity-55", noQueue);
+      return PACKAGING.timeline_duration_s || 0;
     }
 
-    function updateSettings(changedField) {
-      syncControlDependencies(changedField || "");
+    function estimateFileSizeMb(durSec, resKey) {
+      if (!durSec || durSec <= 0) return 0;
+      // Calibrated on AGVS VideoToolbox exports: 4K ~ 23.5 Mbps (~2.94 MB/s); 1080p Flickr adaptive capped <= 930 MB (~0.96 MB/s on 14m)
+      if (resKey === "4k_uhd") return Math.round(durSec * 2.85);
+      if (resKey === "9x16_vertical") return Math.round(durSec * 1.35);
+      return Math.min(925, Math.round(durSec * 0.98));
+    }
+
+    function updateCreativeSettings() {
       settings.primary_language = document.getElementById("selLang").value;
-      settings.publishing_mode = document.getElementById("selPub").value;
-      settings.youtube_public_policy = document.getElementById("selYtPolicy").value;
-      settings.youtube_queue_priority = document.getElementById("selYtPrio").value;
-      settings.flickr_privacy = document.getElementById("selFlickr").value;
       settings.hud_mode = document.getElementById("selHud").value;
-      settings.archival_treatment = document.getElementById("selArchival").value;
       settings.execution_flow = document.getElementById("selFlow").value;
+      applyVisibilityRules();
       updateSummaryAndRecipe();
     }
 
     function setTab(tab) {
-      ["all", "music", "stills", "scenes"].forEach(t => {
+      currentTab = tab;
+      ["all", "music", "treatments", "stills", "scenes"].forEach(t => {
         const btn = document.getElementById("tab-" + t);
+        if (!btn) return;
         btn.className = t === tab
           ? "px-3 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
           : "px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]";
       });
-      document.getElementById("sec-music").classList.toggle("hidden", (tab !== "all" && tab !== "music") || MUSIC_CANDIDATES.length === 0);
-      document.getElementById("sec-stills").classList.toggle("hidden", (tab !== "all" && tab !== "stills") || STILL_ITEMS.length === 0);
-      document.getElementById("sec-scenes").classList.toggle("hidden", tab !== "all" && tab !== "scenes");
+      applyVisibilityRules();
     }
 
+    function applyVisibilityRules() {
+      document.getElementById("sec-music").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "music") || MUSIC_CANDIDATES.length === 0);
+      document.getElementById("sec-treatments").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "treatments") || TREATMENT_GROUPS.length === 0);
+      document.getElementById("sec-stills").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "stills") || STILL_ITEMS.length === 0);
+      document.getElementById("sec-scenes").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "scenes") || SCENES.length === 0);
+
+      const wantAutopilotPlatforms = showCreative && settings.execution_flow === "autopilot_end_to_end";
+      document.getElementById("sec-packaging").classList.toggle("hidden", !showPublish);
+      document.getElementById("sec-platforms").classList.toggle("hidden", !(showPublish || wantAutopilotPlatforms) || PLATFORMS.length === 0);
+    }
+
+    // --- Audio Player ---
     const audioEl = document.getElementById("globalAudio");
     audioEl.addEventListener("timeupdate", () => {
       if (!playingMusicId || !audioEl.duration) return;
@@ -652,7 +840,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     function stopAllAudio() {
       audioEl.pause();
       playingMusicId = null;
-      document.getElementById("stopAudioBtn").classList.add("hidden");
+      const sb = document.getElementById("stopAudioBtn");
+      if (sb) sb.classList.add("hidden");
       renderMusic();
     }
 
@@ -682,9 +871,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function renderMusic() {
-      const sec = document.getElementById("sec-music");
-      if (MUSIC_CANDIDATES.length === 0) { sec.classList.add("hidden"); return; }
       const grid = document.getElementById("musicGrid");
+      if (!grid) return;
       grid.innerHTML = "";
       MUSIC_CANDIDATES.forEach((m, idx) => {
         const isPlaying = playingMusicId === m.id;
@@ -720,6 +908,65 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
+    // --- Side-by-Side Visual Archival & AI Treatment Examples ---
+    function pickTreatmentOption(gIdx, optId) {
+      TREATMENT_GROUPS[gIdx].selected_option_id = optId;
+      renderTreatments();
+      updateSummaryAndRecipe();
+    }
+
+    function renderTreatments() {
+      const wrap = document.getElementById("treatmentsContainer");
+      if (!wrap) return;
+      wrap.innerHTML = "";
+      TREATMENT_GROUPS.forEach((grp, gIdx) => {
+        const box = document.createElement("div");
+        box.className = "rounded-lg border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5";
+        const colsHtml = grp.options.map((opt, oIdx) => {
+          const isSel = grp.selected_option_id === opt.id;
+          const thumbB64 = MEDIA_PACK.thumbs[opt.id] || MEDIA_PACK.stills[opt.id] || "";
+          const hasMedia = opt.kind !== "none" && (thumbB64 || MEDIA_PACK.clips[opt.id]);
+          const borderCls = isSel
+            ? "border-[var(--primary)] ring-1 ring-[var(--primary)] bg-[var(--card)]"
+            : "border-[var(--border)] bg-[var(--card)] opacity-80 hover:opacity-100";
+          return `
+            <div class="rounded-lg border ${borderCls} overflow-hidden flex flex-col justify-between transition">
+              ${hasMedia ? `
+              <div onclick="openModal('treatment', ${oIdx}, ${gIdx})" class="relative aspect-video bg-black cursor-pointer group overflow-hidden">
+                ${thumbB64 ? `<img src="data:image/jpeg;base64,${thumbB64}" alt="${opt.label}" class="w-full h-full object-cover group-hover:scale-105 transition" />` : ""}
+                <span class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-xs font-mono">
+                  ${opt.kind === "video" ? "▶ Play Example" : "🔍 Zoom Example"}
+                </span>
+              </div>` : `
+              <div onclick="pickTreatmentOption(${gIdx}, '${opt.id}')" class="aspect-video bg-[var(--sidebar)] flex items-center justify-center text-xs font-mono text-[var(--muted-foreground)] cursor-pointer px-3 text-center">
+                No Cutaway Overlay (Keep Road Video)
+              </div>`}
+              <label onclick="pickTreatmentOption(${gIdx}, '${opt.id}')" class="p-2.5 space-y-1 cursor-pointer block">
+                <div class="flex items-center gap-2">
+                  <input type="radio" name="tg_${grp.group_id}" ${isSel ? "checked" : ""} class="accent-[var(--primary)]" />
+                  <span class="text-xs font-semibold ${isSel ? "text-[var(--primary)]" : ""}">${opt.label}</span>
+                </div>
+                <div class="text-xs text-[var(--muted-foreground)] leading-snug pl-5">${opt.desc}</div>
+              </label>
+            </div>
+          `;
+        }).join("");
+
+        box.innerHTML = `
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <div>
+              <span class="text-xs font-mono font-bold text-[var(--primary)] mr-1.5">${grp.scene_ref || grp.group_id}</span>
+              <span class="text-xs font-semibold">${grp.title}</span>
+            </div>
+            ${grp.prompt_note ? `<span class="text-xs text-[var(--muted-foreground)]">${grp.prompt_note}</span>` : ""}
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">${colsHtml}</div>
+        `;
+        wrap.appendChild(box);
+      });
+    }
+
+    // --- Stills Gallery ---
     function toggleSelectStill(idx, ev) {
       if (ev) ev.stopPropagation();
       STILL_ITEMS[idx].selected = !STILL_ITEMS[idx].selected;
@@ -728,9 +975,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function renderStills() {
-      const sec = document.getElementById("sec-stills");
-      if (STILL_ITEMS.length === 0) { sec.classList.add("hidden"); return; }
       const grid = document.getElementById("stillsGrid");
+      if (!grid) return;
       grid.innerHTML = "";
       STILL_ITEMS.forEach((st, idx) => {
         const thumbB64 = MEDIA_PACK.thumbs[st.id] || MEDIA_PACK.stills[st.id] || "";
@@ -758,11 +1004,232 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
-    function openModal(group, index) {
+    // --- Part 2 Packaging & Orthogonal Platform Columns ---
+    function deriveStravaTitle(ytTitle) {
+      let s = (ytTitle || "").replace(/\\s*\\|\\s*[^|]+$/, "").trim();
+      if (s.length > 52) s = s.slice(0, 52).replace(/\\s+\\S*$/, "").trim();
+      return s || "—";
+    }
+
+    function deriveTightChatTitle(projName, ytTitle) {
+      const m = (projName || "").match(/^(20\\d{2}-\\d{2}-\\d{2})/);
+      const dt = m ? m[1] : "2026-12-21";
+      let s = (ytTitle || "").replace(/\\s*\\|\\s*[^|]+$/, "").trim();
+      if (s.length > 36) {
+        let cut = "";
+        [", ", " & ", ": ", " - "].forEach(sep => {
+          const idx = s.lastIndexOf(sep, 36);
+          if (idx >= 12 && idx > cut.length) cut = s.slice(0, idx);
+        });
+        s = cut || s.slice(0, 36).replace(/\\s+\\S*$/, "");
+      }
+      return `${dt} ${s}`.trim();
+    }
+
+    function initPackaging() {
+      const enInp = document.getElementById("inpYtTitleEn");
+      const ruInp = document.getElementById("inpYtTitleRu");
+      if (enInp) enInp.value = PACKAGING.youtube_title_en || SPEC.title || "";
+      if (ruInp) ruInp.value = PACKAGING.youtube_title_ru || "";
+      if (PACKAGING.qa_summary) {
+        const qb = document.getElementById("qaBadge");
+        qb.textContent = PACKAGING.qa_summary;
+        qb.classList.remove("hidden");
+      }
+      const tr = document.getElementById("thumbsRow");
+      if (tr) {
+        tr.innerHTML = "";
+        (PACKAGING.thumbnails || []).forEach((th, idx) => {
+          const b64 = MEDIA_PACK.thumbs[th.id] || MEDIA_PACK.stills[th.id] || "";
+          const div = document.createElement("div");
+          div.onclick = () => openModal("thumbs", idx);
+          div.className = "rounded-lg border border-[var(--border)] overflow-hidden cursor-pointer bg-black relative group aspect-video";
+          div.innerHTML = `
+            ${b64 ? `<img src="data:image/jpeg;base64,${b64}" alt="${th.label}" class="w-full h-full object-cover group-hover:scale-105 transition" />` : ""}
+            <span class="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-xs font-mono">${th.label}</span>
+            <span class="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/75 text-white text-xs font-mono">${th.qa_passed ? "P0 QA ✅ • 🔍" : "🔍 Zoom"}</span>
+          `;
+          tr.appendChild(div);
+        });
+      }
+      updatePackaging();
+    }
+
+    function updatePackaging() {
+      const enVal = (document.getElementById("inpYtTitleEn")?.value || "").trim();
+      const ruVal = (document.getElementById("inpYtTitleRu")?.value || "").trim();
+      PACKAGING.youtube_title_en = enVal;
+      PACKAGING.youtube_title_ru = ruVal;
+      const enLenEl = document.getElementById("ytTitleLen");
+      const ruLenEl = document.getElementById("ruTitleLen");
+      if (enLenEl) {
+        enLenEl.textContent = `${enVal.length} / 65`;
+        enLenEl.className = `font-mono ${enVal.length > 65 ? "text-[var(--error)] font-bold" : "text-[var(--muted-foreground)]"}`;
+      }
+      if (ruLenEl) {
+        ruLenEl.textContent = `${ruVal.length} / 65`;
+        ruLenEl.className = `font-mono ${ruVal.length > 65 ? "text-[var(--error)] font-bold" : "text-[var(--muted-foreground)]"}`;
+      }
+      const stEl = document.getElementById("prevStravaTitle");
+      const chEl = document.getElementById("prevChatTitle");
+      if (stEl) stEl.textContent = deriveStravaTitle(enVal);
+      if (chEl) chEl.textContent = deriveTightChatTitle(SPEC.project_name, enVal);
+      updateSummaryAndRecipe();
+    }
+
+    function updatePlatformField(pIdx, field, val) {
+      PLATFORMS[pIdx][field] = val;
+      if (field === "visibility") {
+        if (val === "public" || val === "unlisted_gear_lab") {
+          PLATFORMS[pIdx].flip_policy = "no_flip";
+        } else if (PLATFORMS[pIdx].supports_flip_queue && PLATFORMS[pIdx].flip_policy === "no_flip" && val === "unlisted") {
+          PLATFORMS[pIdx].flip_policy = PLATFORMS[pIdx].platform_id.endsWith("_ru") ? "stagger_after_primary_18h" : "enqueue_84h_fifo";
+        }
+      }
+      renderPlatforms();
+      updateSummaryAndRecipe();
+    }
+
+    function renderPlatforms() {
+      const thead = document.getElementById("platHead");
+      const tbody = document.getElementById("platBody");
+      if (!thead || !tbody || PLATFORMS.length === 0) return;
+
+      const durSec = activeMovieDurationSec();
+
+      thead.innerHTML = `
+        <tr class="border-b border-[var(--border)] bg-[var(--sidebar)]">
+          <th class="py-3 px-4 w-44 text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Platform Setting</th>
+          ${PLATFORMS.map((p, idx) => `
+            <th class="py-3 px-4 min-w-[210px] border-l border-[var(--card-border)] ${p.enabled ? "" : "opacity-55"}">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <span class="px-1.5 py-0.5 rounded bg-[var(--background)] border border-[var(--border)] font-mono text-xs mr-1">${p.icon_badge || p.platform_id}</span>
+                  <span class="font-semibold text-xs text-[var(--foreground)]">${p.label}</span>
+                </div>
+                <label class="flex items-center gap-1.5 text-xs font-semibold cursor-pointer">
+                  <input type="checkbox" ${p.enabled ? "checked" : ""} onchange="updatePlatformField(${idx}, 'enabled', this.checked)" class="w-4 h-4 accent-[var(--primary)]" />
+                  <span>${p.enabled ? "Publish" : "Skip"}</span>
+                </label>
+              </div>
+            </th>
+          `).join("")}
+        </tr>
+      `;
+
+      const rowDefs = [
+        {
+          label: "Audio Edition",
+          sub: "Voice-over / mix track",
+          cell: (p, idx) => `
+            <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'audio_track', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+              <option value="en" ${p.audio_track === "en" ? "selected" : ""}>English VO (Imperial)</option>
+              <option value="ru" ${p.audio_track === "ru" ? "selected" : ""}>Russian VO (Metric)</option>
+              <option value="music_only" ${p.audio_track === "music_only" ? "selected" : ""}>Music + Live Audio Only</option>
+            </select>
+          `
+        },
+        {
+          label: "Resolution & Size",
+          sub: "Estimated from timeline length",
+          cell: (p, idx) => {
+            const estMb = estimateFileSizeMb(durSec, p.resolution);
+            const overCap = p.max_size_mb && estMb > p.max_size_mb;
+            const sizeHint = durSec > 0
+              ? (overCap
+                  ? `<div class="text-xs font-mono text-[var(--warning)] mt-1">⚠️ ~${estMb} MB &gt; ${p.max_size_mb} MB cap (pick 1080p)</div>`
+                  : `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">Est. ~${estMb} MB${p.max_size_mb ? " (fits <" + p.max_size_mb + " MB)" : ""}</div>`)
+              : "";
+            return `
+              <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'resolution', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+                <option value="4k_uhd" ${p.resolution === "4k_uhd" ? "selected" : ""}>4K UHD (3840×2160)</option>
+                <option value="1080p_hd" ${p.resolution === "1080p_hd" ? "selected" : ""}>1080p HD (1920×1080)</option>
+                <option value="9x16_vertical" ${p.resolution === "9x16_vertical" ? "selected" : ""}>9:16 Vertical (1080×1920)</option>
+              </select>
+              ${sizeHint}
+            `;
+          }
+        },
+        {
+          label: "Visibility / Privacy",
+          sub: "Initial privacy on upload",
+          cell: (p, idx) => {
+            const opts = (p.visibility_options && p.visibility_options.length)
+              ? p.visibility_options
+              : [{ value: "public", label: "Public" }, { value: "unlisted", label: "Unlisted" }, { value: "private", label: "Private" }];
+            return `
+              <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'visibility', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+                ${opts.map(o => `<option value="${o.value}" ${p.visibility === o.value ? "selected" : ""}>${o.label}</option>`).join("")}
+              </select>
+            `;
+          }
+        },
+        {
+          label: "Flip-to-Public Policy",
+          sub: "Automated 84h release pacing",
+          cell: (p, idx) => {
+            if (!p.supports_flip_queue) {
+              return `<div class="text-xs font-mono text-[var(--muted-foreground)] py-1.5">Set directly at upload (N/A)</div>`;
+            }
+            const alreadyPub = (p.visibility === "public" || p.visibility === "unlisted_gear_lab");
+            const slotNote = (!alreadyPub && p.flip_policy === "enqueue_84h_fifo" && p.next_open_slot_hint)
+              ? `<div class="text-xs font-mono text-[var(--primary)] mt-1">Next slot: ${p.next_open_slot_hint}</div>`
+              : (!alreadyPub && p.flip_policy === "suspend_reserve")
+                ? `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">Auto-flips when newer shoots clear</div>`
+                : "";
+            return `
+              <select ${(!p.enabled || alreadyPub) ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'flip_policy', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+                <option value="enqueue_84h_fifo" ${p.flip_policy === "enqueue_84h_fifo" ? "selected" : ""}>Auto-Flip in 84h Daytime Queue</option>
+                <option value="stagger_after_primary_18h" ${p.flip_policy === "stagger_after_primary_18h" ? "selected" : ""}>Auto-Flip +18h After Primary EN</option>
+                <option value="suspend_reserve" ${p.flip_policy === "suspend_reserve" ? "selected" : ""}>Suspend in Dry-Spell Reserve Vault</option>
+                <option value="no_flip" ${p.flip_policy === "no_flip" ? "selected" : ""}>No Flip (Stay ${p.visibility})</option>
+              </select>
+              ${slotNote}
+            `;
+          }
+        },
+        {
+          label: "Queue Priority",
+          sub: "Overtake normal/low items",
+          cell: (p, idx) => {
+            if (!p.supports_flip_queue) {
+              return `<div class="text-xs font-mono text-[var(--muted-foreground)] py-1.5">—</div>`;
+            }
+            const usesQueue = p.enabled && p.visibility !== "public" && p.visibility !== "unlisted_gear_lab" && p.flip_policy !== "no_flip" && p.flip_policy !== "na";
+            return `
+              <select ${!usesQueue ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'priority', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs ${usesQueue ? "" : "opacity-50"}">
+                <option value="normal" ${p.priority === "normal" ? "selected" : ""}>Normal (Standard FIFO)</option>
+                <option value="high_front" ${p.priority === "high_front" ? "selected" : ""}>High — Jump to Front!</option>
+                <option value="high" ${p.priority === "high" ? "selected" : ""}>High (Ahead of Normal/Low)</option>
+                <option value="low" ${p.priority === "low" ? "selected" : ""}>Low (Backlog Lane)</option>
+              </select>
+            `;
+          }
+        }
+      ];
+
+      tbody.innerHTML = rowDefs.map(rd => `
+        <tr>
+          <td class="py-3 px-4 align-top bg-[var(--sidebar)]">
+            <div class="font-semibold text-xs">${rd.label}</div>
+            <div class="text-xs text-[var(--muted-foreground)]">${rd.sub}</div>
+          </td>
+          ${PLATFORMS.map((p, idx) => `
+            <td class="py-3 px-4 align-top border-l border-[var(--card-border)] ${p.enabled ? "" : "opacity-45"}">
+              ${rd.cell(p, idx)}
+            </td>
+          `).join("")}
+        </tr>
+      `).join("");
+    }
+
+    // --- Modal Viewer ---
+    function openModal(group, index, gIdx) {
       stopAllAudio();
-      modalContext = { group, index };
+      modalContext = { group, index, gIdx: gIdx || 0 };
       const vid = document.getElementById("modalVideo");
       const img = document.getElementById("modalImage");
+      const selBtn = document.getElementById("modalSelectBtn");
       vid.pause();
       vid.removeAttribute("src");
       vid.classList.add("hidden");
@@ -774,8 +1241,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById("modalBadge").textContent = `${sc.id} • ${sc.refs || ""}`;
         document.getElementById("modalTitle").textContent = sc.title;
         document.getElementById("modalSubtitle").textContent = `Active (${st.tier}): ${sc[st.tier].desc}`;
-        document.getElementById("modalKeepCheck").checked = st.enabled && sc[st.tier].s > 0;
-        document.getElementById("modalKeepLabel").textContent = "Keep Scene in Timeline";
+        const isKept = st.enabled && sc[st.tier].s > 0;
+        selBtn.textContent = isKept ? "✓ Kept in Timeline (Click to Drop)" : "+ Keep Scene in Timeline";
         if (MEDIA_PACK.clips[sc.id]) {
           vid.src = "data:video/mp4;base64," + MEDIA_PACK.clips[sc.id];
           vid.classList.remove("hidden");
@@ -784,19 +1251,44 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           img.src = "data:image/jpeg;base64," + MEDIA_PACK.thumbs[sc.id];
           img.classList.remove("hidden");
         }
+      } else if (group === "treatment") {
+        const grp = TREATMENT_GROUPS[gIdx];
+        const opt = grp.options[index];
+        const isPicked = grp.selected_option_id === opt.id;
+        document.getElementById("modalBadge").textContent = `${grp.scene_ref || grp.group_id} • Visual Comparison`;
+        document.getElementById("modalTitle").textContent = `${grp.title} — ${opt.label}`;
+        document.getElementById("modalSubtitle").textContent = opt.desc;
+        selBtn.textContent = isPicked ? "✓ Selected Visual Option" : "Choose This Visual Option";
+        if (opt.kind === "video" && MEDIA_PACK.clips[opt.id]) {
+          vid.src = "data:video/mp4;base64," + MEDIA_PACK.clips[opt.id];
+          vid.classList.remove("hidden");
+          vid.play().catch(() => {});
+        } else if (MEDIA_PACK.stills[opt.id] || MEDIA_PACK.thumbs[opt.id]) {
+          img.src = "data:image/jpeg;base64," + (MEDIA_PACK.stills[opt.id] || MEDIA_PACK.thumbs[opt.id]);
+          img.classList.remove("hidden");
+        }
+      } else if (group === "thumbs") {
+        const th = PACKAGING.thumbnails[index];
+        document.getElementById("modalBadge").textContent = `Composite Thumbnail • ${th.qa_passed ? "P0 Identity QA Passed ✅" : "Draft"}`;
+        document.getElementById("modalTitle").textContent = th.label;
+        document.getElementById("modalSubtitle").textContent = th.headline ? `Headline: ${th.headline}` : th.file;
+        selBtn.textContent = "Close Preview";
+        if (MEDIA_PACK.stills[th.id] || MEDIA_PACK.thumbs[th.id]) {
+          img.src = "data:image/jpeg;base64," + (MEDIA_PACK.stills[th.id] || MEDIA_PACK.thumbs[th.id]);
+          img.classList.remove("hidden");
+        }
       } else {
         const item = STILL_ITEMS[index];
-        document.getElementById("modalBadge").textContent = item.kind === "video" ? "Archival Video" : "Still / Illustration";
+        document.getElementById("modalBadge").textContent = item.kind === "video" ? "Archival Video" : "Curated Still / Flashback";
         document.getElementById("modalTitle").textContent = item.title;
         document.getElementById("modalSubtitle").textContent = item.caption || item.file;
-        document.getElementById("modalKeepCheck").checked = item.selected;
-        document.getElementById("modalKeepLabel").textContent = "Include in Movie";
+        selBtn.textContent = item.selected ? "✓ Included (Click to Exclude)" : "+ Include in Movie";
         if (item.kind === "video" && MEDIA_PACK.clips[item.id]) {
           vid.src = "data:video/mp4;base64," + MEDIA_PACK.clips[item.id];
           vid.classList.remove("hidden");
           vid.play().catch(() => {});
-        } else if (MEDIA_PACK.stills[item.id]) {
-          img.src = "data:image/jpeg;base64," + MEDIA_PACK.stills[item.id];
+        } else if (MEDIA_PACK.stills[item.id] || MEDIA_PACK.thumbs[item.id]) {
+          img.src = "data:image/jpeg;base64," + (MEDIA_PACK.stills[item.id] || MEDIA_PACK.thumbs[item.id]);
           img.classList.remove("hidden");
         }
       }
@@ -805,17 +1297,37 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 
     function stepModal(delta) {
       if (!modalContext) return;
-      const len = modalContext.group === "scenes" ? SCENES.length : STILL_ITEMS.length;
-      openModal(modalContext.group, (modalContext.index + delta + len) % len);
+      const g = modalContext.group;
+      if (g === "treatment") {
+        const opts = TREATMENT_GROUPS[modalContext.gIdx].options.filter(o => o.kind !== "none");
+        if (!opts.length) return;
+        const allOpts = TREATMENT_GROUPS[modalContext.gIdx].options;
+        const nextIdx = (modalContext.index + delta + allOpts.length) % allOpts.length;
+        openModal("treatment", nextIdx, modalContext.gIdx);
+        return;
+      }
+      const list = g === "scenes" ? SCENES : g === "thumbs" ? PACKAGING.thumbnails : STILL_ITEMS;
+      if (!list.length) return;
+      openModal(g, (modalContext.index + delta + list.length) % list.length);
     }
 
-    function toggleFromModal() {
+    function selectFromModal() {
       if (!modalContext) return;
-      if (modalContext.group === "scenes") toggleRow(modalContext.index);
-      else {
-        STILL_ITEMS[modalContext.index].selected = document.getElementById("modalKeepCheck").checked;
+      const g = modalContext.group;
+      if (g === "scenes") {
+        toggleRow(modalContext.index);
+        openModal("scenes", modalContext.index);
+      } else if (g === "treatment") {
+        const grp = TREATMENT_GROUPS[modalContext.gIdx];
+        pickTreatmentOption(modalContext.gIdx, grp.options[modalContext.index].id);
+        openModal("treatment", modalContext.index, modalContext.gIdx);
+      } else if (g === "stills") {
+        STILL_ITEMS[modalContext.index].selected = !STILL_ITEMS[modalContext.index].selected;
         renderStills();
         updateSummaryAndRecipe();
+        openModal("stills", modalContext.index);
+      } else {
+        closeModal();
       }
     }
 
@@ -834,6 +1346,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       if (e.key === "ArrowLeft") stepModal(-1);
     });
 
+    // --- 3-Tier Scene Matrix ---
     function tierSum(k) { return SCENES.reduce((a, sc) => a + (sc[k] ? sc[k].s : 0), 0); }
 
     function applyPreset(k) {
@@ -843,6 +1356,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       });
       currentPresetName = k === "short" ? "Short · YT Performance" : k === "medium" ? "Medium · Recommended" : "Full Set · Documentary";
       renderScenes();
+      renderPlatforms();
       updateSummaryAndRecipe();
     }
 
@@ -856,6 +1370,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       }
       currentPresetName = "Custom Mix";
       renderScenes();
+      renderPlatforms();
       updateSummaryAndRecipe();
     }
 
@@ -864,11 +1379,13 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       sceneState[i].enabled = SCENES[i][k].s > 0;
       currentPresetName = "Custom Mix";
       renderScenes();
+      renderPlatforms();
       updateSummaryAndRecipe();
     }
 
     function renderScenes() {
       const tbody = document.getElementById("sceneRows");
+      if (!tbody) return;
       tbody.innerHTML = "";
       SCENES.forEach((sc, idx) => {
         const st = sceneState[idx];
@@ -930,60 +1447,79 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function updateSummaryAndRecipe() {
-      const sShort = tierSum("short"), sMed = tierSum("medium"), sFull = tierSum("full");
-      document.getElementById("sum-short").textContent = fmtTime(sShort);
-      document.getElementById("sum-medium").textContent = fmtTime(sMed);
-      document.getElementById("sum-full").textContent = fmtTime(sFull);
-      document.getElementById("footShort").textContent = fmtTime(sShort);
-      document.getElementById("footMed").textContent = fmtTime(sMed);
-      document.getElementById("footFull").textContent = fmtTime(sFull);
+      const durSec = activeMovieDurationSec();
+      document.getElementById("runtimeBoxLabel").textContent = STAGE === "publish" ? "Built Timeline Length" : "Projected Runtime";
+      document.getElementById("totalRuntime").textContent = fmtTime(durSec);
 
-      let activeSec = 0, keptScenes = 0;
-      SCENES.forEach((sc, i) => {
-        const sec = sceneState[i].enabled ? sc[sceneState[i].tier].s : 0;
-        if (sec > 0) keptScenes++;
-        activeSec += sec;
-      });
+      const lines = [`project: "${SPEC.project_name}"`, `cockpit_stage: "${STAGE}"`];
 
-      const keptMusic = MUSIC_CANDIDATES.filter(m => m.selected);
-      const keptStills = STILL_ITEMS.filter(s => s.selected);
-      const skippedStills = STILL_ITEMS.filter(s => !s.selected);
+      if (showCreative) {
+        const sShort = tierSum("short"), sMed = tierSum("medium"), sFull = tierSum("full");
+        document.getElementById("sum-short").textContent = fmtTime(sShort);
+        document.getElementById("sum-medium").textContent = fmtTime(sMed);
+        document.getElementById("sum-full").textContent = fmtTime(sFull);
+        document.getElementById("footShort").textContent = fmtTime(sShort);
+        document.getElementById("footMed").textContent = fmtTime(sMed);
+        document.getElementById("footFull").textContent = fmtTime(sFull);
+        document.getElementById("footActive").textContent = fmtTime(durSec);
 
-      document.getElementById("totalRuntime").textContent = fmtTime(activeSec);
-      document.getElementById("footActive").textContent = fmtTime(activeSec);
-      document.getElementById("keptCount").textContent = keptScenes;
-      document.getElementById("allCount").textContent = SCENES.length;
-      document.getElementById("footKept").textContent = `${keptScenes}/${SCENES.length}`;
-      document.getElementById("musicCount").textContent = keptMusic.length;
-      document.getElementById("stillCount").textContent = keptStills.length;
-      document.getElementById("activeModeTag").textContent = `Mode: ${currentPresetName}`;
+        let keptScenes = 0;
+        SCENES.forEach((sc, i) => { if (sceneState[i].enabled && sc[sceneState[i].tier].s > 0) keptScenes++; });
+        const keptMusic = MUSIC_CANDIDATES.filter(m => m.selected);
+        const keptStills = STILL_ITEMS.filter(s => s.selected);
+        const skippedStills = STILL_ITEMS.filter(s => !s.selected);
 
-      ["short", "medium", "full"].forEach(k => {
-        const b = document.getElementById("btn-" + k);
-        const matches = SCENES.length > 0 && SCENES.every((sc, i) => {
-          const wantOn = sc[k].s > 0;
-          return sceneState[i].enabled === wantOn && (!wantOn || sceneState[i].tier === k);
+        document.getElementById("keptCount").textContent = keptScenes;
+        document.getElementById("allCount").textContent = SCENES.length;
+        document.getElementById("footKept").textContent = `${keptScenes}/${SCENES.length}`;
+        document.getElementById("musicCount").textContent = keptMusic.length;
+        document.getElementById("stillCount").textContent = keptStills.length;
+        document.getElementById("activeModeTag").textContent = `Mode: ${currentPresetName}`;
+
+        ["short", "medium", "full"].forEach(k => {
+          const b = document.getElementById("btn-" + k);
+          const matches = SCENES.length > 0 && SCENES.every((sc, i) => {
+            const wantOn = sc[k].s > 0;
+            return sceneState[i].enabled === wantOn && (!wantOn || sceneState[i].tier === k);
+          });
+          b.className = matches
+            ? "px-2.5 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
+            : "px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] hover:border-[var(--primary)]";
         });
-        b.className = matches
-          ? "px-2.5 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]"
-          : "px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] hover:border-[var(--primary)]";
-      });
 
-      const keptTokens = SCENES.map((sc, i) => {
-        const sec = sceneState[i].enabled ? sc[sceneState[i].tier].s : 0;
-        return sec > 0 ? `${sc.id}:${sceneState[i].tier}(${sec}s)` : null;
-      }).filter(Boolean);
-      const droppedTokens = SCENES.filter((sc, i) => !(sceneState[i].enabled && sc[sceneState[i].tier].s > 0)).map(sc => sc.id);
+        lines.push(`creative_settings: { lang: "${settings.primary_language}", hud: "${settings.hud_mode}", next_gate: "${settings.execution_flow}" }`);
+        lines.push(`cut_tier: "${currentPresetName}"  # Projected Runtime: ${fmtTime(durSec)} (${Math.round(durSec)}s)`);
+        lines.push(`selected_music (${keptMusic.length}): ${keptMusic.map(m => m.file).join(" | ") || "none"}`);
+        if (TREATMENT_GROUPS.length > 0) {
+          lines.push(`visual_treatments: { ${TREATMENT_GROUPS.map(g => `${g.group_id}: "${g.selected_option_id}"`).join(", ")} }`);
+        }
+        lines.push(`selected_stills (${keptStills.length}/${STILL_ITEMS.length}): ${keptStills.map(s => s.id).join(", ") || "none"}${skippedStills.length ? `  [excluded: ${skippedStills.map(s => s.id).join(", ")}]` : ""}`);
+        const keptTokens = SCENES.map((sc, i) => (sceneState[i].enabled && sc[sceneState[i].tier].s > 0) ? `${sc.id}:${sceneState[i].tier}(${sc[sceneState[i].tier].s}s)` : null).filter(Boolean);
+        const droppedTokens = SCENES.filter((sc, i) => !(sceneState[i].enabled && sc[sceneState[i].tier].s > 0)).map(sc => sc.id);
+        lines.push(`kept_scenes (${keptTokens.length}): ${keptTokens.join(", ")}`);
+        lines.push(`dropped_scenes (${droppedTokens.length}): ${droppedTokens.join(", ") || "none"}`);
+      }
 
-      document.getElementById("recipePreview").textContent =
-        `project: "${SPEC.project_name}"\n` +
-        `settings: { lang: "${settings.primary_language}", pub: "${settings.publishing_mode}", yt_public: "${settings.youtube_public_policy}", yt_priority: "${settings.youtube_queue_priority}", flickr: "${settings.flickr_privacy}", hud: "${settings.hud_mode}", archival: "${settings.archival_treatment}", flow: "${settings.execution_flow}" }\n` +
-        `cut_tier: "${currentPresetName}"  # Projected Runtime: ${fmtTime(activeSec)} (${activeSec}s)\n` +
-        `selected_music (${keptMusic.length}): ${keptMusic.map(m => m.file).join(" | ") || "none"}\n` +
-        `selected_stills (${keptStills.length}/${STILL_ITEMS.length}): ${keptStills.map(s => s.id).join(", ") || "none"}` +
-        (skippedStills.length ? `  [excluded: ${skippedStills.map(s => s.id).join(", ")}]` : "") + `\n` +
-        `kept_scenes (${keptTokens.length}): ${keptTokens.join(", ")}\n` +
-        `dropped_scenes (${droppedTokens.length}): ${droppedTokens.join(", ") || "none"}`;
+      const includePlatformMatrix = showPublish || (showCreative && settings.execution_flow === "autopilot_end_to_end");
+      if (showPublish) {
+        lines.push(`youtube_title_en: "${PACKAGING.youtube_title_en}"`);
+        if (PACKAGING.youtube_title_ru) lines.push(`youtube_title_ru: "${PACKAGING.youtube_title_ru}"`);
+        lines.push(`synced_strava_title: "${deriveStravaTitle(PACKAGING.youtube_title_en)}"`);
+        lines.push(`synced_chat_sidebar: "${deriveTightChatTitle(SPEC.project_name, PACKAGING.youtube_title_en)}"`);
+      }
+      if (includePlatformMatrix && PLATFORMS.length > 0) {
+        lines.push("platforms:");
+        PLATFORMS.forEach(p => {
+          if (!p.enabled) {
+            lines.push(`  - ${p.platform_id}: SKIP`);
+          } else {
+            const flipStr = p.supports_flip_queue ? `, flip: "${p.flip_policy}", priority: "${p.priority}"` : "";
+            lines.push(`  - ${p.platform_id}: { publish: true, audio: "${p.audio_track}", res: "${p.resolution}", visibility: "${p.visibility}"${flipStr} }`);
+          }
+        });
+      }
+
+      document.getElementById("recipePreview").textContent = lines.join("\n");
     }
 
     function copyRecipe() {
@@ -994,10 +1530,17 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
-    syncControlDependencies("");
-    renderMusic();
-    renderStills();
-    renderScenes();
+    if (showCreative) {
+      renderMusic();
+      renderTreatments();
+      renderStills();
+      renderScenes();
+    }
+    if (showPublish) {
+      initPackaging();
+    }
+    renderPlatforms();
+    applyVisibilityRules();
     updateSummaryAndRecipe();
   </script>
 </body>
@@ -1009,11 +1552,13 @@ def build_director_cockpit_html(
     spec_or_path: CockpitSpec | Path | str,
     html_out: Path | str,
     *,
+    stage_override: Optional[Literal["creative", "publish", "combined"]] = None,
     max_workers: int = 8,
 ) -> dict[str, Any]:
     """
-    Generates a self-contained Side-Panel Multimedia Cockpit HTML file from a `CockpitSpec`
-    or `cockpit_spec.json` path without passing any base64 payloads through LLM context.
+    Generates a self-contained Side-Panel Multimedia Cockpit HTML (`Part 1 Creative`,
+    `Part 2 Publishing Matrix`, or `Combined`) from `CockpitSpec` / `cockpit_spec.json`
+    with `0` base64 bytes passing through LLM context.
     """
     ffmpeg_bin = find_binary("ffmpeg", required=True)
     assert ffmpeg_bin is not None
@@ -1025,6 +1570,9 @@ def build_director_cockpit_html(
         spec_file = Path(spec_or_path).expanduser().resolve()
         spec = CockpitSpec.model_validate_json(spec_file.read_text(encoding="utf-8"))
         spec_dir = spec_file.parent
+
+    if stage_override:
+        spec = spec.model_copy(update={"stage": stage_override})
 
     raw_dir: Optional[Path] = None
     if spec.raw_dir:
@@ -1039,7 +1587,8 @@ def build_director_cockpit_html(
             except Exception:
                 pass
 
-    # Adaptive CRF so large 30-scene movies still stay safely under Antigravity's 10 MiB view ceiling
+    need_creative = spec.stage in ("creative", "combined")
+    need_publish = spec.stage in ("publish", "combined")
     video_crf = 32 if len(spec.scenes) >= 22 else 30
 
     pack: dict[str, dict[str, str]] = {"thumbs": {}, "clips": {}, "music": {}, "stills": {}}
@@ -1048,35 +1597,60 @@ def build_director_cockpit_html(
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             sc_futs = [
                 pool.submit(_extract_scene_media, ffmpeg_bin, tmp_dir, sc, raw_dir, spec_dir, video_crf)
-                for sc in spec.scenes
+                for sc in (spec.scenes if need_creative else [])
             ]
             mu_futs = [
                 pool.submit(_extract_music_hook, ffmpeg_bin, tmp_dir, mu, raw_dir, spec_dir)
-                for mu in spec.music_candidates
+                for mu in (spec.music_candidates if need_creative else [])
             ]
-            st_futs = [
-                pool.submit(_extract_still_media, ffmpeg_bin, tmp_dir, st, raw_dir, spec_dir)
-                for st in spec.stills
-            ]
+
+            vc_futs = []
+            if need_creative:
+                for st in spec.stills:
+                    vc_futs.append(
+                        pool.submit(_extract_visual_card_media, ffmpeg_bin, tmp_dir, st.id, st.file, st.kind, raw_dir, spec_dir)
+                    )
+                for grp in spec.treatment_groups:
+                    for opt in grp.options:
+                        if opt.file and opt.kind != "none":
+                            vc_futs.append(
+                                pool.submit(
+                                    _extract_visual_card_media,
+                                    ffmpeg_bin,
+                                    tmp_dir,
+                                    opt.id,
+                                    opt.file,
+                                    opt.kind,
+                                    raw_dir,
+                                    spec_dir,
+                                    opt.preview_start_s,
+                                    opt.preview_dur_s,
+                                )
+                            )
+            if need_publish:
+                for th in spec.packaging.thumbnails:
+                    vc_futs.append(
+                        pool.submit(_extract_visual_card_media, ffmpeg_bin, tmp_dir, th.id, th.file, "image", raw_dir, spec_dir)
+                    )
 
             for f in sc_futs:
-                sid, th, cl = f.result()
-                if th:
-                    pack["thumbs"][sid] = th
-                if cl:
-                    pack["clips"][sid] = cl
+                sid, th_b64, cl_b64 = f.result()
+                if th_b64:
+                    pack["thumbs"][sid] = th_b64
+                if cl_b64:
+                    pack["clips"][sid] = cl_b64
 
             for f in mu_futs:
-                mid, au = f.result()
-                pack["music"][mid] = au
+                mid, au_b64 = f.result()
+                pack["music"][mid] = au_b64
 
-            for f in st_futs:
-                stid, kind, th, payload = f.result()
-                pack["thumbs"][stid] = th
-                if kind == "video":
-                    pack["clips"][stid] = payload
+            for f in vc_futs:
+                vid_id, eff_kind, th_b64, payload_b64 = f.result()
+                pack["thumbs"][vid_id] = th_b64
+                if eff_kind == "video":
+                    pack["clips"][vid_id] = payload_b64
                 else:
-                    pack["stills"][stid] = payload
+                    pack["stills"][vid_id] = payload_b64
 
     spec_json = spec.model_dump_json()
     pack_json = json.dumps(pack, separators=(",", ":"))
@@ -1093,36 +1667,46 @@ def build_director_cockpit_html(
     size_bytes = out_path.stat().st_size
     return {
         "status": "ok",
+        "stage": spec.stage,
         "project_name": spec.project_name,
         "html_out": str(out_path),
         "size_mb": round(size_bytes / (1024 * 1024), 2),
         "counts": {
-            "scenes": len(spec.scenes),
+            "scenes": len(spec.scenes) if need_creative else 0,
+            "treatment_groups": len(spec.treatment_groups) if need_creative else 0,
             "video_clips": len(pack["clips"]),
             "music_hooks": len(pack["music"]),
-            "stills": len(spec.stills),
+            "stills_and_thumbs": len(pack["stills"]),
+            "platforms": len(spec.platforms),
         },
     }
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build self-contained Side-Panel Multimedia Director Cockpit HTML from cockpit_spec.json"
+        description="Build 2-stage Side-Panel Multimedia Director Cockpit HTML (Part 1 Creative / Part 2 Publishing Matrix)"
     )
     parser.add_argument("--spec", required=True, help="Path to cockpit_spec.json")
     parser.add_argument("--html-out", required=True, help="Target .html path inside conversation Artifact Directory")
+    parser.add_argument("--stage", choices=["creative", "publish", "combined"], help="Override cockpit stage view")
     parser.add_argument("--workers", type=int, default=8, help="Parallel ffmpeg worker count")
     parser.add_argument("--json", action="store_true", help="Output structured JSON summary")
     args = parser.parse_args(argv)
 
-    result = build_director_cockpit_html(args.spec, args.html_out, max_workers=max(1, args.workers))
+    result = build_director_cockpit_html(
+        args.spec,
+        args.html_out,
+        stage_override=args.stage,
+        max_workers=max(1, args.workers),
+    )
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         c = result["counts"]
         print(
-            f"[agvs-cockpit] Built {result['html_out']} ({result['size_mb']:.2f} MB) — "
-            f"{c['scenes']} scenes ({c['video_clips']} video previews), {c['music_hooks']} song hooks, {c['stills']} stills."
+            f"[agvs-cockpit:{result['stage']}] Built {result['html_out']} ({result['size_mb']:.2f} MB) — "
+            f"scenes={c['scenes']}, treatments={c['treatment_groups']}, clips={c['video_clips']}, "
+            f"songs={c['music_hooks']}, platforms={c['platforms']}."
         )
     return 0
 

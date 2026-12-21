@@ -115,14 +115,16 @@ With **Google AI Ultra (`Gemini 4 Carbon / Argon`)**, run the entire Stage 0 co-
          - **`living_memory` (Living Archival Photograph):** Animates historical Lightroom photos (`P110*.jpg`, 1975+ B&W film scans) into warm 5.0s living memories (e.g., turning and clinking wine glasses).
 3. **Step 3 (Automatic Memory Harvesting into `my_digital_brain.md`):**
    - Append any new people, companions, recurring gear/wardrobe, or cross-year links into `./my_digital_brain.md`.
-4. **Step 4 (Unified Side-Panel Multimedia Director Cockpit via `./.venv/bin/agvs-cockpit` — Replaces Multi-Turn Q&A Dialogs!):**
+4. **Step 4 (Cockpit Part 1 — Story, Scenes & Visual Creative Audition via `./.venv/bin/agvs-cockpit --stage creative`):**
    - Author `04_Project_Catalog/YEAR/<project>/cockpit_spec.json` containing:
-     - `settings` (`primary_language`, `hud_mode`, `publishing_mode`, `flickr_privacy` — pre-setting `"friends_family"` whenever a film is personal/family-restricted),
+     - `settings` (`primary_language`, `hud_mode`, `execution_flow`),
      - `music_candidates` (4–6 unused tracks from Epidemic Sound / `03_Audio_Library/01_Curated_BGM/` / `personal_music/`),
-     - `stills` (curated stills, Lightroom flashbacks, `memory_dissolve` clips, and any candidate `conceptual_illustration` cards),
-     - `scenes` (all `TL-00 .. TL-N` rows mapping 100% of `transcript.md` `#01..#N` with `preview_src`, `preview_start_s`, `rotation_deg`, and `short` / `medium` / `full` tier durations + descriptions).
-   - Register `<Artifact Directory Path>/<project>_cockpit.html` via `write_file` (`Content: "<!-- AGVS_COCKPIT -->"`, `ArtifactMetadata: {UserFacing: true, RequestFeedback: false, Summary: "..."}`), then populate it in `0` LLM base64 tokens:
+     - `treatment_groups` (**Side-by-Side Visual Archival & AI Treatment Examples** — whenever historical B&W scans or off-camera story beats exist, pre-render the actual visual variants [e.g. *Original B&W* vs. *Animated B&W→Color Memory Dissolve* vs. *Colorized Still*, or *Real Camera Frame* vs. *Warm Vintage Illustration* vs. *Skip*] so Alexander compares real pixels rather than guessing from a text label!),
+     - `stills` (curated stills & Lightroom flashbacks),
+     - `scenes` (all `TL-00 .. TL-N` rows mapping 100% of `transcript.md` `#01..#N` with `preview_src`, `preview_start_s`, `rotation_deg`, and `short` / `medium` / `full` tier durations + descriptions),
+     - `platforms` (orthogonal per-platform columns: `youtube_en`, `youtube_ru`, `flickr` — revealed immediately if Alexander toggles `1-Shot Autopilot`, or shown in **Cockpit Part 2** after `.fcproj` + `qa_critic` + thumbnails are built!).
+   - Register `<Artifact Directory Path>/<project>_cockpit_part1.html` via `write_file` (`Content: "<!-- AGVS_COCKPIT_PART1 -->"`, `ArtifactMetadata: {UserFacing: true, RequestFeedback: false, Summary: "..."}`), then populate it in `0` LLM base64 tokens:
      ```bash
-     ./.venv/bin/agvs-cockpit --spec "04_Project_Catalog/YEAR/<project>/cockpit_spec.json" --html-out "<Artifact Directory Path>/<project>_cockpit.html"
+     ./.venv/bin/agvs-cockpit --spec "04_Project_Catalog/YEAR/<project>/cockpit_spec.json" --stage creative --html-out "<Artifact Directory Path>/<project>_cockpit_part1.html"
      ```
-   - Point Alexander to `<project>_cockpit.html` in the Side Panel so he can click-and-play every song hook, inspect/toggle every still & illustration, watch 5s video+audio previews for any scene, pick `Short YT` / `Medium` / `Full Doc` (or custom checkboxes), and paste back the 1-click **Unified Director Recipe** directly for `/build-timeline`!
+   - Point Alexander to `<project>_cockpit_part1.html` in the Side Panel so he auditions songs, compares visual archival/AI examples side-by-side, watches 5s scene clips, picks `Short YT` / `Medium` / `Full Doc` (or custom checkboxes), and pastes back the **Part 1 Creative Recipe** for `/build-timeline`!

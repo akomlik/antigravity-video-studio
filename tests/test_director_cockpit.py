@@ -7,19 +7,21 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from agvs_core.director_cockpit import CockpitSpec, build_director_cockpit_html, main as cockpit_main
+from agvs_core.director_cockpit import default_platform_columns, main as cockpit_main
 from agvs_core.photo_restore import generate_vintage_story_illustration
 
 
-def test_build_director_cockpit_html_bundles_audio_video_and_stills(tmp_path: Path) -> None:
+def test_two_stage_cockpit_renders_visual_treatment_examples_and_platform_columns(tmp_path: Path) -> None:
     raw_dir = tmp_path / "2026-12-21_Test_Ride"
     raw_dir.mkdir(parents=True)
 
-    # 1. Synthetic still photo
-    still_path = raw_dir / "hero_still.jpg"
-    Image.new("RGB", (640, 360), (45, 110, 180)).save(still_path, quality=85)
+    still_bw = raw_dir / "scan_bw.jpg"
+    still_col = raw_dir / "scan_color.jpg"
+    thumb_en = raw_dir / "thumbnail.jpg"
+    Image.new("RGB", (640, 360), (90, 90, 90)).save(still_bw, quality=85)
+    Image.new("RGB", (640, 360), (45, 110, 180)).save(still_col, quality=85)
+    Image.new("RGB", (640, 360), (180, 60, 45)).save(thumb_en, quality=85)
 
-    # 2. Synthetic 2.5s video + sine audio clip
     vid_path = raw_dir / "clip_01.mp4"
     subprocess.run(
         [
@@ -32,7 +34,6 @@ def test_build_director_cockpit_html_bundles_audio_video_and_stills(tmp_path: Pa
         check=True,
     )
 
-    # 3. Synthetic 5s music track
     song_path = raw_dir / "song_01.mp3"
     subprocess.run(
         [
@@ -45,41 +46,37 @@ def test_build_director_cockpit_html_bundles_audio_video_and_stills(tmp_path: Pa
     )
 
     spec_data = {
+        "stage": "creative",
         "project_name": "2026-12-21_Test_Ride",
-        "title": "Test Ride — Side-Panel Cockpit",
-        "controlling_idea": "Testing 1-click multimedia selection",
+        "title": "Test Ride — 2-Part Cockpit",
+        "controlling_idea": "Testing visual AI examples and orthogonal platform matrix",
         "raw_dir": str(raw_dir),
-        "settings": {
-            "primary_language": "en",
-            "publishing_mode": "option_a",
-            "youtube_public_policy": "suspend_reserve",
-            "youtube_queue_priority": "high_front",
-            "flickr_privacy": "friends_family",
-            "hud_mode": "auto",
-            "archival_treatment": "memory_dissolve",
-            "execution_flow": "pause_for_filmcraft_review",
-        },
         "music_candidates": [
             {
                 "id": "m1",
                 "file": str(song_path),
                 "title": "Test Groove",
                 "artist": "Epidemic Sound",
-                "meta": "118 BPM",
                 "hook_start_s": 0.5,
                 "hook_dur_s": 3.5,
                 "selected": True,
             }
         ],
-        "stills": [
+        "treatment_groups": [
             {
-                "id": "st1",
-                "file": "hero_still.jpg",
-                "title": "Summit Still",
-                "caption": "Curated photo",
-                "kind": "image",
-                "selected": True,
+                "group_id": "archival_1981",
+                "scene_ref": "TL-06",
+                "title": "1981 Archival Photo Treatment",
+                "selected_option_id": "opt_color",
+                "options": [
+                    {"id": "opt_bw", "label": "Original B&W", "desc": "Authentic darkroom grain", "file": "scan_bw.jpg", "kind": "image"},
+                    {"id": "opt_color", "label": "Restored Color", "desc": "Full colorized print", "file": "scan_color.jpg", "kind": "image"},
+                    {"id": "opt_skip", "label": "Skip Overlay", "desc": "Keep road video", "kind": "none"},
+                ],
             }
+        ],
+        "stills": [
+            {"id": "st1", "file": "scan_color.jpg", "title": "Summit Still", "kind": "image", "selected": True}
         ],
         "scenes": [
             {
@@ -89,28 +86,44 @@ def test_build_director_cockpit_html_bundles_audio_video_and_stills(tmp_path: Pa
                 "preview_src": "clip_01.mp4",
                 "preview_start_s": 0.0,
                 "preview_dur_s": 2.0,
-                "rotation_deg": 180.0,
                 "short": {"s": 12, "desc": "12s tight hook"},
                 "medium": {"s": 24, "desc": "24s balanced opening"},
                 "full": {"s": 36, "desc": "36s full rollout"},
                 "default_tier": "medium",
             }
         ],
+        "packaging": {
+            "youtube_title_en": "70s Smokie, AI Coach Roasts & CV Link Mysteries",
+            "youtube_title_ru": "Smokie 70-х и загадки велотрассы CV Link",
+            "timeline_duration_s": 854.2,
+            "qa_summary": "QA Passed (P0=0, P1=0)",
+            "thumbnails": [
+                {"id": "th_en", "label": "YouTube EN (4K)", "file": "thumbnail.jpg", "qa_passed": True}
+            ],
+        },
+        "platforms": [p.model_dump() for p in default_platform_columns("2026-12-23 19:45 PST")],
     }
 
     spec_path = tmp_path / "cockpit_spec.json"
     spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
-    html_out = tmp_path / "artifact_cockpit.html"
 
-    rc = cockpit_main(["--spec", str(spec_path), "--html-out", str(html_out)])
-    assert rc == 0
-    assert html_out.exists()
-    html_text = html_out.read_text(encoding="utf-8")
-    assert "https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js" in html_text
-    assert '"m1":"' in html_text
-    assert '"st1":"' in html_text
-    assert '"TL-01":"' in html_text
-    assert "/*__MEDIA_PACK__*/" not in html_text
+    # Part 1: Creative
+    html_p1 = tmp_path / "part1.html"
+    assert cockpit_main(["--spec", str(spec_path), "--stage", "creative", "--html-out", str(html_p1)]) == 0
+    txt_p1 = html_p1.read_text(encoding="utf-8")
+    assert '"opt_bw":"' in txt_p1
+    assert '"opt_color":"' in txt_p1
+    assert '"m1":"' in txt_p1
+    assert '"TL-01":"' in txt_p1
+
+    # Part 2: Publish Matrix
+    html_p2 = tmp_path / "part2.html"
+    assert cockpit_main(["--spec", str(spec_path), "--stage", "publish", "--html-out", str(html_p2)]) == 0
+    txt_p2 = html_p2.read_text(encoding="utf-8")
+    assert '"youtube_en"' in txt_p2
+    assert '"youtube_ru"' in txt_p2
+    assert '"flickr"' in txt_p2
+    assert '"th_en":"' in txt_p2
 
 
 def test_conceptual_illustration_enforces_no_invented_stranger_face_or_uses_subject_ref(tmp_path: Path) -> None:
