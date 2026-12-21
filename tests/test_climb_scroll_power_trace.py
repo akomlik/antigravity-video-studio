@@ -126,3 +126,57 @@ def test_edge1040_portrait_and_athlete_zones(tmp_path: Path):
         canvas_size=(960, 540),
     )
     assert im_sum.size == (960, 540) and im_sum.getpixel((480, 270))[3] == 255
+
+
+def test_generic_xert_sprint_and_1m_interval_hud(tmp_path: Path) -> None:
+    """Verify generic `[lap_start - 5s .. lap_end + 5s]` Xert power-over-time HUD (`10s -> 20s`, `60s -> 70s`)."""
+    pts = []
+    for s in range(100):
+        if 10 <= s <= 20:
+            pw = 840 if s == 13 else 620
+        elif 25 <= s <= 85:
+            pw = 340
+        else:
+            pw = 120
+        pts.append({"time": float(s), "pwr": pw, "spd_mph": 24.5 if pw > 300 else 17.0, "hr": 128})
+
+    # 1. 10s sprint (`lap_start_idx=10, lap_end_idx=20`) -> 20s window (`[5..25]`) with 840W Breakthrough Purple
+    mov_20 = tmp_path / "sprint_20s.mov"
+    render_animated_power_trace_mov(
+        {
+            "lap_start_idx": 10,
+            "lap_end_idx": 20,
+            "pre_pad_s": 5.0,
+            "post_pad_s": 5.0,
+            "dur_s": 2.0,
+            "title": "SPRINT 2 · 10S INTERVAL",
+            "title_ru": "СПРИНТ 2 · ИНТЕРВАЛ 10 С",
+        },
+        mov_20,
+        gpx_points=pts,
+        lang="en",
+        canvas_size=(640, 360),
+        fps=5,
+    )
+    assert mov_20.exists() and _frame_count(mov_20) == 10
+
+    # 2. Generic 1-minute (`60s`) interval (`lap_start_idx=25, lap_end_idx=85`) -> 70s window (`[20..90]`) in RU + portrait
+    mov_70_ru = tmp_path / "interval_70s_ru.mov"
+    render_animated_power_trace_mov(
+        {
+            "lap_start_idx": 25,
+            "lap_end_idx": 85,
+            "pre_pad_s": 5.0,
+            "post_pad_s": 5.0,
+            "dur_s": 2.0,
+            "layout": "portrait",
+            "title": "1M VO2MAX",
+            "title_ru": "ИНТЕРВАЛ 1 МИН",
+        },
+        mov_70_ru,
+        gpx_points=pts,
+        lang="ru",
+        canvas_size=(640, 360),
+        fps=5,
+    )
+    assert mov_70_ru.exists() and _frame_count(mov_70_ru) == 10

@@ -326,6 +326,7 @@ def extract_project_metadata(project_dir: Path, edition: str | Path = "ru") -> d
 
     lat, lon = extract_gpx_coordinates(project_dir)
     date_taken = extract_date_taken(project_dir, date_str)
+    resolved_privacy = resolve_project_flickr_privacy(project_dir, explicit_privacy="auto")
 
     return {
         "project_name": project_name,
@@ -338,7 +339,170 @@ def extract_project_metadata(project_dir: Path, edition: str | Path = "ru") -> d
         "lon": lon,
         "date_taken": date_taken,
         "album": "2026 Fall Mallorca Cycling",
+        "privacy": resolved_privacy,
     }
+
+
+_FLICKR_PRIVACY_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "public": "public",
+    "friends_family": "friends_family",
+    "friends-and-family": "friends_family",
+    "friends&family": "friends_family",
+    "friends_and_family": "friends_family",
+    "friends": "friends_family",
+    "restricted": "friends_family",
+    "family": "family",
+    "private": "private",
+    "only_me": "private",
+}
+
+
+def normalize_flickr_privacy(value: Any) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    cleaned = re.sub(r"[\s\-]+", "_", raw)
+    if cleaned in _FLICKR_PRIVACY_ALIASES:
+        return _FLICKR_PRIVACY_ALIASES[cleaned]
+    no_amp = re.sub(r"[\s&\-]+", "_", raw)
+    return _FLICKR_PRIVACY_ALIASES.get(no_amp)
+
+
+def flickr_privacy_to_flags(privacy: str) -> tuple[bool, bool, bool, int, int]:
+    """Map canonical Flickr privacy mode to `(is_public, is_friend, is_family, perm_comment, perm_addmeta)`.
+
+    Flickr `perm_comment` / `perm_addmeta` enum:
+      0 = Only you (Nobody)
+      1 = Friends & Family
+      2 = Contacts (People you follow)
+      3 = Any Flickr member (Everybody)
+    """
+    norm = normalize_flickr_privacy(privacy) or "public"
+    if norm == "public":
+        return True, False, True, 3, 2
+    if norm == "friends_family":
+        return False, True, True, 1, 1
+    if norm == "family":
+        return False, False, True, 1, 1
+    if norm == "private":
+        return False, False, False, 0, 0
+    return True, False, True, 3, 2
+
+
+def _extract_configured_flickr_privacy(project_dir: Path) -> str | None:
+    """Read explicit `flickr_privacy` from `timeline_spec.json`, `youtube_metadata.json`, or `Storyboard.md`."""
+    for fname in ("timeline_spec.json", "youtube_metadata.json"):
+        p = project_dir / fname
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        direct = normalize_flickr_privacy(d.get("flickr_privacy"))
+        if direct and direct != "auto":
+            return direct
+        fb_fl = ((d.get("facebook_promo") or {}).get("flickr") or {}) if isinstance(d.get("facebook_promo"), dict) else {}
+        nested = normalize_flickr_privacy(fb_fl.get("privacy") or fb_fl.get("flickr_privacy"))
+        if nested and nested != "auto":
+            return nested
+        fl_pub = d.get("flickr_publishing")
+        if isinstance(fl_pub, dict):
+            fp_priv = normalize_flickr_privacy(fl_pub.get("privacy"))
+            if fp_priv and fp_priv != "auto":
+                return fp_priv
+
+    sb_p = project_dir / "Storyboard.md"
+    if sb_p.exists():
+        try:
+            sb_txt = sb_p.read_text(encoding="utf-8")
+            m = re.search(r"^\s*flickr_privacy\s*:\s*[\"']?([A-Za-z0-9_&\-\s]+)[\"']?\s*$", sb_txt, flags=re.MULTILINE)
+            if m:
+                parsed = normalize_flickr_privacy(m.group(1))
+                if parsed and parsed != "auto":
+                    return parsed
+        except Exception:
+            pass
+    return None
+
+
+def is_project_audience_restricted(project_dir: Path) -> tuple[bool, str]:
+    """Detect whether a project was designated restricted / Family / Friends & Family during storyboard or chat."""
+    project_dir = Path(project_dir).expanduser().resolve()
+    configured = _extract_configured_flickr_privacy(project_dir)
+    if configured in ("friends_family", "family", "private"):
+        return True, f"flickr_privacy={configured}"
+    if configured == "public":
+        return False, "flickr_privacy=public"
+
+    restricted_playlists = {"family", "friends", "friends & family", "friends and family", "private"}
+    for fname in ("youtube_metadata.json", "timeline_spec.json"):
+        p = project_dir / fname
+        if not p.exists():
+            continue
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if d.get("audience_restricted") is True:
+            return True, f"{fname}:audience_restricted=true"
+        priv = str(d.get("privacy_status") or "").strip().lower()
+        if priv == "private":
+            return True, f"{fname}:privacy_status=private"
+        playlists = [str(x).strip().lower() for x in (d.get("playlists") or []) if str(x).strip()]
+        hit_pl = next((pl for pl in playlists if pl in restricted_playlists), None)
+        if hit_pl:
+            return True, f"{fname}:playlist='{hit_pl}'"
+    return False, ""
+
+
+def resolve_project_flickr_privacy(
+    project_dir: Path,
+    explicit_privacy: str | None = "auto",
+    *,
+    allow_public_on_restricted: bool = False,
+) -> str:
+    """Resolve effective Flickr privacy (`public`, `friends_family`, `family`, `private`) and block public leaks on restricted projects."""
+    project_dir = Path(project_dir).expanduser().resolve()
+    req = normalize_flickr_privacy(explicit_privacy) or "auto"
+    configured = _extract_configured_flickr_privacy(project_dir)
+    is_restricted, reason = is_project_audience_restricted(project_dir)
+
+    if req == "auto":
+        if configured:
+            return configured
+        if is_restricted:
+            return "friends_family"
+        return "public"
+
+    if req == "public" and is_restricted and not allow_public_on_restricted:
+        raise PermissionError(
+            f"Refusing to upload restricted project '{project_dir.name}' ({reason}) as PUBLIC on Flickr! "
+            "Use `--privacy friends_family` (or `--privacy auto`), or pass `--allow-public-on-restricted` only with explicit user confirmation."
+        )
+    return req
+
+
+def _probe_video_duration_seconds(video_path: Path) -> float:
+    ffprobe_bin = find_binary("ffprobe") or "ffprobe"
+    try:
+        out = subprocess.check_output(
+            [ffprobe_bin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
+            text=True,
+        ).strip()
+        dur = float(out)
+        return dur if dur > 1.0 else 180.0
+    except Exception:
+        return 180.0
+
+
+def compute_safe_flickr_1080p_bitrate_kbps(duration_s: float, max_bytes: int = 930_000_000, audio_kbps: int = 224) -> int:
+    """Calculate target 1080p H.264 bitrate (kbps) guaranteed to keep long 15–25 min films safely under Flickr's 1 GiB ceiling."""
+    dur = max(10.0, float(duration_s))
+    total_kbps = int((max_bytes * 8) / dur / 1000)
+    video_kbps = total_kbps - int(audio_kbps)
+    return max(1_800, min(14_000, video_kbps))
 
 
 def upload_video_to_flickr(
@@ -349,6 +513,7 @@ def upload_video_to_flickr(
     tags: str,
     is_public: bool = True,
     is_family: bool = False,
+    is_friend: bool = False,
 ) -> str:
     assert_no_private_residence_pii({"title": title, "description": description, "tags": tags}, context="flickr_upload")
     assert_plain_human_storytelling(title, field_name="flickr.title")
@@ -361,13 +526,20 @@ def upload_video_to_flickr(
     if video_path.stat().st_size >= 980_000_000:
         with acquire_resource("gpu_render", project=video_path.stem, operation="flickr-1080p-transcode"):
             ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+            dur_s = _probe_video_duration_seconds(video_path)
+            target_kbps = compute_safe_flickr_1080p_bitrate_kbps(dur_s)
+            max_kbps = min(15_000, int(target_kbps * 1.08))
             transcoded_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")
             subprocess.run(
                 [
                     ffmpeg_bin, "-y", "-i", str(video_path),
                     "-vf", "scale=1920:1080",
-                    "-c:v", "h264_videotoolbox", "-b:v", "14M",
+                    "-c:v", "h264_videotoolbox",
+                    "-b:v", f"{target_kbps}k",
+                    "-maxrate", f"{max_kbps}k",
+                    "-bufsize", f"{max_kbps * 2}k",
                     "-c:a", "copy",
+                    "-movflags", "+faststart",
                     str(transcoded_path),
                 ],
                 check=True,
@@ -380,10 +552,10 @@ def upload_video_to_flickr(
         "description": description,
         "tags": tags,
         "is_public": "1" if is_public else "0",
-        "is_friend": "0",
+        "is_friend": "1" if is_friend else "0",
         "is_family": "1" if is_family else "0",
         "safety_level": "1",
-        "content_type": "3",
+        "content_type": "1",
     }
 
     import requests
@@ -403,48 +575,78 @@ def upload_video_to_flickr(
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
 
+    curl_bin = "/usr/bin/curl" if Path("/usr/bin/curl").exists() else find_binary("curl")
+    use_curl_stream = bool(curl_bin) and video_path.stat().st_size >= 150_000_000
+
     with acquire_resource("network_upload", project=video_path.stem, operation="flickr-video-upload"):
-        res = None
-        last_exc: Exception | None = None
-        for attempt in range(1, 6):
+        if use_curl_stream:
+            import tempfile
+
+            with tempfile.NamedTemporaryFile(prefix="flickr_upload_", suffix=".xml", delete=False) as tf:
+                resp_xml_path = Path(tf.name)
             try:
-                with video_path.open("rb") as f:
-                    files = {"photo": (video_path.name, f, "video/mp4")}
-                    res = requests.post(
-                        upload_url,
-                        data=data,
-                        files=files,
-                        headers={"Authorization": signed_headers["Authorization"]},
-                        timeout=(30, 900),
-                    )
-                if res.status_code in {429, 500, 502, 503, 504} and attempt < 5:
-                    wait_s = min(20.0, 2.5 * attempt)
+                curl_cmd = [
+                    str(curl_bin),
+                    "--http1.1",
+                    "--max-time", "2400",
+                    "--connect-timeout", "30",
+                    "--retry", "3",
+                    "--retry-delay", "5",
+                    "-sS",
+                    "-o", str(resp_xml_path),
+                    "-H", f"Authorization: {signed_headers['Authorization']}",
+                ]
+                for k, v in data.items():
+                    curl_cmd.extend(["--form-string", f"{k}={v}"])
+                curl_cmd.extend(["-F", f"photo=@{video_path};type=video/mp4", upload_url])
+                proc = subprocess.run(curl_cmd, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Flickr curl upload failed (rc={proc.returncode}): {proc.stderr[:300]}")
+                xml_body = resp_xml_path.read_text(encoding="utf-8", errors="replace")
+            finally:
+                resp_xml_path.unlink(missing_ok=True)
+        else:
+            res = None
+            last_exc: Exception | None = None
+            for attempt in range(1, 6):
+                try:
+                    with video_path.open("rb") as f:
+                        files = {"photo": (video_path.name, f, "video/mp4")}
+                        res = requests.post(
+                            upload_url,
+                            data=data,
+                            files=files,
+                            headers={"Authorization": signed_headers["Authorization"]},
+                            timeout=(60, 1200),
+                        )
+                    if res.status_code in {429, 500, 502, 503, 504} and attempt < 5:
+                        wait_s = min(20.0, 2.5 * attempt)
+                        print(
+                            f"  [Flickr Upload] Transient HTTP {res.status_code}; retrying in {wait_s:.1f}s "
+                            f"(attempt {attempt}/5)...",
+                            flush=True,
+                        )
+                        time.sleep(wait_s)
+                        continue
+                    break
+                except requests.RequestException as exc:
+                    last_exc = exc
+                    if attempt >= 5:
+                        raise RuntimeError(f"Flickr upload failed after 5 attempts: {exc}") from exc
+                    wait_s = min(25.0, 3.0 * attempt)
                     print(
-                        f"  [Flickr Upload] Transient HTTP {res.status_code}; retrying in {wait_s:.1f}s "
+                        f"  [Flickr Upload] Transient Wi-Fi/socket drop ({exc}); retrying in {wait_s:.1f}s "
                         f"(attempt {attempt}/5)...",
                         flush=True,
                     )
                     time.sleep(wait_s)
-                    continue
-                break
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt >= 5:
-                    raise RuntimeError(f"Flickr upload failed after 5 attempts: {exc}") from exc
-                wait_s = min(25.0, 3.0 * attempt)
-                print(
-                    f"  [Flickr Upload] Transient Wi-Fi/socket drop ({exc}); retrying in {wait_s:.1f}s "
-                    f"(attempt {attempt}/5)...",
-                    flush=True,
-                )
-                time.sleep(wait_s)
-        if res is None:
-            raise RuntimeError(f"Flickr upload failed: {last_exc}")
+            if res is None:
+                raise RuntimeError(f"Flickr upload failed: {last_exc}")
+            if res.status_code != 200:
+                raise RuntimeError(f"Flickr upload failed (HTTP {res.status_code}): {res.text[:300]}")
+            xml_body = res.text
 
-    if res.status_code != 200:
-        raise RuntimeError(f"Flickr upload failed (HTTP {res.status_code}): {res.text[:300]}")
-
-    root = ET.fromstring(res.text)
+    root = ET.fromstring(xml_body.strip())
     if root.attrib.get("stat") != "ok":
         err = root.find("err")
         err_msg = err.attrib.get("msg") if err is not None else res.text
@@ -475,7 +677,16 @@ def set_photo_date_taken(session: Any, photo_id: str, date_taken: str) -> None:
         pass
 
 
-def set_photo_geolocation(session: Any, photo_id: str, lat: float, lon: float) -> None:
+def set_photo_geolocation(
+    session: Any,
+    photo_id: str,
+    lat: float,
+    lon: float,
+    *,
+    is_public: bool = True,
+    is_friend: bool = False,
+    is_family: bool = True,
+) -> None:
     rest_url = "https://api.flickr.com/services/rest/"
     try:
         session.post(
@@ -489,8 +700,77 @@ def set_photo_geolocation(session: Any, photo_id: str, lat: float, lon: float) -
                 "nojsoncallback": "1",
             },
         )
+        session.post(
+            rest_url,
+            data={
+                "method": "flickr.photos.geo.setPerms",
+                "photo_id": photo_id,
+                "is_public": "1" if is_public else "0",
+                "is_contact": "0",
+                "is_friend": "1" if is_friend else "0",
+                "is_family": "1" if is_family else "0",
+                "format": "json",
+                "nojsoncallback": "1",
+            },
+        )
     except Exception:
         pass
+
+
+def wait_for_flickr_video_ready_and_lock_perms(
+    session: Any,
+    photo_id: str,
+    *,
+    privacy: str = "public",
+    timeout_s: float = 600.0,
+    poll_interval_s: float = 5.0,
+) -> None:
+    """Wait until Flickr finishes server-side video processing (`video.ready == 1`) and lock exact viewing/comment/tag permissions."""
+    is_public, is_friend, is_family, perm_comment, perm_addmeta = flickr_privacy_to_flags(privacy)
+    rest_url = "https://api.flickr.com/services/rest/"
+    deadline = time.time() + max(5.0, float(timeout_s))
+
+    while True:
+        try:
+            r_set = session.post(
+                rest_url,
+                data={
+                    "method": "flickr.photos.setPerms",
+                    "photo_id": photo_id,
+                    "is_public": "1" if is_public else "0",
+                    "is_friend": "1" if is_friend else "0",
+                    "is_family": "1" if is_family else "0",
+                    "perm_comment": str(perm_comment),
+                    "perm_addmeta": str(perm_addmeta),
+                    "format": "json",
+                    "nojsoncallback": "1",
+                },
+            ).json()
+            r_info = session.get(
+                rest_url,
+                params={
+                    "method": "flickr.photos.getInfo",
+                    "photo_id": photo_id,
+                    "format": "json",
+                    "nojsoncallback": "1",
+                },
+            ).json()
+            photo = r_info.get("photo", {}) if isinstance(r_info, dict) else {}
+            vid = photo.get("video", {}) if isinstance(photo, dict) else {}
+            if int(vid.get("failed") or 0):
+                raise RuntimeError(f"Flickr server-side video transcode failed for {photo_id}: {vid}")
+            ready = int(vid.get("ready") or 0)
+            pending = int(vid.get("pending") or 0)
+            if (not vid or (ready == 1 and pending == 0)) and r_set.get("stat") == "ok":
+                return
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        if time.time() >= deadline:
+            return
+        time.sleep(poll_interval_s)
 
 
 def assign_photo_to_album(session: Any, photo_id: str, album_name: str) -> None:
@@ -557,7 +837,14 @@ def cross_link_flickr_on_youtube(entry: dict[str, Any], flickr_url: str) -> None
         return
     try:
         yt_meta = json.loads(yt_meta_path.read_text(encoding="utf-8"))
+        fl_priv = normalize_flickr_privacy(entry.get("privacy")) or "public"
+        yt_priv = str(yt_meta.get("privacy_status") or "unlisted").strip().lower()
+        yt_meta["flickr_privacy"] = fl_priv
         yt_meta["published_flickr_url"] = flickr_url
+        if fl_priv != "public" and yt_priv == "public":
+            # Never paste a non-public (Friends & Family / Family / Private) Flickr URL onto a PUBLIC YouTube video!
+            yt_meta_path.write_text(json.dumps(yt_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            return
         vid_id = yt_meta.get("published_video_id")
         if not vid_id:
             yt_meta_path.write_text(json.dumps(yt_meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -618,7 +905,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--title")
     p.add_argument("--album", default="2026 Fall Mallorca Cycling")
     p.add_argument("--geo")
-    p.add_argument("--privacy", choices=["public", "family", "private"], default="public")
+    p.add_argument(
+        "--privacy",
+        choices=["auto", "public", "friends_family", "friends-and-family", "family", "private"],
+        default="auto",
+        help="Flickr viewing privacy ('auto' reads flickr_privacy / restricted playlists from project metadata and blocks public leaks on restricted projects)",
+    )
+    p.add_argument(
+        "--allow-public-on-restricted",
+        action="store_true",
+        help="Explicitly override the restricted-project public-upload guard when confirmed by the user",
+    )
+    p.add_argument(
+        "--no-wait-ready",
+        action="store_true",
+        help="Skip waiting for Flickr server-side video processing (`video.ready == 1`)",
+    )
     p.add_argument("--auth", action="store_true")
     p.add_argument("--force", action="store_true", help="Override Option B / flickr_publishing=skip guard")
     args = p.parse_args(argv)
@@ -640,7 +942,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+    effective_privacy = resolve_project_flickr_privacy(
+        proj_p,
+        explicit_privacy=args.privacy,
+        allow_public_on_restricted=args.allow_public_on_restricted,
+    )
+    is_public, is_friend, is_family, _, _ = flickr_privacy_to_flags(effective_privacy)
+
     meta = extract_project_metadata(proj_p, edition=args.edition)
+    meta["privacy"] = effective_privacy
     video_file = Path(args.video_file).expanduser().resolve() if args.video_file else meta["video_file"]
     if not video_file or not video_file.exists():
         sys.exit(f"Error: Video file not found: {video_file}")
@@ -650,8 +960,6 @@ def main(argv: list[str] | None = None) -> int:
     tags = meta["tags"]
     album = args.album or meta.get("album", "2026 Fall Mallorca Cycling")
     meta["album"] = album
-    is_public = args.privacy == "public"
-    is_family = args.privacy in ("family", "public")
 
     lat, lon = meta.get("lat"), meta.get("lon")
     if args.geo:
@@ -661,6 +969,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
+    print(
+        f"[Flickr Privacy] Uploading '{proj_p.name}' with privacy='{effective_privacy}' "
+        f"(is_public={int(is_public)}, is_friend={int(is_friend)}, is_family={int(is_family)})...",
+        flush=True,
+    )
     photo_id = upload_video_to_flickr(
         session,
         video_path=video_file,
@@ -669,11 +982,22 @@ def main(argv: list[str] | None = None) -> int:
         tags=tags,
         is_public=is_public,
         is_family=is_family,
+        is_friend=is_friend,
     )
+    if not args.no_wait_ready:
+        wait_for_flickr_video_ready_and_lock_perms(session, photo_id, privacy=effective_privacy)
     if meta.get("date_taken"):
         set_photo_date_taken(session, photo_id, meta["date_taken"])
     if lat and lon:
-        set_photo_geolocation(session, photo_id, lat, lon)
+        set_photo_geolocation(
+            session,
+            photo_id,
+            lat,
+            lon,
+            is_public=is_public,
+            is_friend=is_friend,
+            is_family=is_family,
+        )
     if album:
         assign_photo_to_album(session, photo_id, album)
 

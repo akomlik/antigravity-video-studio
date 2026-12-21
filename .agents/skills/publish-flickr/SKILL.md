@@ -20,13 +20,16 @@ Alexander shares Russian-voiced video editions (`_RU.mp4`) via his **Flickr feed
    *(e.g., `2026-10-27 · Вместо группы: выпечка в Буже и «VIP»-кофе (40.1 мили / 64.5 км)`)*.
 3. **Clean Description Format:** Uses the Russian storyboard logline, stats, and bike notes without algorithmic hashtags or outbound links that trigger spam filters.
 4. **Geolocation Sync:** Automatically reads GPS coordinates from `Storyboard.md` or GPX telemetry and sets photo/video latitude and longitude on Flickr (`flickr.photos.geo.setLocation`).
-5. **Zero-Plaintext 1Password & direnv Security:** API keys and OAuth tokens can be injected via environment variables:
+5. **Upfront Restricted-Audience Guardrail & `--privacy auto` Default (`agvs_core.flickr_pub`):**
+   - `/publish-flickr` defaults to `--privacy auto`, resolving `flickr_privacy` (`"public"`, `"friends_family"`, `"family"`, `"private"`) directly from `Storyboard.md`, `timeline_spec.json`, and `youtube_metadata.json` (auto-resolving to `"friends_family"` [`is_public=0, is_friend=1, is_family=1, perm_comment=2, perm_addmeta=2`] whenever `"Family"`/`"Friends"` playlists, `audience_restricted: true`, or `privacy_status: "private"` are set) and **hard-blocking accidental `--privacy public` uploads on restricted projects** before uploading a single byte.
+   - Waits until Flickr finishes server-side video transcoding (`video.ready == 1`) and verifies permissions + geo permissions (`flickr.photos.setPerms` & `flickr.photos.geo.setPerms`) before sharing the link so restricted videos are never public and links are never sent while still `"Private while being processed"`.
+6. **Zero-Plaintext 1Password & direnv Security:** API keys and OAuth tokens can be injected via environment variables:
    - `FLICKR_API_KEY`
    - `FLICKR_API_SECRET`
    - `FLICKR_OAUTH_TOKEN` (optional once authorized)
    - `FLICKR_OAUTH_TOKEN_SECRET` (optional once authorized)
-   Fallback cached tokens are safely kept in `~/.config/antigravity_flickr/oauth_token.json` (outside the git repo).
-6. **1 GB Upload Ceiling & Automatic 1080p Transcode Guard:** Flickr strictly enforces a 1,000,000,000-byte (1 GB) upload ceiling and drops the connection (`BrokenPipeError`) if a file exceeds it. If `<project>_RU.mp4` exceeds 980 MB, `upload_flickr_api.py` automatically transcodes a visually lossless high-bitrate 1080p copy (14 Mbps, ~300 MB via `h264_videotoolbox`) with `-c:a copy` before streaming to the Flickr API.
+   Fallback cached tokens are safely kept in `~/.config/antigravity_flickr/token.json` (outside the git repo).
+7. **1 GiB Upload Ceiling, Duration-Adaptive 1080p Bitrate & Disk-Streaming `curl` Upload:** Flickr strictly enforces a 1 GiB (`1,073,741,824`-byte) video ceiling. If `<project>_RU.mp4` exceeds 980 MB, `upload_flickr_api.py` computes a duration-adaptive 1080p `h264_videotoolbox` target bitrate (`<= 14 Mbps`, scaling down automatically on 15–25 min films so output stays `< 930 MB`) and streams large MP4s straight from disk via OAuth1-signed `/usr/bin/curl` multipart upload.
 
 ---
 
@@ -52,13 +55,21 @@ Follow the URL printed in the terminal, approve access on Flickr, and paste the 
 
 ## Usage
 
-### 1. Standard Upload (Russian Edition to Flickr Album)
+### 1. Standard Upload (Auto-Resolves `public` vs `friends_family` from Project Spec)
 ```bash
 ./.venv/bin/python .agents/skills/publish-flickr/scripts/upload_flickr_api.py \
   --project-dir "./04_Project_Catalog/2026/2026-10-27_Buger_coffee" \
   --edition ru \
-  --album "2026 Fall Mallorca Cycling" \
-  --privacy public
+  --album "2026 Fall Mallorca Cycling"
+```
+
+### 2. Explicit Friends & Family Upload (Personal / Restricted Movies)
+```bash
+./.venv/bin/python .agents/skills/publish-flickr/scripts/upload_flickr_api.py \
+  --project-dir "./04_Project_Catalog/2026/2026-12-15_Mexico_Dental_Trip" \
+  --edition ru \
+  --album "2026 Palm Springs Winter Escape" \
+  --privacy friends_family
 ```
 
 ### 2. English Master Upload

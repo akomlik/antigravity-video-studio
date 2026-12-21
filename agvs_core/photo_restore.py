@@ -90,9 +90,11 @@ WARM_VINTAGE_ILLUSTRATION_STYLE_DIRECTIVE = (
     "Mediterranean archival paper. Anchor strictly to this exact studio color palette: "
     "#F2ECE1 Warm Mediterranean Parchment background, #231F1D Deep Espresso pen-and-ink linework and crosshatching, "
     "#B83A2A Postmark Crimson focal highlights, and #2D6A4F Cartographic Forest Green secondary accents. "
-    "CRITICAL EDITORIAL HONESTY & LOCALIZATION RULE: NEVER render a fake photorealistic photograph or fake camera B-roll "
-    "of real people, and DO NOT include long sentences, paragraphs, or English-only captions inside the artwork "
-    "(use purely visual architectural/mechanical cutaway storytelling, clean arrows, or universal numeric gauges only)."
+    "CRITICAL EDITORIAL HONESTY, LIKENESS & LOCALIZATION RULE: NEVER render a fake photorealistic photograph or fake camera B-roll "
+    "of real people, NEVER invent a generic or unflattering cartoon stranger's face pretending to be the cyclist/narrator "
+    "(unless a real subject reference portrait is attached, in which case match his real lean athletic build, facial structure, eyewear, kit, and bike faithfully), "
+    "and DO NOT include long sentences, paragraphs, or English-only captions inside the artwork "
+    "(use purely visual architectural/mechanical/gear cutaway storytelling, cockpit hands/props, clean arrows, or universal numeric gauges only)."
 )
 
 
@@ -2027,6 +2029,7 @@ def generate_vintage_story_illustration(
     prompt: str,
     output_path: Path | str,
     *,
+    subject_reference_path: Optional[Path | str] = None,
     era_or_style: Optional[str] = None,
     stamp_label: Optional[str] = "AGVS ILLUSTRATED RECONSTRUCTION",
     stamp_position: str = "top_right",
@@ -2039,6 +2042,8 @@ def generate_vintage_story_illustration(
     Synthesizes a 4K `16:9` (`3840x2160`) AGVS Warm Vintage Editorial Illustration / Cutaway Infographic
     for off-camera story beats, keeping pixels free of long language-specific paragraphs (preserving
     `0.2s` lossless `universal_4k_remux`) and compositing an honest `AGVS ILLUSTRATED RECONSTRUCTION` corner stamp.
+    When `subject_reference_path` is provided, locks pen-and-ink rider likeness, athletic physique, and kit/bike
+    to the real reference photo; when omitted, bans invented generic human faces in favor of object/gear/cockpit cutaways.
     """
     validated_level = validate_thinking_level(thinking_level)
     clean_story_prompt = (prompt or "").strip()
@@ -2049,16 +2054,36 @@ def generate_vintage_story_illustration(
     if era_or_style:
         assert_no_private_residence_pii(era_or_style, context_label="nb3_conceptual_illustration.era_or_style")
 
+    ref_path: Optional[Path] = None
+    ref_sha = "text_only"
+    if subject_reference_path:
+        cand_ref = Path(subject_reference_path).expanduser().resolve()
+        if not cand_ref.exists():
+            raise FileNotFoundError(f"subject_reference_path does not exist: {cand_ref}")
+        ref_path = cand_ref
+        ref_sha = sha256_file(ref_path)
+        likeness_clause = (
+            " LIKENESS LOCK: Use the attached reference photograph strictly to match the real cyclist's "
+            "lean athletic road-racer build, facial features, eyewear/helmet, jersey, and bike in pen-and-ink linework "
+            "(never draw an out-of-shape or generic stranger caricature)."
+        )
+    else:
+        likeness_clause = (
+            " NO INVENTED FACES RULE: No human portrait reference is attached, so DO NOT draw a close-up human face "
+            "or generic cartoon stranger pretending to be the narrator—illustrate via gear/nutrition/mechanical objects, "
+            "cockpit handlebars/hands, route diagrams, or distant silhouette geometry only."
+        )
+
     era_clause = f" Era / sub-style note: {era_or_style.strip()}." if (era_or_style and era_or_style.strip()) else ""
     var_clause = f" Compositional variation #{variation_index + 1}." if variation_index > 0 else ""
     full_prompt = (
-        f"{WARM_VINTAGE_ILLUSTRATION_STYLE_DIRECTIVE} "
+        f"{WARM_VINTAGE_ILLUSTRATION_STYLE_DIRECTIVE}{likeness_clause} "
         f"Story beat to illustrate visually: {clean_story_prompt}.{era_clause}{var_clause}"
     )
 
     mode_token = "vintage_story_illustration" if variation_index == 0 else f"vintage_story_illustration#v{variation_index + 1}"
     cache_key = compute_nb3_cache_key(
-        source_file_sha256="text_only",
+        source_file_sha256=ref_sha,
         mode=mode_token,
         prompt=full_prompt,
         aspect_ratio="16:9",
@@ -2069,7 +2094,7 @@ def generate_vintage_story_illustration(
         cache_dir=cache_dir,
         client=client,
         prompt=full_prompt,
-        source_image_path=None,
+        source_image_path=ref_path,
         aspect_ratio="16:9",
         api_image_size="4K",
         thinking_level=validated_level,

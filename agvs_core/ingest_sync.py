@@ -270,6 +270,12 @@ def sync_storyboard_non_destructive(
             "## 1. Story Premise & Highlights",
             "- *[Add story notes or refine interactively via `/storyboard`]*",
             "",
+            "## 1b. Complete 3-Tier Thought-Line & Scene Selection Table (`Short YT` / `Medium Compromise` / `Full Documentary`)",
+            "| ID | Thought Line / Candidate Scene (`transcript.md #range` & camera) | Short (`YT Performance`) | Medium (`Recommended Compromise`) | Full Set (`Documentary`) | Editorial Rationale |",
+            "| :---: | :--- | :---: | :---: | :---: | :--- |",
+            "| `TL-01` | *[Map 100% of `transcript.md` utterances & visual anchors across all 3 tiers via `/storyboard`]* | `TBD` | `TBD` | `TBD` | `TBD` |",
+            "| **TOTAL** | **Projected Movie Runtime Across All 3 Cut Tiers** | **`TBD`** | **`TBD` ⭐** | **`TBD`** | **Pick 1 tier or mix rows** |",
+            "",
             "## 2. Scene-by-Scene Storyboard (`Scene 00` -> `Scene N`)",
             "- **Scene 01 (Opening):** *[Pending visual inspection]*",
             "",
@@ -1701,6 +1707,12 @@ def ingest_project_media(
     serialized = json.dumps(manifest, indent=2, ensure_ascii=False)
     cat_manifest_path.write_text(serialized, encoding="utf-8")
     (p_dir / "project_manifest.json").write_text(serialized, encoding="utf-8")
+    try:
+        from agvs_core.title_sync import record_project_conversation_id
+
+        record_project_conversation_id(cat_dir)
+    except Exception:
+        pass
     print(f"Created {cat_manifest_path} [Genre: {detected_genre} | Storyboard: {storyboard_status}] ({len(media_items)} items).")
 
     if not transcript_only:

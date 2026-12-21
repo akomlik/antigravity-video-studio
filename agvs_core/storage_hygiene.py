@@ -3122,10 +3122,12 @@ def analyze_event_youtube_performance(
                     "views": r["views"],
                     "interest_score": r["interest_score"],
                     "median_event_score": median_score,
+                    "recommended_action": "refresh_title_and_thumbnail",
                     "reason": (
                         f"Live {r['age_days']}d (>= {eff_unlist_days}d evergreen buffer) with interest_score "
                         f"{r['interest_score']} (< 35% of median {median_score:.1f}) and <=1 like / 0 comments. "
-                        f"Candidate to move to 'unlisted' in an Archive playlist (keeps Strava links alive)."
+                        f"Per YouTube Search & Discovery, quiet public videos do NOT penalize channel rankings — "
+                        f"prefer refreshing title & composite thumbnail (`--set-thumbnail`) to lift back-catalog CTR rather than unlisting."
                     ),
                 }
             )
@@ -3138,6 +3140,7 @@ def analyze_event_youtube_performance(
         "unlist_review_maturity_days": eff_unlist_days,
         "median_interest_score": median_score,
         "best_of_hero_projects": best_of_heroes,
+        "packaging_refresh_candidates": advisory_unlist_candidates,
         "advisory_unlist_candidates": advisory_unlist_candidates,
         "ranked_videos": ranked,
     }

@@ -10,11 +10,12 @@ one `fcntl.flock`-serialized state in `~/.config/antigravity_studio/`:
   - `release_gate.lock` (POSIX exclusive file lock preventing cross-chat race conditions)
   - `~/Library/LaunchAgents/com.akomlik.agvs.release-queue.plist` (singleton 15-min + wake dispatcher)
 
-Enforces the 4 AGVS cadence rules + FIFO lane ordering across both past releases AND pending reservations:
-  (a) Same-Language Collision (< 36h) between `main_feature` releases (`EN` vs `EN`, `RU` vs `RU`)
+Enforces the 4 AGVS cadence rules + Priority-FIFO lane ordering across both past releases AND pending reservations:
+  (a) Same-Language Collision (< 84h / 3.5 days, ~2 videos/week) between `main_feature` releases (`EN` vs `EN`, `RU` vs `RU`)
   (b) Same-Project `Option B` Sibling Collision (< 12h hard floor; >= 18h recommended FIFO stagger)
   (c) Daily Cap Exceeded (> 1 `EN` or > 1 `RU` or > 2 total public flips within any 24h window)
   (d) Lab Leak (`release_tier == "lab_exercise"` requested as `public`)
+  (e) Priority Lanes (`high` > `normal` > `low`, plus `--front` / `prioritize`) & Suspended Dry-Spell Reserve Vault (`status == "suspended"`)
 """
 
 from __future__ import annotations
@@ -32,13 +33,35 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from agvs_core.config import get_project_catalog_root, get_studio_root
+from agvs_core.config import get_hot_media_dir, get_project_catalog_root, get_studio_root
 
 LAB_EXERCISE_PLAYLIST_TITLE = "AGVS Filmmaking & Gear Lab"
-SAME_LANGUAGE_MIN_SPACING_HOURS = 36.0
+SAME_LANGUAGE_MIN_SPACING_HOURS = 84.0
 OPTION_B_SIBLING_MIN_SPACING_HOURS = 12.0
 OPTION_B_RECOMMENDED_STAGGER_HOURS = 18.0
 DAILY_CAP_WINDOW_HOURS = 24.0
+
+RELEASE_PRIORITY_RANKS: dict[str, int] = {
+    "high": 0,
+    "normal": 1,
+    "low": 2,
+}
+
+
+def normalize_release_priority(priority: str | int | None) -> str:
+    """Normalize queue priority to `'high'`, `'normal'` (default), or `'low'`."""
+    if priority is None:
+        return "normal"
+    s = str(priority).strip().lower()
+    if s in ("high", "urgent", "front", "p0", "0"):
+        return "high"
+    if s in ("low", "backlog", "reserve", "p2", "2"):
+        return "low"
+    return "normal"
+
+
+def release_priority_rank(priority: str | int | None) -> int:
+    return RELEASE_PRIORITY_RANKS[normalize_release_priority(priority)]
 
 # Local daytime publishing window (07:30–20:00 local system time; overnight slots snap to 07:30 local)
 DAYTIME_WINDOW_START_HM: tuple[int, int] = (7, 30)
@@ -574,6 +597,7 @@ def check_public_release_cadence(
     release_tier: str = "main_feature",
     target_privacy: str = "unlisted",
     video_id: str | None = None,
+    priority: str | int | None = "normal",
     now_utc: dt.datetime | str | None = None,
     force_immediate_public: bool = False,
     ledger_entries: list[dict[str, Any]] | None = None,
@@ -649,14 +673,14 @@ def check_public_release_cadence(
         r_proj = str(row.get("project_name") or "")
         r_tier = _norm_tier(row.get("release_tier"))
 
-        # (a) Same-Language Collision (< 36h) between main_feature releases
+        # (a) Same-Language Collision (< 84h) between main_feature releases
         if norm_tier == "main_feature" and r_tier == "main_feature" and r_lang == norm_lang and gap_h < SAME_LANGUAGE_MIN_SPACING_HOURS:
             reasons.append(
                 f"[Same-Language Collision (< {SAME_LANGUAGE_MIN_SPACING_HOURS:.0f}h)] "
                 f"Another {norm_lang.upper()} main_feature ('{r_proj}', video_id={r_vid or '?'}) went public "
                 f"{gap_h:.1f}h ago at {format_utc_iso(r_ts)} ({format_local_human(r_ts)})."
             )
-            recommended_offset = "+48h"
+            recommended_offset = f"+{int(SAME_LANGUAGE_MIN_SPACING_HOURS)}h"
 
         # (b) Same-Project Option B Sibling Collision (< 12h)
         if r_proj and r_proj == project_name and r_lang != norm_lang and gap_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
@@ -665,7 +689,7 @@ def check_public_release_cadence(
                 f"Counterpart {r_lang.upper()} edition (video_id={r_vid or '?'}) of '{project_name}' went public "
                 f"{gap_h:.1f}h ago at {format_utc_iso(r_ts)} (minimum 12h stagger; +18h..+24h recommended)."
             )
-            if recommended_offset != "+48h":
+            if not recommended_offset.startswith("+84"):
                 recommended_offset = "+18h"
 
         if gap_h < DAILY_CAP_WINDOW_HOURS:
@@ -683,7 +707,8 @@ def check_public_release_cadence(
             f"(24h window already has: EN={lang_counts_24h.get('en', 0)}, RU={lang_counts_24h.get('ru', 0)}, total={total_24h})."
         )
 
-    # (e) Cross-Chat Pending FIFO Queue Line-Jump / Collision Check
+    # (e) Cross-Chat Pending FIFO Queue Line-Jump / Collision Check (higher priority may overtake lower priority)
+    eval_rank = release_priority_rank(priority)
     active_pending = [
         p
         for p in pend_items
@@ -694,18 +719,20 @@ def check_public_release_cadence(
         pq_proj = str(pq.get("project_name") or "?")
         pq_lang = _norm_lang(pq.get("lang"))
         pq_tier = _norm_tier(pq.get("release_tier"))
+        pq_rank = release_priority_rank(pq.get("priority"))
         try:
             pq_due = parse_utc_iso(pq["publish_after_utc"])
         except Exception:
             continue
         gap_pq_h = abs((pq_due - eval_now).total_seconds()) / 3600.0
-        if norm_tier == "main_feature" and pq_tier == "main_feature" and pq_lang == norm_lang:
+        if norm_tier == "main_feature" and pq_tier == "main_feature" and pq_lang == norm_lang and pq_rank <= eval_rank:
             reasons.append(
                 f"[Cross-Chat FIFO Queue Ahead] Another chat already queued {pq_lang.upper()} main_feature "
-                f"'{pq_proj}' (video_id={pq_vid}, FIFO #{idx_q}) for {format_utc_iso(pq_due)} ({format_local_human(pq_due)}). "
-                "Do not jump the FIFO lane or create custom launchd jobs."
+                f"'{pq_proj}' (video_id={pq_vid}, priority={normalize_release_priority(pq.get('priority'))}, FIFO #{idx_q}) "
+                f"for {format_utc_iso(pq_due)} ({format_local_human(pq_due)}). "
+                "Do not jump the FIFO lane (use `--priority high` if this video should go ahead) or create custom launchd jobs."
             )
-            recommended_offset = "+48h"
+            recommended_offset = f"+{int(SAME_LANGUAGE_MIN_SPACING_HOURS)}h"
         elif pq_proj and pq_proj == project_name and pq_lang != norm_lang and gap_pq_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
             reasons.append(
                 f"[Cross-Chat FIFO Sibling Collision] Counterpart {pq_lang.upper()} edition of '{project_name}' "
@@ -773,11 +800,14 @@ def _rebalance_pending_items_unlocked(
     snap_daytime: bool = True,
     local_tz: dt.tzinfo | None = None,
 ) -> list[dict[str, Any]]:
-    """Recompute `publish_after_utc` for all `pending` items in strict FIFO order (`fifo_seq`, `queued_at_utc`)."""
+    """Recompute `publish_after_utc` for all `pending` items ordered by `(priority_rank, fifo_seq, queued_at_utc)`."""
     pending = [it for it in items if it.get("status") == "pending"]
     non_pending = [it for it in items if it.get("status") != "pending"]
+    for it in pending:
+        it["priority"] = normalize_release_priority(it.get("priority"))
     pending.sort(
         key=lambda it: (
+            release_priority_rank(it.get("priority")),
             int(it.get("fifo_seq") or 10**9),
             str(it.get("queued_at_utc") or ""),
             str(it.get("publish_after_utc") or ""),
@@ -788,6 +818,21 @@ def _rebalance_pending_items_unlocked(
         it["fifo_seq"] = idx
         floor_str = it.get("not_before_utc") or it.get("publish_after_utc")
         floor_dt = parse_utc_iso(floor_str) if floor_str else now_utc
+        # Keep Option B RU secondary staggered >= +18h AFTER its EN primary even if a high-priority video pushed EN back!
+        if it.get("kind") == "option_b_ru" and it.get("project_name"):
+            sib_en = next(
+                (
+                    s
+                    for s in scheduled_so_far
+                    if s.get("project_name") == it.get("project_name") and _norm_lang(s.get("lang")) != "ru"
+                ),
+                None,
+            )
+            if sib_en and sib_en.get("publish_after_utc"):
+                floor_dt = max(
+                    floor_dt,
+                    parse_utc_iso(sib_en["publish_after_utc"]) + dt.timedelta(hours=OPTION_B_RECOMMENDED_STAGGER_HOURS),
+                )
         slot_dt = compute_next_fifo_slot_utc(
             project_name=str(it.get("project_name") or ""),
             lang=str(it.get("lang") or "en"),
@@ -837,6 +882,8 @@ def enqueue_public_release(
     project_name: str | None = None,
     lang: str = "en",
     kind: str = "public_flip",
+    priority: str | int | None = None,
+    move_to_front: bool = False,
     metadata_path: Path | None = None,
     project_dir: Path | None = None,
     now_utc: dt.datetime | None = None,
@@ -846,9 +893,9 @@ def enqueue_public_release(
     local_tz: dt.tzinfo | None = None,
 ) -> dict[str, Any]:
     """
-    Atomically reserve the next conflict-free FIFO slot in `release_queue.json` under `fcntl.flock`.
-    `delay_or_iso` (`'auto'` / `'fifo'` / `'+18h'` / `'+48h'` / ISO UTC) acts as a `not_before` floor
-    and automatically advances past both historical ledger releases and pending reservations from other chats.
+    Atomically reserve the next conflict-free Priority-FIFO slot in `release_queue.json` under `fcntl.flock`.
+    `priority` (`'high'` > `'normal'` > `'low'`) and `move_to_front=True` allow urgent videos to jump ahead
+    of lower-priority queued videos while pushing displaced items cleanly forward by `+84h`.
     """
     meta, mp = _resolve_meta_context(metadata_path=metadata_path, project_dir=project_dir)
     norm_lang = _norm_lang(lang)
@@ -880,40 +927,46 @@ def enqueue_public_release(
 
         existing_pending = [it for it in items if it.get("status") == "pending" and it.get("video_id") != eff_vid]
         max_seq = max((int(it.get("fifo_seq") or idx) for idx, it in enumerate(existing_pending, 1)), default=0)
-        existing_match = next((it for it in items if it.get("video_id") == eff_vid and it.get("status") == "pending"), None)
-        assigned_seq = int(existing_match.get("fifo_seq") or (max_seq + 1)) if existing_match else (max_seq + 1)
-
-        due_utc = compute_next_fifo_slot_utc(
-            project_name=str(eff_proj),
-            lang=norm_lang,
-            release_tier=eff_tier,
-            video_id=eff_vid,
-            not_before_utc=floor_utc,
-            now_utc=base_now,
-            ledger_entries=ledger,
-            pending_queue_entries=existing_pending,
-            snap_daytime=snap_daytime,
-            local_tz=local_tz,
+        existing_match = next(
+            (it for it in items if it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended")),
+            None,
         )
+        eff_prio = normalize_release_priority(
+            priority if priority is not None else (("high" if move_to_front else None) or (existing_match or {}).get("priority"))
+        )
+        if move_to_front:
+            assigned_seq = -1
+        elif existing_match and existing_match.get("status") == "pending":
+            assigned_seq = int(existing_match.get("fifo_seq") or (max_seq + 1))
+        else:
+            assigned_seq = max_seq + 1
 
         entry = {
             "fifo_seq": assigned_seq,
+            "priority": eff_prio,
             "video_id": eff_vid,
             "project_name": str(eff_proj),
             "lang": norm_lang,
             "release_tier": eff_tier,
             "kind": kind,
-            "queued_at_utc": existing_match["queued_at_utc"] if existing_match and existing_match.get("queued_at_utc") else format_utc_iso(base_now),
+            "queued_at_utc": (
+                existing_match["queued_at_utc"]
+                if existing_match and existing_match.get("queued_at_utc") and not move_to_front
+                else ("0000-01-01T00:00:00Z" if move_to_front else format_utc_iso(base_now))
+            ),
             "not_before_utc": format_utc_iso(floor_utc),
-            "publish_after_utc": format_utc_iso(due_utc),
-            "publish_after_local": format_local_human(due_utc, local_tz=local_tz),
+            "publish_after_utc": format_utc_iso(floor_utc),
+            "publish_after_local": format_local_human(floor_utc, local_tz=local_tz),
             "snap_daytime": snap_daytime,
-            "metadata_path": str(mp) if mp else None,
+            "metadata_path": str(mp) if mp else (existing_match.get("metadata_path") if existing_match else None),
             "status": "pending",
         }
+        if move_to_front:
+            # Preserve real queued_at_utc for audit while fifo_seq=-1 guarantees front-of-tier placement during rebalance
+            entry["queued_at_utc"] = format_utc_iso(base_now)
         if existing_match is not None:
             for idx, it in enumerate(items):
-                if it.get("video_id") == eff_vid and it.get("status") == "pending":
+                if it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended"):
                     items[idx] = entry
                     break
         else:
@@ -937,6 +990,8 @@ def enqueue_option_b_pair(
     project_dir: Path | None = None,
     en_video_id: str | None = None,
     ru_video_id: str | None = None,
+    priority: str | int | None = None,
+    move_to_front: bool = False,
     now_utc: dt.datetime | None = None,
     queue_path: Path | None = None,
     ledger_path: Path | None = None,
@@ -949,6 +1004,8 @@ def enqueue_option_b_pair(
         video_id=en_video_id,
         lang="en",
         kind="public_flip",
+        priority=priority,
+        move_to_front=move_to_front,
         metadata_path=metadata_path,
         project_dir=project_dir,
         now_utc=now_utc,
@@ -964,6 +1021,8 @@ def enqueue_option_b_pair(
         video_id=ru_video_id,
         lang="ru",
         kind="option_b_ru",
+        priority=priority,
+        move_to_front=move_to_front,
         metadata_path=metadata_path,
         project_dir=project_dir,
         now_utc=now_utc,
@@ -973,6 +1032,266 @@ def enqueue_option_b_pair(
         local_tz=local_tz,
     )
     return {"en": en_entry, "ru": ru_entry}
+
+
+def set_queued_release_priority(
+    video_id: str,
+    priority: str | int = "high",
+    *,
+    move_to_front: bool = False,
+    resume_if_suspended: bool = True,
+    now_utc: dt.datetime | None = None,
+    queue_path: Path | None = None,
+    ledger_path: Path | None = None,
+    local_tz: dt.tzinfo | None = None,
+) -> dict[str, Any]:
+    """Update an already-queued (`pending` or `suspended`) video's priority and rebalance the FIFO schedule."""
+    eff_vid = extract_video_id(video_id) or str(video_id).strip()
+    norm_prio = normalize_release_priority(priority)
+    base_now = parse_utc_iso(now_utc) if now_utc is not None else _utc_now()
+    with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
+        items = load_release_queue(queue_path)
+        ledger = load_public_release_ledger(ledger_path)
+        target_it = next(
+            (it for it in items if it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended")),
+            None,
+        )
+        if target_it is None:
+            raise KeyError(f"Video '{eff_vid}' not found among pending or suspended entries in release_queue.json")
+        target_it["priority"] = norm_prio
+        if target_it.get("status") == "suspended" and resume_if_suspended:
+            target_it["status"] = "pending"
+            target_it["not_before_utc"] = format_utc_iso(base_now)
+            target_it.pop("suspended_at_utc", None)
+            target_it.pop("dry_spell_hold_reason", None)
+        if move_to_front:
+            target_it["fifo_seq"] = -1
+        if target_it.get("status") == "pending":
+            items = _rebalance_pending_items_unlocked(items, ledger_entries=ledger, now_utc=base_now, local_tz=local_tz)
+        save_release_queue(items, queue_path=queue_path)
+        updated = next(
+            (it for it in items if it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended")),
+            target_it,
+        )
+    return dict(updated)
+
+
+def suspend_public_release(
+    *,
+    video_id: str | None = None,
+    project_name: str | None = None,
+    lang: str = "en",
+    kind: str = "public_flip",
+    priority: str | int | None = None,
+    reason: str = "until_no_new_videos",
+    metadata_path: Path | None = None,
+    project_dir: Path | None = None,
+    now_utc: dt.datetime | None = None,
+    queue_path: Path | None = None,
+    ledger_path: Path | None = None,
+    local_tz: dt.tzinfo | None = None,
+) -> dict[str, Any]:
+    """
+    Park an `unlisted` video in the Dry-Spell Reserve Vault (`status == 'suspended'`).
+    Suspended items do NOT block or advance active `pending` FIFO items; they auto-release ONLY during
+    a genuine dry spell (`0` pending items in that language lane, `0` newer unpublished projects on disk,
+    inside `07:30-20:00` local daytime, and `>= 84h` elapsed since the last public release).
+    """
+    meta, mp = _resolve_meta_context(metadata_path=metadata_path, project_dir=project_dir)
+    norm_lang = _norm_lang(lang)
+    eff_proj = project_name or meta.get("project_name") or (mp.parent.name if mp else None)
+    eff_tier = _norm_tier(meta.get("release_tier"))
+    if eff_tier == "lab_exercise":
+        raise ReleaseCadenceChallengeError(
+            f"[Lab Leak] Cannot suspend lab_exercise '{eff_proj}' for public dry-spell release; keep it 'unlisted'.",
+            reasons=["[Lab Leak] release_tier='lab_exercise'"],
+        )
+
+    eff_vid = extract_video_id(video_id)
+    if not eff_vid and meta:
+        if kind == "option_b_ru" or norm_lang == "ru":
+            eff_vid = extract_video_id((meta.get("edition_urls") or {}).get("ru"))
+        if not eff_vid:
+            eff_vid = extract_video_id(meta.get("published_video_id") or meta.get("published_youtube_url"))
+
+    base_now = parse_utc_iso(now_utc) if now_utc is not None else _utc_now()
+    with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
+        items = load_release_queue(queue_path)
+        ledger = load_public_release_ledger(ledger_path)
+        existing = None
+        if eff_vid:
+            existing = next((it for it in items if it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended")), None)
+        elif eff_proj:
+            existing = next(
+                (
+                    it
+                    for it in items
+                    if it.get("project_name") == eff_proj
+                    and _norm_lang(it.get("lang")) == norm_lang
+                    and it.get("status") in ("pending", "suspended")
+                ),
+                None,
+            )
+            if existing:
+                eff_vid = str(existing.get("video_id") or "")
+
+        if not eff_vid:
+            raise ValueError("Could not resolve YouTube video_id to suspend. Pass --video-id <ID> or --metadata <youtube_metadata.json>.")
+
+        eff_prio = normalize_release_priority(priority if priority is not None else (existing or {}).get("priority") or "normal")
+        susp_entry = {
+            "fifo_seq": 0,
+            "priority": eff_prio,
+            "video_id": eff_vid,
+            "project_name": str(eff_proj or (existing or {}).get("project_name") or "unknown_project"),
+            "lang": norm_lang if not existing else _norm_lang(existing.get("lang")),
+            "release_tier": eff_tier if meta else _norm_tier((existing or {}).get("release_tier")),
+            "kind": str((existing or {}).get("kind") or kind),
+            "queued_at_utc": str((existing or {}).get("queued_at_utc") or format_utc_iso(base_now)),
+            "suspended_at_utc": format_utc_iso(base_now),
+            "suspend_policy": reason,
+            "publish_after_utc": None,
+            "publish_after_local": None,
+            "snap_daytime": True,
+            "metadata_path": str(mp) if mp else (existing.get("metadata_path") if existing else None),
+            "status": "suspended",
+        }
+        if existing is not None:
+            for idx, it in enumerate(items):
+                if it is existing:
+                    items[idx] = susp_entry
+                    break
+        else:
+            items.append(susp_entry)
+
+        items = _rebalance_pending_items_unlocked(items, ledger_entries=ledger, now_utc=base_now, local_tz=local_tz)
+        save_release_queue(items, queue_path=queue_path)
+    return susp_entry
+
+
+def resume_suspended_release(
+    video_id: str,
+    *,
+    priority: str | int | None = None,
+    move_to_front: bool = False,
+    delay_or_iso: str = "auto",
+    now_utc: dt.datetime | None = None,
+    queue_path: Path | None = None,
+    ledger_path: Path | None = None,
+    local_tz: dt.tzinfo | None = None,
+) -> dict[str, Any]:
+    """Promote a `suspended` reserve video back into active `pending` FIFO scheduling."""
+    eff_vid = extract_video_id(video_id) or str(video_id).strip()
+    items = load_release_queue(queue_path)
+    match = next((it for it in items if it.get("video_id") == eff_vid and it.get("status") == "suspended"), None)
+    if match is None:
+        raise KeyError(f"Suspended video '{eff_vid}' not found in release_queue.json")
+    mp = Path(match["metadata_path"]) if match.get("metadata_path") else None
+    return enqueue_public_release(
+        delay_or_iso=delay_or_iso,
+        video_id=eff_vid,
+        project_name=str(match.get("project_name") or ""),
+        lang=str(match.get("lang") or "en"),
+        kind=str(match.get("kind") or "public_flip"),
+        priority=priority if priority is not None else match.get("priority"),
+        move_to_front=move_to_front,
+        metadata_path=mp if (mp and mp.exists()) else None,
+        now_utc=now_utc,
+        queue_path=queue_path,
+        ledger_path=ledger_path,
+        local_tz=local_tz,
+    )
+
+
+_LAB_FOLDER_SUFFIX_RE = re.compile(r"_(?:Exercise|Lab|Benchmark|Mount_Test|Remote_Test)$", re.IGNORECASE)
+_PROJECT_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_|\s|$)")
+
+
+def detect_unpublished_newer_projects(
+    project_name: str,
+    *,
+    catalog_root: Path | None = None,
+    hot_media_root: Path | None = None,
+    ledger_entries: list[dict[str, Any]] | None = None,
+    queue_entries: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """
+    Return sorted `YYYY-MM-DD_*` project names strictly newer than `project_name` across
+    `04_Project_Catalog/` and `~/Movies/` that have not yet gone `public` on YouTube
+    (excluding `lab_exercise`, private/restricted family-only films, and other `suspended` items).
+    """
+    m_base = _PROJECT_DATE_RE.match(str(project_name or "").strip())
+    if not m_base:
+        return []
+    base_date = m_base.group(1)
+
+    ledger = ledger_entries if ledger_entries is not None else load_public_release_ledger()
+    queue = queue_entries if queue_entries is not None else load_release_queue()
+    public_projs = {str(r.get("project_name") or "").strip() for r in ledger if r.get("project_name")}
+    suspended_projs = {
+        str(q.get("project_name") or "").strip()
+        for q in queue
+        if q.get("status") == "suspended" and q.get("project_name")
+    }
+
+    cat_dir = Path(catalog_root).expanduser().resolve() if catalog_root is not None else get_project_catalog_root()
+    hot_dir = Path(hot_media_root).expanduser().resolve() if hot_media_root is not None else get_hot_media_dir()
+
+    candidates: dict[str, Path | None] = {}
+    if cat_dir.exists():
+        for d in sorted(cat_dir.glob("20*/*")):
+            if d.is_dir():
+                m_c = _PROJECT_DATE_RE.match(d.name)
+                if m_c and m_c.group(1) > base_date and d.name != project_name:
+                    candidates[d.name] = d
+    if hot_dir.exists():
+        for d in sorted(hot_dir.glob("20*/*")):
+            if d.is_dir():
+                m_h = _PROJECT_DATE_RE.match(d.name)
+                if m_h and m_h.group(1) > base_date and d.name != project_name and d.name not in candidates:
+                    # Only count raw hot_media folders that actually contain media files
+                    has_media = any(
+                        f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mxf", ".heic", ".jpg")
+                        for f in d.iterdir()
+                    )
+                    if has_media:
+                        candidates[d.name] = None
+
+    blocking: list[str] = []
+    for cand_name, cat_proj_dir in sorted(candidates.items()):
+        if cand_name in public_projs or cand_name in suspended_projs:
+            continue
+        if _LAB_FOLDER_SUFFIX_RE.search(cand_name):
+            continue
+        if cat_proj_dir is not None:
+            meta_p = cat_proj_dir / "youtube_metadata.json"
+            if meta_p.exists():
+                try:
+                    m_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                    priv = str(m_obj.get("privacy_status") or "unlisted").strip().lower()
+                    if priv in ("public", "private"):
+                        continue
+                    if _norm_tier(m_obj.get("release_tier")) == "lab_exercise":
+                        continue
+                    if m_obj.get("audience_restricted"):
+                        continue
+                    pls = " ".join(str(x).lower() for x in (m_obj.get("playlists") or []))
+                    if "family" in pls or "friends" in pls:
+                        continue
+                except Exception:
+                    pass
+            sb_p = cat_proj_dir / "Storyboard.md"
+            if sb_p.exists():
+                try:
+                    sb_txt = sb_p.read_text(encoding="utf-8", errors="ignore")
+                    if re.search(r"release_tier:\s*[\"']?lab_exercise", sb_txt):
+                        continue
+                    if re.search(r"default_privacy:\s*[\"']?private", sb_txt) or re.search(r"flickr_privacy:\s*[\"']?(?:friends_family|family|private)", sb_txt):
+                        continue
+                except Exception:
+                    pass
+        blocking.append(cand_name)
+    return blocking
 
 
 def remove_queued_release(
@@ -987,7 +1306,7 @@ def remove_queued_release(
     base_now = parse_utc_iso(now_utc) if now_utc is not None else _utc_now()
     with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
         items = load_release_queue(queue_path)
-        kept = [it for it in items if not (it.get("video_id") == eff_vid and it.get("status") == "pending")]
+        kept = [it for it in items if not (it.get("video_id") == eff_vid and it.get("status") in ("pending", "suspended"))]
         removed = len(kept) != len(items)
         if removed:
             if rebalance:
@@ -1017,6 +1336,10 @@ def run_due_release_queue(
     queue_path: Path | None = None,
     ledger_path: Path | None = None,
     flip_fn: Optional[Callable[[str], None]] = None,
+    check_unreleased_folders: bool = True,
+    catalog_root: Path | None = None,
+    hot_media_root: Path | None = None,
+    local_tz: dt.tzinfo | None = None,
 ) -> dict[str, Any]:
     eval_now = parse_utc_iso(now_utc) if now_utc is not None else _utc_now()
     exec_flip = flip_fn or _default_flip_video_public
@@ -1024,18 +1347,80 @@ def run_due_release_queue(
     flipped: list[dict[str, Any]] = []
     deferred: list[dict[str, Any]] = []
     pending_not_due: list[dict[str, Any]] = []
+    suspended_held: list[dict[str, Any]] = []
+
+    def _apply_flip_to_state(it: dict[str, Any], cur_ledger: list[dict[str, Any]], *, from_suspended: bool = False) -> list[dict[str, Any]]:
+        if not dry_run:
+            exec_flip(str(it["video_id"]))
+            it["status"] = "completed"
+            it["completed_at_utc"] = format_utc_iso(eval_now)
+            if from_suspended:
+                it["auto_released_from_suspended"] = True
+                it.pop("dry_spell_hold_reason", None)
+            it.pop("last_challenge", None)
+            new_rec = {
+                "video_id": str(it["video_id"]).strip(),
+                "project_name": str(it.get("project_name") or "").strip(),
+                "lang": _norm_lang(it.get("lang")),
+                "release_tier": _norm_tier(it.get("release_tier")),
+                "went_public_at_utc": format_utc_iso(eval_now),
+            }
+            replaced = False
+            for idx_l, row_l in enumerate(cur_ledger):
+                if row_l.get("video_id") == new_rec["video_id"]:
+                    cur_ledger[idx_l] = new_rec
+                    replaced = True
+                    break
+            if not replaced:
+                cur_ledger.append(new_rec)
+            save_public_release_ledger(cur_ledger, ledger_path=ledger_path)
+
+            mp_str = it.get("metadata_path")
+            if mp_str and Path(mp_str).exists():
+                try:
+                    m_obj = json.loads(Path(mp_str).read_text(encoding="utf-8"))
+                    if m_obj.get("published_video_id") == it["video_id"]:
+                        m_obj["privacy_status"] = "public"
+                        m_obj["went_public_at_utc"] = format_utc_iso(eval_now)
+                    elif _norm_lang(it.get("lang")) == "ru":
+                        m_obj["privacy_editions"] = "public"
+                    Path(mp_str).write_text(json.dumps(m_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+            return cur_ledger
+        return list(cur_ledger) + [
+            {
+                "video_id": str(it["video_id"]).strip(),
+                "project_name": str(it.get("project_name") or "").strip(),
+                "lang": _norm_lang(it.get("lang")),
+                "release_tier": _norm_tier(it.get("release_tier")),
+                "went_public_at_utc": format_utc_iso(eval_now),
+            }
+        ]
 
     with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
         items = load_release_queue(queue_path)
         ledger = load_public_release_ledger(ledger_path)
         still_pending_ahead: list[dict[str, Any]] = []
 
-        # Evaluate pending items in FIFO / scheduled order
+        # 1. Evaluate active pending items in Priority + FIFO / scheduled order
         pending_ordered = sorted(
             [it for it in items if it.get("status") == "pending"],
-            key=lambda x: (str(x.get("publish_after_utc") or ""), int(x.get("fifo_seq") or 0)),
+            key=lambda x: (
+                release_priority_rank(x.get("priority")),
+                str(x.get("publish_after_utc") or ""),
+                int(x.get("fifo_seq") or 0),
+            ),
         )
-        completed_other = [it for it in items if it.get("status") != "pending"]
+        suspended_ordered = sorted(
+            [it for it in items if it.get("status") == "suspended"],
+            key=lambda x: (
+                release_priority_rank(x.get("priority")),
+                str(x.get("suspended_at_utc") or ""),
+                str(x.get("queued_at_utc") or ""),
+            ),
+        )
+        completed_other = [it for it in items if it.get("status") not in ("pending", "suspended")]
 
         for it in pending_ordered:
             due_dt = parse_utc_iso(it["publish_after_utc"])
@@ -1044,13 +1429,13 @@ def run_due_release_queue(
                 still_pending_ahead.append(it)
                 continue
             try:
-                # Only check against historical ledger + any UNFLIPPED items strictly ahead of `it` in FIFO
                 check_public_release_cadence(
                     project_name=str(it.get("project_name") or ""),
                     lang=str(it.get("lang") or "en"),
                     release_tier=str(it.get("release_tier") or "main_feature"),
                     target_privacy="public",
                     video_id=str(it["video_id"]),
+                    priority=it.get("priority"),
                     now_utc=eval_now,
                     force_immediate_public=force_immediate_public,
                     ledger_entries=ledger,
@@ -1062,66 +1447,84 @@ def run_due_release_queue(
                 deferred.append({"video_id": it["video_id"], "project_name": it.get("project_name"), "reasons": exc.reasons})
                 continue
 
-            if not dry_run:
-                exec_flip(str(it["video_id"]))
-                it["status"] = "completed"
-                it["completed_at_utc"] = format_utc_iso(eval_now)
-                it.pop("last_challenge", None)
-                new_rec = {
-                    "video_id": str(it["video_id"]).strip(),
-                    "project_name": str(it.get("project_name") or "").strip(),
-                    "lang": _norm_lang(it.get("lang")),
-                    "release_tier": _norm_tier(it.get("release_tier")),
-                    "went_public_at_utc": format_utc_iso(eval_now),
-                }
-                replaced = False
-                for idx_l, row_l in enumerate(ledger):
-                    if row_l.get("video_id") == new_rec["video_id"]:
-                        ledger[idx_l] = new_rec
-                        replaced = True
-                        break
-                if not replaced:
-                    ledger.append(new_rec)
-                save_public_release_ledger(ledger, ledger_path=ledger_path)
-
-                mp_str = it.get("metadata_path")
-                if mp_str and Path(mp_str).exists():
-                    try:
-                        m_obj = json.loads(Path(mp_str).read_text(encoding="utf-8"))
-                        if m_obj.get("published_video_id") == it["video_id"]:
-                            m_obj["privacy_status"] = "public"
-                            m_obj["went_public_at_utc"] = format_utc_iso(eval_now)
-                        elif _norm_lang(it.get("lang")) == "ru":
-                            m_obj["privacy_editions"] = "public"
-                        Path(mp_str).write_text(json.dumps(m_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                    except Exception:
-                        pass
-            else:
-                # In dry_run, simulate the flip into the working ledger so wake-from-sleep catch-up verifies spacing!
-                ledger = list(ledger) + [
-                    {
-                        "video_id": str(it["video_id"]).strip(),
-                        "project_name": str(it.get("project_name") or "").strip(),
-                        "lang": _norm_lang(it.get("lang")),
-                        "release_tier": _norm_tier(it.get("release_tier")),
-                        "went_public_at_utc": format_utc_iso(eval_now),
-                    }
-                ]
+            ledger = _apply_flip_to_state(it, ledger, from_suspended=False)
             flipped.append(dict(it))
 
-        all_items = completed_other + pending_ordered
+        # 2. Dry-Spell Reserve Auto-Release (`status == 'suspended'`)
+        # Fires ONLY when: (a) local daytime window [07:30, 20:00], (b) 0 remaining pending items in that language lane,
+        # (c) 0 newer unpublished projects on disk, and (d) >= 84h cadence elapsed since last public release!
+        is_daytime = snap_to_local_daytime_window(eval_now, local_tz=local_tz) == eval_now
+        suspended_state_dirty = False
+        active_langs_remaining = {_norm_lang(p.get("lang")) for p in still_pending_ahead}
+        langs_flipped_this_pass = {_norm_lang(f.get("lang")) for f in flipped}
+
+        for s_it in suspended_ordered:
+            s_lang = _norm_lang(s_it.get("lang"))
+            if s_lang in active_langs_remaining or s_lang in langs_flipped_this_pass:
+                reason = "Active pending FIFO queue ahead in same language lane"
+                if s_it.get("dry_spell_hold_reason") != reason:
+                    s_it["dry_spell_hold_reason"] = reason
+                    suspended_state_dirty = True
+                suspended_held.append({"video_id": s_it["video_id"], "project_name": s_it.get("project_name"), "reason": reason})
+                continue
+            if not is_daytime and not force_immediate_public:
+                reason = "Waiting for local daytime window (07:30-20:00)"
+                suspended_held.append({"video_id": s_it["video_id"], "project_name": s_it.get("project_name"), "reason": reason})
+                continue
+            if check_unreleased_folders:
+                newer_projs = detect_unpublished_newer_projects(
+                    str(s_it.get("project_name") or ""),
+                    catalog_root=catalog_root,
+                    hot_media_root=hot_media_root,
+                    ledger_entries=ledger,
+                    queue_entries=items,
+                )
+                if newer_projs:
+                    reason = f"Waiting on {len(newer_projs)} newer unpublished project(s): {', '.join(newer_projs[:4])}"
+                    if s_it.get("dry_spell_hold_reason") != reason:
+                        s_it["dry_spell_hold_reason"] = reason
+                        suspended_state_dirty = True
+                    suspended_held.append({"video_id": s_it["video_id"], "project_name": s_it.get("project_name"), "reason": reason})
+                    continue
+            try:
+                check_public_release_cadence(
+                    project_name=str(s_it.get("project_name") or ""),
+                    lang=s_lang,
+                    release_tier=str(s_it.get("release_tier") or "main_feature"),
+                    target_privacy="public",
+                    video_id=str(s_it["video_id"]),
+                    priority=s_it.get("priority"),
+                    now_utc=eval_now,
+                    force_immediate_public=force_immediate_public,
+                    ledger_entries=ledger,
+                    pending_queue_entries=still_pending_ahead,
+                )
+            except ReleaseCadenceChallengeError as exc:
+                reason = exc.reasons[0] if exc.reasons else str(exc)
+                if s_it.get("dry_spell_hold_reason") != reason:
+                    s_it["dry_spell_hold_reason"] = reason
+                    suspended_state_dirty = True
+                suspended_held.append({"video_id": s_it["video_id"], "project_name": s_it.get("project_name"), "reason": reason})
+                continue
+
+            ledger = _apply_flip_to_state(s_it, ledger, from_suspended=True)
+            langs_flipped_this_pass.add(s_lang)
+            flipped.append({**dict(s_it), "auto_released_from_suspended": True})
+
+        all_items = completed_other + suspended_ordered + pending_ordered
         if not dry_run:
-            # Auto-rebalance any remaining pending items against actual flip timestamps (safe wake-from-sleep catch-up!)
             if flipped or deferred:
-                all_items = _rebalance_pending_items_unlocked(all_items, ledger_entries=ledger, now_utc=eval_now)
+                all_items = _rebalance_pending_items_unlocked(all_items, ledger_entries=ledger, now_utc=eval_now, local_tz=local_tz)
                 pending_not_due = [it for it in all_items if it.get("status") == "pending" and parse_utc_iso(it["publish_after_utc"]) > eval_now]
-            save_release_queue(all_items, queue_path=queue_path)
+            if flipped or deferred or suspended_state_dirty:
+                save_release_queue(all_items, queue_path=queue_path)
 
     return {
         "evaluated_at_utc": format_utc_iso(eval_now),
         "dry_run": dry_run,
         "flipped": flipped,
         "deferred": deferred,
+        "suspended_held": suspended_held,
         "pending_not_due_count": len(pending_not_due),
     }
 
@@ -1296,7 +1699,7 @@ def get_release_gate_doctor_report(
 
 
 _LEADING_HYPHEN_VID_VALUE_FLAGS = frozenset(
-    {"--update-video-id", "--reuse-en-id", "--delete-old-editions", "--video-id", "--register-url", "--remove"}
+    {"--update-video-id", "--reuse-en-id", "--delete-old-editions", "--video-id", "--register-url", "--remove", "--suspend", "--resume"}
 )
 
 
@@ -1336,14 +1739,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=["status", "run", "enqueue", "rebalance", "remove", "install-daemon", "doctor"],
-        help="Action: 'status' (default), 'enqueue', 'run', 'rebalance', 'remove', 'install-daemon', or 'doctor'",
+        choices=["status", "run", "enqueue", "prioritize", "suspend", "resume", "rebalance", "remove", "install-daemon", "doctor"],
+        help="Action: 'status' (default), 'enqueue', 'prioritize', 'suspend', 'resume', 'run', 'rebalance', 'remove', 'install-daemon', or 'doctor'",
     )
-    ap.add_argument("--enqueue", dest="flag_enqueue", action="store_true", help="Enqueue into next conflict-free FIFO slot")
+    ap.add_argument("--enqueue", dest="flag_enqueue", action="store_true", help="Enqueue into next conflict-free Priority-FIFO slot")
     ap.add_argument("--enqueue-option-b", action="store_true", help="Atomically enqueue both EN and RU (+18h staggered) Option B editions in FIFO")
-    ap.add_argument("--queue-public", nargs="?", const="auto", metavar="OFFSET_OR_AUTO", help="Queue unlisted -> public flip (default 'auto' FIFO, or floor '+48h')")
+    ap.add_argument("--queue-public", nargs="?", const="auto", metavar="OFFSET_OR_AUTO", help="Queue unlisted -> public flip (default 'auto' FIFO, or floor '+84h')")
     ap.add_argument("--queue-option-b-ru", nargs="?", const="+18h", metavar="OFFSET_OR_AUTO", help="Queue Option B Russian 4K edition public flip (default '+18h' floor in FIFO)")
-    ap.add_argument("--remove", metavar="VIDEO_ID", help="Remove a pending video_id from the FIFO queue and rebalance")
+    ap.add_argument("--priority", choices=["high", "normal", "low"], default=None, help="Queue priority lane ('high' jumps ahead of 'normal'/'low'; default 'normal')")
+    ap.add_argument("--front", action="store_true", help="Place this video at the very front of its priority lane (implies --priority high unless --priority is specified)")
+    ap.add_argument("--suspend", nargs="?", const="__from_ctx__", metavar="VIDEO_ID", help="Park video as 'suspended' in the Dry-Spell Reserve Vault until no newer videos remain")
+    ap.add_argument("--resume", metavar="VIDEO_ID", help="Resume a 'suspended' reserve video back into active FIFO scheduling")
+    ap.add_argument("--remove", metavar="VIDEO_ID", help="Remove a pending or suspended video_id from the queue and rebalance")
     ap.add_argument("--purge-rogue", action="store_true", help="With install-daemon: unload & delete ad-hoc per-chat flip plists/scripts")
     ap.add_argument("--no-daytime-snap", action="store_true", help="Disable snapping overnight slots into 07:30-20:00 local time")
     ap.add_argument("--video-id", help="11-char YouTube video ID or URL")
@@ -1381,6 +1788,56 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"removed": ok, "video_id": extract_video_id(target) or target}, indent=2, ensure_ascii=False))
         return 0
 
+    if args.suspend or args.action == "suspend":
+        vid_arg = None if args.suspend == "__from_ctx__" else (args.suspend or args.video_id)
+        entry_s = suspend_public_release(
+            video_id=vid_arg,
+            project_name=args.project_name,
+            lang=args.lang or "en",
+            priority=args.priority,
+            metadata_path=m_path,
+            project_dir=p_dir,
+            queue_path=q_path,
+            ledger_path=l_path,
+        )
+        print(json.dumps({"suspended": entry_s}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.resume or args.action == "resume":
+        target_r = args.resume or args.video_id
+        if not target_r and (m_path or p_dir):
+            meta_ctx, _ = _resolve_meta_context(metadata_path=m_path, project_dir=p_dir)
+            target_r = meta_ctx.get("published_video_id")
+        if not target_r:
+            ap.error("--resume <VIDEO_ID> or `resume --video-id <VIDEO_ID>` (or --metadata) is required")
+        entry_r = resume_suspended_release(
+            target_r,
+            priority=args.priority,
+            move_to_front=bool(args.front),
+            queue_path=q_path,
+            ledger_path=l_path,
+        )
+        print(json.dumps({"resumed": entry_r}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.action == "prioritize":
+        target_p = args.video_id
+        if not target_p and (m_path or p_dir):
+            meta_ctx, _ = _resolve_meta_context(metadata_path=m_path, project_dir=p_dir)
+            target_p = meta_ctx.get("published_video_id")
+        if not target_p:
+            ap.error("`prioritize` requires --video-id <VIDEO_ID> or --metadata <youtube_metadata.json>")
+        eff_p = args.priority or "high"
+        updated_p = set_queued_release_priority(
+            target_p,
+            priority=eff_p,
+            move_to_front=bool(args.front or eff_p == "high"),
+            queue_path=q_path,
+            ledger_path=l_path,
+        )
+        print(json.dumps({"prioritized": updated_p}, indent=2, ensure_ascii=False))
+        return 0
+
     if args.action == "rebalance":
         rebalanced = rebalance_fifo_release_queue(queue_path=q_path, ledger_path=l_path, snap_daytime=snap_dt)
         print(json.dumps({"rebalanced_pending": rebalanced}, indent=2, ensure_ascii=False))
@@ -1390,6 +1847,8 @@ def main(argv: list[str] | None = None) -> int:
         pair = enqueue_option_b_pair(
             metadata_path=m_path,
             project_dir=p_dir,
+            priority=args.priority,
+            move_to_front=bool(args.front),
             queue_path=q_path,
             ledger_path=l_path,
             snap_daytime=snap_dt,
@@ -1406,6 +1865,8 @@ def main(argv: list[str] | None = None) -> int:
             project_name=args.project_name,
             lang=args.lang or ("ru" if is_opt_b_ru else "en"),
             kind="option_b_ru" if is_opt_b_ru else "public_flip",
+            priority=args.priority,
+            move_to_front=bool(args.front),
             metadata_path=m_path,
             project_dir=p_dir,
             queue_path=q_path,
@@ -1430,15 +1891,29 @@ def main(argv: list[str] | None = None) -> int:
     queue_items = load_release_queue(q_path)
     ledger_items = load_public_release_ledger(l_path)
     pending_items = [it for it in queue_items if it.get("status") == "pending"]
+    suspended_items = [it for it in queue_items if it.get("status") == "suspended"]
     enriched: list[dict[str, Any]] = []
     for pos, it in enumerate(pending_items, 1):
         row = dict(it)
+        row["priority"] = normalize_release_priority(row.get("priority"))
         row["fifo_position"] = pos
         if row.get("publish_after_utc"):
             rem_h = (parse_utc_iso(row["publish_after_utc"]) - now).total_seconds() / 3600.0
             row["hours_until_due"] = round(rem_h, 2)
             row["publish_after_local"] = format_local_human(row["publish_after_utc"])
         enriched.append(row)
+
+    suspended_enriched: list[dict[str, Any]] = []
+    for s_pos, s_it in enumerate(suspended_items, 1):
+        s_row = dict(s_it)
+        s_row["priority"] = normalize_release_priority(s_row.get("priority"))
+        s_row["reserve_position"] = s_pos
+        s_row["blocking_newer_projects"] = detect_unpublished_newer_projects(
+            str(s_row.get("project_name") or ""),
+            ledger_entries=ledger_items,
+            queue_entries=queue_items,
+        )
+        suspended_enriched.append(s_row)
 
     recent_enriched: list[dict[str, Any]] = []
     for lr in ledger_items[-6:]:
@@ -1475,6 +1950,11 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "queue_file": str(get_release_queue_path(q_path)),
                 "ledger_file": str(get_public_release_ledger_path(l_path)),
+                "cadence_policy": {
+                    "same_language_min_spacing_hours": SAME_LANGUAGE_MIN_SPACING_HOURS,
+                    "option_b_sibling_stagger_hours": OPTION_B_RECOMMENDED_STAGGER_HOURS,
+                    "daily_cap_window_hours": DAILY_CAP_WINDOW_HOURS,
+                },
                 "next_open_fifo_slots": {
                     "en_utc": format_utc_iso(next_en),
                     "en_local": format_local_human(next_en),
@@ -1483,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "recent_public_releases": recent_enriched,
                 "queue": enriched,
+                "suspended_reserve": suspended_enriched,
             },
             indent=2,
             ensure_ascii=False,

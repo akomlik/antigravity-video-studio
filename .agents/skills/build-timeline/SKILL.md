@@ -27,12 +27,14 @@ Use `/build-timeline <folder>` to turn an approved `Storyboard.md` into a finish
    mkdir -p ~/Movies/Cache_And_Previews && cd ~/Movies/Cache_And_Previews
    open -a FilmCraft --args --control 9876
    ```
-3. If `Storyboard.md` does not yet exist, run `/storyboard <folder>` first to co-create the narrative arc.
+3. If `Storyboard.md` does not yet exist, is still an unrefined ingest skeleton (`storyboard_status: created_skeleton_needs_refinement`), OR does not yet have an approved **3-Tier Thought-Line & Scene Table (`Short YT Performance` / `Medium Recommended Compromise` / `Full Set Documentary`) with Projected Movie Runtimes** (Article I — mapping 100% of `transcript.md` `#01..#N` utterances), run `/storyboard <folder>` first and **present that 3-Tier Scene & Runtime Table for Alexander's tier/row selection before building `.fcproj`** *(exception: when Alexander explicitly instructs an overnight zero-touch batch to `"make, render, and publish"`, generate the full 3-Tier Table into `Storyboard.md` Section 1b and build the **`Medium (Recommended Compromise)`** tier automatically)*.
 
 ---
 
-### Step 2: The In-Chat Clickable Alignment Card (`ask_question`)
-Before synthesizing voice-over, rendering GPX maps, or building the timeline, prompt Alexander with **one focused question per turn** using `ask_question` (never bundle all 3 into one card, so each choice receives dedicated focus and cannot be accidentally bulk-submitted):
+### Step 2: Unified Side-Panel Multimedia Cockpit (`agvs-cockpit`) — Fast-Path Over Sequential Q&A Cards!
+- **Fast-Path Rule (Zero Multi-Turn Friction Across Build & Publish):** Whenever Alexander already pasted a **Unified Director Recipe** from `<project>_cockpit.html` (which specifies all 8 controls — `lang`, `pub`, `yt_public` [`enqueue_fifo` | `suspend_reserve` | `keep_unlisted` | `keep_private`], `yt_priority` [`normal` | `high_front` | `high` | `low`], `flickr`, `hud`, `archival`, and `flow` [`pause_for_filmcraft_review` | `autopilot_end_to_end`] — plus `cut_tier`, `selected_music`, `selected_stills`, and `kept_scenes`), persist all choices directly into `Storyboard.md` / `youtube_metadata.json`, **skip every sequential `ask_question` / `afplay -t 10` dialog below**, and carry `yt_public` + `yt_priority` + `flickr` straight through `/publish-youtube` and `/publish-flickr`!
+- If Alexander has **not** yet reviewed the Side-Panel Multimedia Cockpit (`agvs-cockpit`) for this project (outside an explicit overnight zero-touch batch), build `<Artifact Directory Path>/<project>_cockpit.html` via `./.venv/bin/agvs-cockpit --spec 04_Project_Catalog/YEAR/<project>/cockpit_spec.json --html-out ...` first so he can audition music hooks, preview stills/illustrations & 5s video clips, and confirm all Stage 1 settings on **one screen**!
+- Use `ask_question` below **only** as a lightweight fallback for a single missing field if Alexander skipped the cockpit:
 
 1. **Question 1: Primary Voice-Over Language**
    - Detect the predominant language spoken in the raw video clips (e.g. Russian, Ukrainian, or English).
@@ -76,6 +78,14 @@ Before synthesizing voice-over, rendering GPX maps, or building the timeline, pr
      - `English Only — 1 Clean 4K EN Master on YouTube (skip _RU render & skip Flickr)`
      - `Special / Director's Cut (Option B) — Dual 4K EN + RU on YouTube (staggered 18–24h; drops Flickr entirely)`
      - `Lab / Gear / Course Drill (release_tier: lab_exercise) — Permanent Unlisted 4K EN Only in "AGVS Filmmaking & Gear Lab"`
+
+5b. **Question 5b: Flickr Viewing Privacy (`flickr_privacy`)** *(Ask whenever `Option A` / Flickr `_RU` is selected and `flickr_privacy` was not already chosen in `/storyboard` or designated restricted in chat)*
+   - Options:
+     - `(Recommended for Routine Cycling Rides) Public on Flickr (is_public=1)`
+     - `Friends & Family Only on Flickr (is_public=0, is_friend=1, is_family=1 — personal / family / restricted)`
+     - `Family Only on Flickr (is_public=0, is_friend=0, is_family=1)`
+     - `Private (Only You) on Flickr`
+   *(Whenever Alexander mentions during chat back-and-forth that a movie is restricted / Family-only / not for wide public, automatically persist `flickr_privacy: "friends_family"` and `audience_restricted: true` into `Storyboard.md`, `timeline_spec.json`, and `youtube_metadata.json` so `/publish-flickr` uploads with those exact restrictions from byte 0 rather than fixing permissions afterward!)*
 
 **Automatic Persistence:** Once Alexander selects his choices and submits the form, the agent writes the selected language, music tracks, HUD setting, and publishing modes (YouTube and Flickr) directly into Section 5 of `Storyboard.md` on disk. **Zero window switching, zero manual file edits.**
 

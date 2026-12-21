@@ -517,7 +517,7 @@ def ensure_polished_movie_still(
     overlays_dir.mkdir(parents=True, exist_ok=True)
     st = src_p.stat()
     is_iphone = is_iphone_camera_still(src_p, raw_dir=raw_dir)
-    sig_payload = f"v3.4_polish:{src_p.name}:{st.st_size}:{int(st.st_mtime)}:16x9={int(crop_to_16x9)}:iph={int(is_iphone)}"
+    sig_payload = f"v3.41_polish:{src_p.name}:{st.st_size}:{int(st.st_mtime)}:16x9={int(crop_to_16x9)}:iph={int(is_iphone)}"
     sig_hash = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:16]
     out_p = overlays_dir / f"polished_{src_p.stem}.jpg"
     meta_p = overlays_dir / f".polished_{src_p.stem}.json"
@@ -548,6 +548,7 @@ def ensure_polished_movie_still(
     if crop_to_16x9 and wc >= hc and abs((float(wc) / float(hc)) - (16.0 / 9.0)) > 0.025:
         focus_u, focus_v = 0.50, 0.47
         face_top_guard: float | None = None
+        face_h_norm: float = 0.08
         if enable_vision:
             try:
                 det_map = detect_still_subjects_batch([src_p], enable_vision=True)
@@ -557,6 +558,11 @@ def ensure_polished_movie_still(
                     focus_u, focus_v = anc["primary"]
                     if anc.get("face_top_v") is not None:
                         face_top_guard = float(anc["face_top_v"])
+                    if det.get("faces"):
+                        face_h_norm = max(0.05, max(float(f.get("h", 0.08)) for f in det["faces"]))
+                    if det.get("humans"):
+                        hum_top = min(max(0.0, float(h_box["y"]) - 0.5 * float(h_box["h"])) for h_box in det["humans"])
+                        face_top_guard = hum_top if face_top_guard is None else min(face_top_guard, hum_top)
             except Exception:
                 pass
 
@@ -566,7 +572,9 @@ def ensure_polished_movie_still(
             cy = int(round(focus_v * hc))
             y0 = max(0, min(hc - new_h, cy - new_h // 2))
             if face_top_guard is not None:
-                min_top_px = max(0, int(round(face_top_guard * hc)) - int(round(0.04 * new_h)))
+                # Reserve full cycling-helmet + Ken Burns zoom headroom (~1.25x face height / >=14% viewport) above eyebrows!
+                helmet_pad_px = max(int(round(0.145 * new_h)), int(round(1.25 * face_h_norm * hc)))
+                min_top_px = max(0, int(round(face_top_guard * hc)) - helmet_pad_px)
                 if y0 > min_top_px:
                     y0 = max(0, min(hc - new_h, min_top_px))
             im = im.crop((0, y0, wc, y0 + new_h))
@@ -914,13 +922,13 @@ def solve_viewport_for_focus(
             if right_after > max_face_x:
                 pos_x -= (right_after - max_face_x)
 
-    # Ensure top of face/helmet has >= 6.5% screen headroom AND chin (`face_bottom_v`) stays <= 89.5% screen height
+    # Ensure top of face/helmet has full cycling-helmet headroom (~1.18x face height) AND chin stays <= 89.5% screen height
     if face_top_v is not None and face_bottom_v is not None:
         head_screen_y = pos_y + k * (float(face_top_v) - 0.5) * src_h
         chin_screen_y = pos_y + k * (float(face_bottom_v) - 0.5) * src_h
-        min_head_y = 0.065 * seq_h
+        face_px_span = max(0.0, chin_screen_y - head_screen_y)
+        min_head_y = min(0.24 * seq_h, max(0.115 * seq_h, 1.18 * face_px_span))
         max_chin_y = 0.895 * seq_h
-        face_px_span = chin_screen_y - head_screen_y
         avail_span = max_chin_y - min_head_y
         if face_px_span > avail_span:
             # Close-up / 3:4 portrait where head-to-chin is tall: center [face_top_v .. face_bottom_v] cleanly!

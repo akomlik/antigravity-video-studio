@@ -393,6 +393,7 @@ def _cmd_illustrate(args: argparse.Namespace, client: Any = None) -> dict[str, A
         saved = generate_vintage_story_illustration(
             prompt=args.prompt,
             output_path=out_file,
+            subject_reference_path=getattr(args, "subject_ref", None),
             era_or_style=args.era_or_style,
             stamp_label=args.stamp_label,
             thinking_level=args.thinking_level,
@@ -476,6 +477,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_ill = sub.add_parser("illustrate", help="Audition Warm Vintage conceptual story cards into .proxies/ai_candidates/")
     p_ill.add_argument("--prompt", required=True, help="Off-camera story beat to illustrate")
+    p_ill.add_argument("--subject-ref", help="Real rider/person reference photo if human figure appears (otherwise draws object/gear cutaway with zero invented face)")
     p_ill.add_argument("--project-dir", help="Target project folder (saves to <project>/.proxies/ai_candidates/)")
     p_ill.add_argument("--output-dir", help="Explicit output directory override")
     p_ill.add_argument("--candidates", type=int, default=2, choices=[1, 2, 3])

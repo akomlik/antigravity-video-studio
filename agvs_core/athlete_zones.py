@@ -156,23 +156,24 @@ def annotate_gpx_with_xert_mpa(
         # Account for Garmin Auto-Pause rest stops (raw_dt > 3.0s at 0 W) so HIE/MPA recovers realistically!
         if raw_dt > 3.0:
             rest_s = min(3600.0, raw_dt - 1.0)
-            tau_rest = 546.0 * math.exp(-0.01 * tp) + 316.0
+            tau_rest = 55.0
             h_rem = hie - (hie - h_rem) * math.exp(-rest_s / tau_rest)
             dt_s = 1.0
         else:
             dt_s = raw_dt
 
-        mpa = tp + (pp - tp) * max(0.0, min(1.0, h_rem / hie))
+        # Baron Biosystems Xert concave MPA-reserve curve: MPA stays near PP at light depletion
+        # and curves downward steeply as HIE approaches exhaustion (matching real Xert Activity Zoom!).
+        dep_frac = max(0.0, min(1.0, (hie - h_rem) / hie))
+        mpa = pp - (pp - tp) * (dep_frac ** 1.85)
         pt["xert_mpa_w"] = round(mpa, 1)
         pt["xert_h_rem_j"] = round(h_rem, 1)
 
         if p_inst > tp:
-            # Xert reserve-limited HIE depletion above TP (capacity factor slows final tail unless P >= MPA)
-            cap_k = max(0.35, min(1.0, (mpa - tp) / max(1.0, pp - tp)))
-            h_rem = max(0.0, h_rem - (p_inst - tp) * dt_s * cap_k)
+            h_rem = max(0.0, h_rem - (p_inst - tp) * dt_s)
         else:
-            # Asymmetric exponential replenishment below TP
-            tau = 546.0 * math.exp(-0.01 * max(0.0, tp - p_inst)) + 316.0
+            # Xert below-TP replenishment: proportional to (TP - P) so 1-2 min of Z1/Z2 restores brief accelerations
+            tau = max(42.0, hie / (2.2 * max(18.0, tp - p_inst)))
             h_rem = min(hie, h_rem + (hie - h_rem) * (1.0 - math.exp(-dt_s / tau)))
 
 
@@ -976,6 +977,475 @@ def render_edge1040_climb_hud_frame(
         hx = sx1 - S(12) - (hb[2] - hb[0])
         draw_heart_icon(d, hx - S(9), sec_strip_y + S(11), S(5), h_col)
         d.text((hx, sec_strip_y + S(4)), hr_foot, font=f_foot, fill=h_col)
+
+    xy = resolve_hud_xy(position, unit_w, unit_h, cw, ch, mx, my)
+    composite_supersampled(canvas, im, pad_ss, xy, ss=ss)
+    return canvas
+
+
+def xert_power_smooth_fill_color(
+    w: float,
+    *,
+    tp_w: float,
+    ltp_w: float,
+    hie_j: float,
+    pp_w: float,
+    mpa_w: float,
+    blend: float = 1.0,
+    bg_rgb: tuple[int, int, int] = PARCHMENT_WELL,
+    vis: float = 1.0,
+) -> tuple[int, int, int, int]:
+    """Continuous Xert `MPA & Power` area-fill color (matching Xert Activity Zoom 1s power chart)."""
+    c_grey = (138, 145, 154)
+    c_blue = (38, 136, 232)
+    c_green = (34, 188, 74)
+    c_yellow = (242, 198, 22)
+    c_orange = (244, 114, 12)
+    c_red = (228, 32, 26)
+    c_purple = (152, 24, 198)
+
+    def _lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], u: float) -> tuple[int, int, int]:
+        u_c = max(0.0, min(1.0, u))
+        return (
+            int(round(a[0] + (b[0] - a[0]) * u_c)),
+            int(round(a[1] + (b[1] - a[1]) * u_c)),
+            int(round(a[2] + (b[2] - a[2]) * u_c)),
+        )
+
+    eff_mpa = max(tp_w + 40.0, mpa_w if mpa_w > tp_w else pp_w)
+    if w <= 0.65 * ltp_w:
+        base = c_grey
+    elif w <= 0.94 * ltp_w:
+        base = _lerp_rgb(c_grey, c_blue, (w - 0.65 * ltp_w) / max(1.0, 0.29 * ltp_w))
+    elif w <= 0.52 * (ltp_w + tp_w):
+        lo_w = 0.94 * ltp_w
+        hi_w = max(lo_w + 1.0, 0.52 * (ltp_w + tp_w))
+        base = _lerp_rgb(c_blue, c_green, (w - lo_w) / (hi_w - lo_w))
+    elif w <= tp_w:
+        base = c_green
+    elif w >= eff_mpa - 0.5:
+        base = c_purple
+    else:
+        tte_s = (hie_j / max(1.0, w - tp_w)) * ((eff_mpa - w) / max(1.0, pp_w - tp_w))
+        if tte_s >= 300.0:
+            base = _lerp_rgb(c_green, c_yellow, min(1.0, (w - tp_w) / max(8.0, 0.14 * tp_w)))
+        elif tte_s >= 150.0:
+            base = _lerp_rgb(c_yellow, c_orange, (300.0 - tte_s) / 150.0)
+        elif tte_s >= 28.0:
+            base = _lerp_rgb(c_orange, c_red, (150.0 - tte_s) / 122.0)
+        else:
+            gap_to_mpa = eff_mpa - w
+            if gap_to_mpa < 22.0:
+                base = _lerp_rgb(c_red, c_purple, (22.0 - gap_to_mpa) / 22.0)
+            else:
+                base = c_red
+
+    b_k = max(0.0, min(1.0, blend))
+    rgb = (
+        int(round(bg_rgb[0] + (base[0] - bg_rgb[0]) * b_k)),
+        int(round(bg_rgb[1] + (base[1] - bg_rgb[1]) * b_k)),
+        int(round(bg_rgb[2] + (base[2] - bg_rgb[2]) * b_k)),
+    )
+    return _scale_alpha((*rgb, 255), vis)
+
+
+def _format_interval_span_label(sec: float, is_metric: bool = False) -> str:
+    s = max(1, int(round(sec)))
+    u_s = "с" if is_metric else "s"
+    if s <= 90:
+        return f"{s}{u_s}"
+    m, rem = divmod(s, 60)
+    if rem == 0:
+        return f"{m}{'м' if is_metric else 'm'}"
+    return f"{m}:{rem:02d}"
+
+
+def render_edge1040_sprint_hud_frame(
+    *,
+    canvas_size: tuple[int, int],
+    layout: str = "landscape",  # "landscape" | "portrait"
+    title: str,
+    is_metric: bool,
+    cur_spd_mph: float,
+    cur_pwr_w: float,
+    cur_lap_avg_w: float | None,
+    cur_peak_w: float,
+    cur_peak_mpa_w: float | None = None,
+    cur_hr_bpm: float,
+    cur_mpa_w: float,
+    cur_s: float,
+    cur_q_s: float,
+    total_s: float,
+    lap_in_s: float,
+    lap_out_s: float,
+    pwr_at_s_fn: Any,
+    mpa_at_s_fn: Any,
+    y_max_w: float,
+    position: str = "bottom_right",
+    ftp_w: float | None = None,
+    lthr_bpm: float | None = None,
+    vis: float = 1.0,
+    ss: int = 1,
+) -> Image.Image:
+    """Render one frame of the generic Edge-1040 Xert Sprint / Timed-Interval Power-Over-Time HUD.
+
+    Displays `[0 .. total_s]` (e.g. `5s pre + 10s sprint + 5s post = 20s`, or `5s + 60s + 5s = 70s`)
+    with 1s Xert-colored power fill, purple `MPA(t)` ceiling curve, dashed red `TP` line, two vertical
+    lap-marker lines at `lap_in_s` and `lap_out_s` (with hatched pre/post margins), and a live 30 fps playhead.
+    """
+    from agvs_core.vintage_cards import load_apple_font
+
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    if vis <= 0.01:
+        return canvas
+
+    sc = cw / 1920.0
+    S = lambda v: max(1, int(round(v * sc * ss))) if v > 0 else 0  # noqa: E731
+
+    zones = load_athlete_zones()
+    eff_ftp = float(ftp_w or zones["ftp_w"])
+    eff_ltp = float(zones.get("ltp_w", round(0.7626 * eff_ftp, 1))) * (eff_ftp / float(zones["ftp_w"]))
+    eff_hie = float(zones.get("hie_j", 19000.0))
+    eff_pp = float(zones.get("pp_w", 821.0))
+    eff_lthr = float(lthr_bpm or zones["lthr_bpm"])
+
+    pz = power_zone_key(cur_pwr_w, eff_ftp, mpa_w=cur_mpa_w)
+    pkz = power_zone_key(cur_peak_w, eff_ftp, mpa_w=(cur_peak_mpa_w if cur_peak_mpa_w is not None else cur_mpa_w))
+    hz = hr_zone_key(cur_hr_bpm, eff_lthr)
+    p_col = xert_zone_color(pz, vis)
+    pk_col = xert_zone_color(pkz, vis)
+    h_col = xert_zone_color(hz, vis)
+    esp = _scale_alpha(ESPRESSO_INK, vis)
+    umb = _scale_alpha(UMBER_INK, vis)
+    div_c = _scale_alpha(WARM_DIVIDER, vis)
+
+    if cur_lap_avg_w is not None:
+        lapz = power_zone_key(cur_lap_avg_w, eff_ftp, mpa_w=cur_mpa_w)
+        lap_col = xert_zone_color(lapz, vis)
+        lap_zbar: tuple[int, int, int, int] | None = lap_col
+        lap_val_txt = f"{cur_lap_avg_w:.0f}"
+    else:
+        lapz = None
+        lap_col = umb
+        lap_zbar = None
+        lap_val_txt = "--"
+
+    if is_metric:
+        spd_txt, u_spd = f"{cur_spd_mph * 1.609344:.1f}", "КМ/Ч"
+        u_pwr, u_lap, u_pk, u_hr = "ВАТТ 1С", "СР. КРУГ", "ПИК ВТ", "УД/М"
+    else:
+        spd_txt, u_spd = f"{cur_spd_mph:.1f}", "MPH"
+        u_pwr, u_lap, u_pk, u_hr = "1S WATTS", "LAP AVG", "PEAK W", "BPM"
+
+    has_lap_markers = (lap_in_s > 0.25) or (lap_out_s < total_s - 0.25)
+    interval_d = max(1.0, lap_out_s - lap_in_s)
+    end_tag_txt = _format_interval_span_label(interval_d, is_metric=is_metric)
+    start_tag_txt = "0с" if is_metric else "0s"
+
+    if has_lap_markers and cur_q_s < lap_in_s - 0.05:
+        rem_pre = max(1, int(math.ceil(lap_in_s - cur_q_s)))
+        phase_txt = f"РАЗГОН -{rem_pre}с" if is_metric else f"LEAD-IN -{rem_pre}s"
+    elif has_lap_markers and cur_q_s > lap_out_s + 0.05:
+        post_e = max(1, int(round(cur_q_s - lap_out_s)))
+        phase_txt = f"ВЫКАТ +{post_e}с" if is_metric else f"RECOVERY +{post_e}s"
+    else:
+        elap = max(0.0, min(interval_d, cur_q_s - lap_in_s))
+        elap_i = int(round(elap))
+        tot_i = max(1, int(round(interval_d)))
+        if tot_i <= 90:
+            u_s = "с" if is_metric else "s"
+            t_pair = f"{elap_i:02d}{u_s} / {tot_i}{u_s}"
+        else:
+            t_pair = f"{elap_i // 60}:{elap_i % 60:02d} / {tot_i // 60}:{tot_i % 60:02d}"
+        phase_txt = f"ИНТЕРВАЛ {t_pair}" if is_metric else f"LAP {t_pair}"
+
+    is_portrait = str(layout or "landscape").strip().lower() == "portrait"
+    mx, my = int(round(46 * sc)), int(round(40 * sc))
+    eff_ymax = max(eff_ftp * 1.8, y_max_w)
+
+    def _draw_power_time_plot(d: ImageDraw.ImageDraw, gx0: int, gy0: int, gx1: int, gy1: int) -> None:
+        gw, gh = gx1 - gx0, gy1 - gy0
+        rad_well = S(8)
+        d.rounded_rectangle(
+            [gx0, gy0, gx1, gy1],
+            radius=rad_well,
+            fill=_scale_alpha((*PARCHMENT_WELL, 255), vis),
+        )
+
+        pad_in = S(2)
+        x_left = gx0 + pad_in
+        x_right = gx1 - pad_in
+        plot_w = max(1, x_right - x_left)
+        plot_bot = gy1 - S(2)
+        plot_top = gy0 + S(5)
+        plot_h = max(10, plot_bot - plot_top)
+
+        def _x_at(sec: float) -> int:
+            u = max(0.0, min(1.0, sec / max(1.0, total_s)))
+            return x_left + int(round(u * plot_w))
+
+        def _y_at_w(watts: float) -> int:
+            u = max(0.0, min(1.0, watts / eff_ymax))
+            return plot_bot - int(round(u * plot_h))
+
+        x_in = _x_at(lap_in_s)
+        x_out = _x_at(lap_out_s)
+        cx = _x_at(cur_s)
+
+        # 1. Xert-style diagonal hatching in the pre-lap (`0..lap_in_s`) and post-lap (`lap_out_s..total_s`) padding margins
+        if has_lap_markers:
+            margin_tint = _scale_alpha((220, 211, 196, 185), vis)
+            hatch_col = _scale_alpha((176, 165, 148, 138), vis)
+            step_h = max(4, S(7))
+            for band_x0, band_x1 in ((x_left, x_in), (x_out, x_right)):
+                if band_x1 - band_x0 > S(3):
+                    band_layer = Image.new("RGBA", (band_x1 - band_x0, gy1 - gy0), (0, 0, 0, 0))
+                    bd = ImageDraw.Draw(band_layer)
+                    bd.rectangle([0, 0, band_x1 - band_x0, gy1 - gy0], fill=margin_tint)
+                    bw_loc, bh_loc = band_x1 - band_x0, gy1 - gy0
+                    for offset in range(-bh_loc, bw_loc + bh_loc, step_h):
+                        bd.line([(offset, bh_loc), (offset + bh_loc, 0)], fill=hatch_col, width=max(1, S(1.1)))
+                    im.alpha_composite(band_layer, (band_x0, gy0))
+
+        for frac in (0.28, 0.56, 0.82):
+            gy_l = gy0 + int(round(frac * gh))
+            d.line([(gx0 + S(5), gy_l), (gx1 - S(5), gy_l)], fill=_scale_alpha((208, 196, 178, 185), vis), width=S(1))
+
+        # 2. Continuous Xert 1s power area fill + crisp top power polyline
+        col_step = max(1, S(2))
+        trace_behind: list[tuple[int, int]] = []
+        trace_ahead: list[tuple[int, int]] = []
+        mpa_pts: list[tuple[int, int]] = []
+
+        for px in range(x_left, x_right, col_step):
+            px_end = min(x_right, px + col_step)
+            u_mid = ((0.5 * (px + px_end)) - x_left) / float(plot_w)
+            t_sec = max(0.0, min(total_s, u_mid * total_s))
+            pw_v = max(0.0, float(pwr_at_s_fn(t_sec)))
+            mpa_v = max(eff_ftp + 40.0, float(mpa_at_s_fn(t_sec)))
+            py = _y_at_w(pw_v)
+            py_mpa = _y_at_w(mpa_v)
+            pt_x = x_left if px == x_left else (x_right if px_end == x_right else px)
+            mpa_pts.append((pt_x, py_mpa))
+
+            bot_y = plot_bot
+            edge_dx = min(px - gx0, gx1 - px_end)
+            if edge_dx < rad_well // 2:
+                bot_y = min(plot_bot, gy1 - S(4))
+
+            behind = px <= cx
+            if py < bot_y and pw_v > 2.0:
+                fill_c = xert_power_smooth_fill_color(
+                    pw_v,
+                    tp_w=eff_ftp,
+                    ltp_w=eff_ltp,
+                    hie_j=eff_hie,
+                    pp_w=eff_pp,
+                    mpa_w=mpa_v,
+                    blend=0.96 if behind else 0.50,
+                    bg_rgb=PARCHMENT_WELL,
+                    vis=vis,
+                )
+                d.rectangle([px, py, px_end, bot_y], fill=fill_c)
+
+            if behind or px <= cx + col_step:
+                if px <= cx:
+                    trace_behind.append((pt_x, py))
+                elif trace_behind and trace_behind[-1][0] < cx:
+                    trace_behind.append((cx, py))
+            if px >= cx - col_step:
+                trace_ahead.append((max(cx, pt_x), py))
+
+        mpa_pts.append((x_right, _y_at_w(max(eff_ftp + 40.0, float(mpa_at_s_fn(total_s))))))
+
+        if len(trace_ahead) >= 2:
+            d.line(trace_ahead, fill=_scale_alpha((88, 74, 60, 190), vis), width=max(1, S(1.6)), joint="curve")
+        if len(trace_behind) >= 2:
+            d.line(trace_behind, fill=esp, width=max(2, S(2.3)), joint="curve")
+
+        # 3. Dashed Red Threshold Power (`TP`) horizontal line + purple `MPA` ceiling curve
+        y_tp = _y_at_w(eff_ftp)
+        tp_col = _scale_alpha((196, 30, 42, 195), vis)
+        dash_w, gap_w = max(3, S(6)), max(2, S(4))
+        for dx_p in range(x_left + S(24), x_right - S(4), dash_w + gap_w):
+            d.line([(dx_p, y_tp), (min(x_right - S(4), dx_p + dash_w), y_tp)], fill=tp_col, width=max(1, S(1.3)))
+        f_ref = load_apple_font("card_title", S(10.5), text="MPA TP ПМ")
+        d.text((x_left + S(5), max(gy0 + S(16), y_tp - S(12))), "TP", font=f_ref, fill=tp_col)
+
+        mpa_col = _scale_alpha((148, 24, 192, 242), vis)
+        if len(mpa_pts) >= 2:
+            d.line(mpa_pts, fill=mpa_col, width=max(2, S(2.2)), joint="curve")
+            mpa_lbl_x = x_left + S(5)
+            if has_lap_markers and (x_in - x_left) < S(44):
+                mpa_lbl_x = x_in + S(18)
+            mpa_idx_lbl = min(len(mpa_pts) - 1, max(0, int(round((mpa_lbl_x - x_left) / max(1, col_step)))))
+            y_mpa_lbl = mpa_pts[mpa_idx_lbl][1]
+            d.text((mpa_lbl_x, min(y_tp - S(14), y_mpa_lbl + S(3))), "MPA", font=f_ref, fill=mpa_col)
+
+        d.rounded_rectangle(
+            [gx0, gy0, gx1, gy1],
+            radius=rad_well,
+            outline=_scale_alpha((180, 166, 146, 255), vis),
+            width=S(1.4),
+        )
+
+        # 4. Two prominent vertical Lap-Marker lines (`lap_in_s` and `lap_out_s`) + top interval boundary pills
+        if has_lap_markers:
+            halo_c = _scale_alpha((250, 246, 238, 215), vis)
+            mark_c = _scale_alpha((34, 26, 20, 248), vis)
+            f_tag = load_apple_font("card_title", S(11.0), text=f"{start_tag_txt} {end_tag_txt}")
+            for xm, lbl in ((x_in, start_tag_txt), (x_out, end_tag_txt)):
+                if x_left + S(2) <= xm <= x_right - S(2):
+                    d.line([(xm, gy0 + S(2)), (xm, plot_bot)], fill=halo_c, width=max(3, S(3.8)))
+                    d.line([(xm, gy0 + S(2)), (xm, plot_bot)], fill=mark_c, width=max(2, S(2.0)))
+                    tb = d.textbbox((0, 0), lbl, font=f_tag)
+                    tw, th = (tb[2] - tb[0]) + S(10), S(15)
+                    ty0 = gy0 + S(3)
+                    tx0 = max(x_left + S(3), min(x_right - tw - S(3), xm - tw // 2))
+                    d.rounded_rectangle([tx0, ty0, tx0 + tw, ty0 + th], radius=S(4), fill=mark_c)
+                    d.text((tx0 + S(5), ty0 + S(1.0)), lbl, font=f_tag, fill=_scale_alpha((250, 246, 238, 255), vis))
+
+        # 5. Live 30 fps moving playhead cursor + Xert-colored dot on the 1s power curve
+        cur_w_inst = max(0.0, float(pwr_at_s_fn(cur_s)))
+        cur_mpa_inst = max(eff_ftp + 40.0, float(mpa_at_s_fn(cur_s)))
+        cur_py = _y_at_w(cur_w_inst)
+        cur_dot_col = xert_zone_color(power_zone_key(cur_w_inst, eff_ftp, mpa_w=cur_mpa_inst), vis)
+        d.line([(cx, gy0 + S(3)), (cx, plot_bot)], fill=esp, width=max(2, S(2.1)))
+        d.ellipse([cx - S(6.2), cur_py - S(6.2), cx + S(6.2), cur_py + S(6.2)], fill=_scale_alpha((252, 249, 242, 238), vis))
+        d.ellipse([cx - S(4.2), cur_py - S(4.2), cx + S(4.2), cur_py + S(4.2)], fill=cur_dot_col, outline=esp, width=S(1.5))
+
+    if not is_portrait:
+        # ---------------- STYLE A: LANDSCAPE EDGE-1040 XERT SPRINT / INTERVAL HUD ----------------
+        unit_w, unit_h = int(round(656 * sc)), int(round(286 * sc))
+        im, d, (sx0, sy0, sx1, sy1), pad_ss = draw_edge1040_parchment_chassis(
+            unit_w, unit_h, ss=ss, portrait_chin=False, vis=vis, font_loader=load_apple_font
+        )
+        f_num = load_apple_font("card_title", S(44), text="0123456789.-")
+        f_unit = load_apple_font("card_title", S(13.5), text=f"{u_spd} {u_pwr} {u_lap} {u_pk} {u_hr}")
+        f_seg = load_apple_font("card_title", S(14.5), text=title)
+        f_meta = load_apple_font("card_title", S(13.0), text=phase_txt)
+
+        cols = [
+            (spd_txt, u_spd, esp, None, False, None),
+            (f"{cur_pwr_w:.0f}", u_pwr, p_col, p_col, False, pz),
+            (lap_val_txt, u_lap, lap_col, lap_zbar, False, lapz),
+            (f"{cur_peak_w:.0f}", u_pk, pk_col, pk_col, False, pkz),
+            (f"{cur_hr_bpm:.0f}", u_hr, h_col, h_col, True, hz),
+        ]
+        sw = sx1 - sx0
+        fracs = [0.0, 0.200, 0.402, 0.604, 0.806, 1.0]
+        row1_bot = sy0 + S(93)
+        num_y, unit_y = sy0 + S(10), sy0 + S(67)
+        for i, (val, unit, colr, zbar, is_hr, skey) in enumerate(cols):
+            cx0 = sx0 + int(round(fracs[i] * sw))
+            cx1 = sx0 + int(round(fracs[i + 1] * sw))
+            ccx = (cx0 + cx1) // 2
+            if i > 0:
+                d.line([(cx0, sy0 + S(5)), (cx0, row1_bot - S(5))], fill=div_c, width=S(1.4))
+            if zbar is not None:
+                d.rounded_rectangle([cx0 + S(6), sy0 + S(2), cx1 - S(6), sy0 + S(6)], radius=S(2), fill=zbar)
+            vb = d.textbbox((0, 0), val, font=f_num)
+            _draw_xert_metric_text(d, (ccx - (vb[2] - vb[0]) // 2, num_y), val, font=f_num, fill=colr, step_key=skey, stroke_px=S(0.9), vis=vis)
+            if is_hr:
+                ub = d.textbbox((0, 0), unit, font=f_unit)
+                uw = ub[2] - ub[0]
+                ux = ccx - (S(15) + uw) // 2
+                draw_heart_icon(d, ux + S(5.5), unit_y + S(7.5), S(5.5), h_col)
+                _draw_xert_metric_text(d, (ux + S(15), unit_y), unit, font=f_unit, fill=h_col, step_key=skey, stroke_px=S(0.6), vis=vis)
+            else:
+                ub = d.textbbox((0, 0), unit, font=f_unit)
+                u_col = zbar if zbar else umb
+                _draw_xert_metric_text(d, (ccx - (ub[2] - ub[0]) // 2, unit_y), unit, font=f_unit, fill=u_col, step_key=skey, stroke_px=S(0.6), vis=vis)
+
+        d.line([(sx0 + S(4), row1_bot), (sx1 - S(4), row1_bot)], fill=div_c, width=S(1.5))
+        in_pad = S(12)
+        hy = row1_bot + S(6)
+        acc_dot = pk_col if pkz == "purple" else _scale_alpha((216, 24, 34, 255), vis)
+        d.ellipse([sx0 + in_pad, hy + S(4), sx0 + in_pad + S(8), hy + S(12)], fill=acc_dot)
+        d.text((sx0 + in_pad + S(13), hy), title, font=f_seg, fill=esp)
+        tb = d.textbbox((0, 0), phase_txt, font=f_meta)
+        d.text((sx1 - in_pad - (tb[2] - tb[0]), hy + S(1)), phase_txt, font=f_meta, fill=umb)
+
+        _draw_power_time_plot(d, sx0 + in_pad, hy + S(24), sx1 - in_pad, sy1 - S(10))
+    else:
+        # ---------------- STYLE B: PORTRAIT EDGE-1040 XERT SPRINT / INTERVAL HUD ----------------
+        unit_w, unit_h = int(round(272 * sc)), int(round(396 * sc))
+        im, d, (sx0, sy0, sx1, sy1), pad_ss = draw_edge1040_parchment_chassis(
+            unit_w, unit_h, ss=ss, portrait_chin=True, vis=vis, font_loader=load_apple_font
+        )
+        sw = sx1 - sx0
+        mid_x = (sx0 + sx1) // 2
+
+        ban_h = S(26)
+        ban_col = _scale_alpha((124, 22, 162, 255) if pkz == "purple" else (38, 44, 54, 255), vis)
+        d.rounded_rectangle([sx0, sy0, sx1, sy0 + ban_h + S(6)], radius=S(8), fill=ban_col)
+        d.rectangle([sx0, sy0 + ban_h, sx1, sy0 + ban_h + S(6)], fill=_scale_alpha(PARCHMENT_SCREEN, vis))
+        f_ban = load_apple_font("card_title", S(12), text=title)
+        short_t = title
+        while len(short_t) > 10 and (d.textbbox((0, 0), short_t, font=f_ban)[2] - d.textbbox((0, 0), short_t, font=f_ban)[0]) > sw - S(22):
+            short_t = " ".join(short_t.split()[:-1])
+        bb = d.textbbox((0, 0), short_t, font=f_ban)
+        d.text((mid_x - (bb[2] - bb[0]) // 2, sy0 + S(5)), short_t, font=f_ban, fill=_scale_alpha((248, 245, 238, 255), vis))
+
+        r1_y = sy0 + ban_h + S(4)
+        f_top_num = load_apple_font("card_title", S(30), text="0123456789.-")
+        f_top_u = load_apple_font("card_title", S(11.5), text=f"{u_lap} {u_pk}")
+        f_phase = load_apple_font("card_title", S(12), text=phase_txt)
+
+        for idx_c, (val_s, sub_s, c_s, sk_s) in enumerate([
+            (lap_val_txt, u_lap, lap_col, lapz),
+            (f"{cur_peak_w:.0f}", u_pk, pk_col, pkz),
+        ]):
+            ax0 = sx0 if idx_c == 0 else mid_x
+            ax1 = mid_x if idx_c == 0 else sx1
+            ccx = (ax0 + ax1) // 2
+            vb = d.textbbox((0, 0), val_s, font=f_top_num)
+            _draw_xert_metric_text(d, (ccx - (vb[2] - vb[0]) // 2, r1_y), val_s, font=f_top_num, fill=c_s, step_key=sk_s, stroke_px=S(0.8), vis=vis)
+            ub = d.textbbox((0, 0), sub_s, font=f_top_u)
+            _draw_xert_metric_text(d, (ccx - (ub[2] - ub[0]) // 2, r1_y + S(34)), sub_s, font=f_top_u, fill=c_s, step_key=sk_s, stroke_px=S(0.5), vis=vis)
+
+        d.line([(mid_x, r1_y + S(4)), (mid_x, r1_y + S(48))], fill=div_c, width=S(1.2))
+        pb = d.textbbox((0, 0), phase_txt, font=f_phase)
+        d.text((mid_x - (pb[2] - pb[0]) // 2, r1_y + S(53)), phase_txt, font=f_phase, fill=umb)
+
+        prof_y0 = r1_y + S(72)
+        prof_y1 = sy1 - S(104)
+        _draw_power_time_plot(d, sx0 + S(8), prof_y0, sx1 - S(8), prof_y1)
+
+        bot_div_y = prof_y1 + S(6)
+        sec_strip_y = sy1 - S(24)
+        d.line([(sx0 + S(4), bot_div_y), (sx1 - S(4), bot_div_y)], fill=div_c, width=S(1.4))
+        d.line([(mid_x, bot_div_y + S(3)), (mid_x, sec_strip_y - S(3))], fill=div_c, width=S(1.4))
+
+        f_bot_num = load_apple_font("card_title", S(36), text="0123456789.-")
+        f_bot_u = load_apple_font("card_title", S(12.5), text=f"{u_pwr} {u_spd}")
+
+        lcx = (sx0 + mid_x) // 2
+        vb_s = d.textbbox((0, 0), spd_txt, font=f_bot_num)
+        d.text((lcx - (vb_s[2] - vb_s[0]) // 2, bot_div_y + S(4)), spd_txt, font=f_bot_num, fill=esp)
+        ub_s = d.textbbox((0, 0), u_spd, font=f_bot_u)
+        d.text((lcx - (ub_s[2] - ub_s[0]) // 2, bot_div_y + S(45)), u_spd, font=f_bot_u, fill=umb)
+
+        rcx = (mid_x + sx1) // 2
+        d.rounded_rectangle([mid_x + S(6), bot_div_y + S(2), sx1 - S(6), bot_div_y + S(5.5)], radius=S(2), fill=p_col)
+        p_val = f"{cur_pwr_w:.0f}"
+        vb_p = d.textbbox((0, 0), p_val, font=f_bot_num)
+        _draw_xert_metric_text(d, (rcx - (vb_p[2] - vb_p[0]) // 2, bot_div_y + S(4)), p_val, font=f_bot_num, fill=p_col, step_key=pz, stroke_px=S(0.9), vis=vis)
+        ub_p = d.textbbox((0, 0), u_pwr, font=f_bot_u)
+        px_l = rcx - (S(13) + (ub_p[2] - ub_p[0])) // 2
+        draw_bolt_icon(d, px_l + S(5), bot_div_y + S(52), S(11), p_col)
+        _draw_xert_metric_text(d, (px_l + S(13), bot_div_y + S(45)), u_pwr, font=f_bot_u, fill=p_col, step_key=pz, stroke_px=S(0.6), vis=vis)
+
+        d.line([(sx0 + S(4), sec_strip_y), (sx1 - S(4), sec_strip_y)], fill=div_c, width=S(1.1))
+        f_foot = load_apple_font("card_title", S(12.5), text=f"0123456789. MPA {u_hr}")
+        mpa_foot = f"MPA {cur_mpa_w:.0f} {'Вт' if is_metric else 'W'}"
+        d.text((sx0 + S(12), sec_strip_y + S(4)), mpa_foot, font=f_foot, fill=_scale_alpha((148, 24, 192, 245), vis))
+        hr_foot = f"{cur_hr_bpm:.0f} {u_hr}"
+        hb = d.textbbox((0, 0), hr_foot, font=f_foot)
+        hx = sx1 - S(12) - (hb[2] - hb[0])
+        draw_heart_icon(d, hx - S(9), sec_strip_y + S(11), S(5), h_col)
+        _draw_xert_metric_text(d, (hx, sec_strip_y + S(4)), hr_foot, font=f_foot, fill=h_col, step_key=hz, stroke_px=S(0.5), vis=vis)
 
     xy = resolve_hud_xy(position, unit_w, unit_h, cw, ch, mx, my)
     composite_supersampled(canvas, im, pad_ss, xy, ss=ss)

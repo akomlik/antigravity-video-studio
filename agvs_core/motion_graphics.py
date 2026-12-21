@@ -663,33 +663,107 @@ def render_animated_power_trace_mov(
     fps: int = 30,
     studio_root: Path | None = None,
 ) -> Path:
-    """Render a live effort card (`V2` overlay): big live watts + %FTP, full-lap power trace with a moving cursor.
+    """Render the generic Edge-1040 Xert Sprint / Timed-Interval Power-Over-Time HUD (`.mov`).
 
-    The full lap shape is always visible (unseen parts dimmed) while the cursor follows the footage on screen via
-    `windows`: `[{"t0": overlay_s, "t1": overlay_s, "lap0": lap_s, "lap1": lap_s}, ...]` — so a 12s clip of an
-    8:48 climb still shows *where in the effort* the viewer is. Replaces (never stacks with) other focal overlays.
+    Supports generic interval windows `[lap_start - pre_pad_s .. lap_end + post_pad_s]`:
+      - Pass `lap_start_idx` + `lap_end_idx` (and optional `pre_pad_s=5.0`, `post_pad_s=5.0`):
+        a `10s` sprint automatically displays a `20s` power-over-time graph (`5s + 10s + 5s`) with
+        two vertical lap markers at `0s` (`+5s`) and `10s` (`+15s`); a `1m` (`60s`) interval displays `70s`, etc.
+      - Or pass `start_idx` + `end_idx` (with optional `pre_pad_s` / `post_pad_s` or `windows` montage cuts).
     """
+    from agvs_core.athlete_zones import (
+        annotate_gpx_with_xert_mpa,
+        load_athlete_zones,
+        render_edge1040_sprint_hud_frame,
+    )
+
     pts_all = gpx_points or []
-    s_idx = max(0, int(ov.get("start_idx", 0)))
-    e_idx = min(len(pts_all) - 1, int(ov.get("end_idx", len(pts_all) - 1)))
+    if len(pts_all) < 6:
+        raise ValueError("animated_power_trace needs a GPX slice (`start_idx`/`end_idx`) of at least 6 points")
+    if "xert_mpa_w" not in pts_all[0]:
+        annotate_gpx_with_xert_mpa(pts_all, tp_w=float(ov["ftp_w"]) if ov.get("ftp_w") else None)
+
+    ls_raw, le_raw = ov.get("lap_start_idx"), ov.get("lap_end_idx")
+    if ls_raw is not None and le_raw is not None:
+        ls_idx = max(0, min(len(pts_all) - 1, int(ls_raw)))
+        le_idx = max(ls_idx + 1, min(len(pts_all) - 1, int(le_raw)))
+        pre_pad_s = max(0.0, float(ov.get("pre_pad_s", 5.0)))
+        post_pad_s = max(0.0, float(ov.get("post_pad_s", 5.0)))
+        t_lap0 = _pt_time_s(pts_all[ls_idx])
+        t_lap1 = _pt_time_s(pts_all[le_idx])
+        if ov.get("start_idx") is not None:
+            s_idx = max(0, int(ov["start_idx"]))
+        else:
+            s_idx = ls_idx
+            while s_idx > 0 and (t_lap0 - _pt_time_s(pts_all[s_idx - 1])) <= pre_pad_s + 0.45:
+                s_idx -= 1
+        if ov.get("end_idx") is not None:
+            e_idx = min(len(pts_all) - 1, int(ov["end_idx"]))
+        else:
+            e_idx = le_idx
+            while e_idx < len(pts_all) - 1 and (_pt_time_s(pts_all[e_idx + 1]) - t_lap1) <= post_pad_s + 0.45:
+                e_idx += 1
+    else:
+        ls_idx, le_idx = None, None
+        s_idx = max(0, int(ov.get("start_idx", 0)))
+        e_idx = min(len(pts_all) - 1, int(ov.get("end_idx", len(pts_all) - 1)))
+
     if e_idx - s_idx < 5:
         raise ValueError("animated_power_trace needs a GPX slice (`start_idx`/`end_idx`) of at least 6 points")
+
     sub = pts_all[s_idx : e_idx + 1]
     t0_abs = _pt_time_s(sub[0])
     xs = [max(0.0, _pt_time_s(p) - t0_abs) for p in sub]
-    lap_total = max(10.0, xs[-1])
+    lap_total = max(5.0, xs[-1])
+
+    if ls_idx is not None and le_idx is not None:
+        lap_in_s = max(0.0, _pt_time_s(pts_all[ls_idx]) - t0_abs)
+        lap_out_s = min(lap_total, max(lap_in_s + 1.0, _pt_time_s(pts_all[le_idx]) - t0_abs))
+    else:
+        pre_p = max(0.0, float(ov.get("pre_pad_s", 0.0)))
+        post_p = max(0.0, float(ov.get("post_pad_s", 0.0)))
+        lap_in_s = min(max(0.0, lap_total - 1.0), pre_p)
+        lap_out_s = max(lap_in_s + 1.0, min(lap_total, lap_total - post_p))
+
+    # 1s rolling power (matching Xert Activity Zoom `Rolling average: 1s`)
     raw_p = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
-    sm_p: list[float] = []
-    for i in range(len(raw_p)):  # 5-point centered smoothing
-        w = raw_p[max(0, i - 2) : i + 3]
-        sm_p.append(sum(w) / len(w))
-    elev = [float(p.get("ele_m", 0.0)) for p in sub]
-    ftp = float(ov.get("ftp_w", 198.0))
-    _sorted_p = sorted(sm_p)
-    p95 = _sorted_p[min(len(_sorted_p) - 1, int(len(_sorted_p) * 0.97))]
-    p_max = max(ftp * 1.75, p95 * 1.08)  # clip rare spikes so the everyday effort shape stays readable
-    e_min, e_max = min(elev), max(elev)
-    e_span = max(5.0, e_max - e_min)
+    mpa_all = [float(p.get("xert_mpa_w", 821.0)) for p in sub]
+    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
+    spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    hr_all = [float(p.get("hr") or 0.0) for p in sub]
+
+    # Cumulative interval average watts inside `[lap_in_s .. lap_out_s]` (None before lap start when pre-padded, locked post-lap)
+    has_pre_pad = lap_in_s > 0.25
+    lap_avg_series: list[float | None] = []
+    _lap_sum = 0.0
+    _lap_cnt = 0
+    for idx_pt, x_pt in enumerate(xs):
+        if has_pre_pad and x_pt < lap_in_s - 0.05:
+            lap_avg_series.append(None)
+        elif x_pt <= lap_out_s + 0.05:
+            _lap_sum += raw_p[idx_pt]
+            _lap_cnt += 1
+            lap_avg_series.append(_lap_sum / max(1, _lap_cnt))
+        else:
+            lap_avg_series.append((_lap_sum / max(1, _lap_cnt)) if _lap_cnt > 0 else raw_p[idx_pt])
+
+    # Running peak watts (and MPA at peak instant) reached up to each second
+    peak_series: list[float] = []
+    peak_mpa_series: list[float] = []
+    _run_pk = -1.0
+    _run_pk_mpa = mpa_all[0] if mpa_all else 821.0
+    for idx_pk, pw_v in enumerate(raw_p):
+        if pw_v >= _run_pk:
+            _run_pk = pw_v
+            _run_pk_mpa = mpa_all[idx_pk]
+        peak_series.append(max(0.0, _run_pk))
+        peak_mpa_series.append(_run_pk_mpa)
+
+    zones = load_athlete_zones()
+    ftp = float(ov.get("ftp_w") or zones.get("ftp_w", 198.0))
+    lthr_bpm = float(ov["lthr_bpm"]) if ov.get("lthr_bpm") else None
+    eff_pp = float(zones.get("pp_w", 821.0))
+    y_max_w = max(eff_pp * 1.07, max(mpa_all) * 1.06, max(raw_p) * 1.08, ftp * 2.0)
 
     def _interp(series: list[float], x_s: float) -> float:
         if x_s <= xs[0]:
@@ -707,157 +781,91 @@ def render_animated_power_trace_mov(
         fr = (x_s - xs[lo]) / span
         return series[lo] * (1.0 - fr) + series[hi] * fr
 
-    dur_s = max(3.0, float(ov.get("dur_s", 12.0)))
-    windows = ov.get("windows") or [{"t0": 0.0, "t1": dur_s, "lap0": 0.0, "lap1": min(lap_total, dur_s)}]
+    def _nearest_idx(x_s: float) -> int:
+        if x_s <= xs[0]:
+            return 0
+        if x_s >= xs[-1]:
+            return len(xs) - 1
+        lo, hi = 0, len(xs) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if xs[mid] <= x_s:
+                lo = mid
+            else:
+                hi = mid
+        return lo if abs(x_s - xs[lo]) <= abs(xs[hi] - x_s) else hi
+
+    dur_s = max(2.0, float(ov.get("dur_s", lap_total)))
+    default_lap1 = lap_total if abs(dur_s - lap_total) <= 2.0 else min(lap_total, dur_s)
+    windows = ov.get("windows") or [{"t0": 0.0, "t1": dur_s, "lap0": 0.0, "lap1": default_lap1}]
     windows = sorted(windows, key=lambda w: float(w["t0"]))
 
-    def _target_lap_s(t_s: float) -> float:
+    def _window_and_lap_s(t_s: float) -> tuple[float, float]:
         for w in windows:
-            if float(w["t0"]) <= t_s <= float(w["t1"]):
-                span = max(1e-6, float(w["t1"]) - float(w["t0"]))
-                return float(w["lap0"]) + (t_s - float(w["t0"])) / span * (float(w["lap1"]) - float(w["lap0"]))
+            wt0, wt1 = float(w["t0"]), float(w["t1"])
+            if wt0 <= t_s <= wt1 + 1e-6:
+                span = max(1e-6, wt1 - wt0)
+                lap0, lap1 = float(w["lap0"]), float(w["lap1"])
+                exact_s = lap0 + (t_s - wt0) / span * (lap1 - lap0)
+                q_local = min(span, math.floor(max(0.0, t_s - wt0) + 1e-6))
+                quant_s = lap0 + (q_local / span) * (lap1 - lap0)
+                return exact_s, quant_s
         prev = [w for w in windows if float(w["t1"]) < t_s]
         if prev:
-            return float(prev[-1]["lap1"])
-        return float(windows[0]["lap0"])
+            last_l = float(prev[-1]["lap1"])
+            return last_l, last_l
+        first_l = float(windows[0]["lap0"])
+        return first_l, first_l
 
-    def _seen_ranges(t_s: float) -> list[tuple[float, float]]:
-        out: list[tuple[float, float]] = []
-        for w in windows:
-            if float(w["t0"]) <= t_s:
-                span = float(w["lap1"]) - float(w["lap0"])
-                frac = min(1.0, (t_s - float(w["t0"])) / max(1e-6, float(w["t1"]) - float(w["t0"])))
-                out.append((float(w["lap0"]), float(w["lap0"]) + span * frac))
-        return out
-
-    style = load_style_preset(ov.get("style_preset") or "tdf_broadcast_dark", studio_root=studio_root)
     is_metric = lang.lower() != "en"
     title = strip_unicode_emojis(
-        (ov.get("title_ru") if lang == "ru" else None) or ov.get("title") or ("УСИЛИЕ" if lang == "ru" else "EFFORT")
+        (ov.get("title_ru") if lang == "ru" else None) or ov.get("title") or ("ИНТЕРВАЛ" if lang == "ru" else "SPRINT INTERVAL")
     )
-    pill_txt = strip_unicode_emojis((ov.get("pill_ru") if lang == "ru" else None) or ov.get("pill") or "")
-
     cw, ch = int(canvas_size[0]), int(canvas_size[1])
-    sc = cw / 1920.0
-    card_w, card_h = int(round(560 * sc)), int(round(300 * sc))
-    base_x, base_y = _resolve_box_xy(
-        ov.get("position", "bottom_right"), card_w, card_h, cw, ch,
-        margin_x=int(round(64 * sc)), margin_y=int(round(60 * sc)),
-    )
-    f_title = load_apple_font("card_title", int(round(21 * sc)), text=title)
-    f_pill = load_apple_font("card_subtitle", int(round(16 * sc)), text=pill_txt or "0123456789:% FTP")
-    f_big = load_apple_font("card_title", int(round(62 * sc)), text="0123456789 WВт")
-    f_mid = load_apple_font("card_title", int(round(26 * sc)), text="0123456789% FTP")
-    f_lbl = load_apple_font("card_subtitle", int(round(15 * sc)), text="0123456789:/ FTP ВремяTIME")
-    total_frames = max(12, int(round(dur_s * fps)))
-    in_s, out_s = 0.40, 0.40
-    state = {"disp": _target_lap_s(0.0)}
-
-    def _mmss(sec: float) -> str:
-        s = int(round(max(0.0, sec)))
-        return f"{s // 60}:{s % 60:02d}"
+    layout = str(ov.get("layout", "landscape"))
+    pos = str(ov.get("position", "bottom_right"))
+    total_frames = max(10, int(round(dur_s * fps)))
+    in_s, out_s = float(ov.get("entry_s", 0.28)), float(ov.get("exit_s", 0.28))
 
     def _frame(f_idx: int) -> Image.Image:
         t_s = f_idx / float(fps)
-        if t_s < in_s:
+        if in_s > 0.01 and t_s < in_s:
             vis = ease_out_cubic(t_s / in_s)
-        elif t_s > dur_s - out_s:
+        elif out_s > 0.01 and t_s > dur_s - out_s:
             vis = 1.0 - ease_in_cubic((t_s - (dur_s - out_s)) / out_s)
         else:
             vis = 1.0
-        canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        if vis <= 0.01:
-            return canvas
-        tgt = _target_lap_s(t_s)
-        state["disp"] += (tgt - state["disp"]) * 0.30  # smooth glide between cuts
-        cur = max(0.0, min(lap_total, state["disp"]))
-        cur_w = _interp(sm_p, cur)
+        cur_s, cur_q_s = _window_and_lap_s(t_s)
+        cur_s = max(0.0, min(lap_total, cur_s))
+        cur_q_s = max(0.0, min(lap_total, cur_q_s))
+        q_idx = _nearest_idx(cur_q_s)
 
-        card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(card)
-        rad = int(round(style["corner_radius_px"] * sc))
-        bw = max(1, int(round(style["border_width_px"] * sc)))
-        d.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=rad,
-                            fill=_scale_alpha(style["card_bg_rgba"], vis),
-                            outline=_scale_alpha(style["border_rgba"], vis), width=bw)
-        pad = int(round(22 * sc))
-        d.text((pad, int(round(14 * sc))), title, font=f_title, fill=_scale_alpha(style["text_primary_rgba"], vis))
-        if pill_txt:
-            pb = d.textbbox((0, 0), pill_txt, font=f_pill)
-            pw, ph = (pb[2] - pb[0]) + int(round(20 * sc)), int(round(26 * sc))
-            px0 = card_w - pad - pw
-            d.rounded_rectangle([px0, int(round(14 * sc)), px0 + pw, int(round(14 * sc)) + ph], radius=ph // 2,
-                                fill=_scale_alpha(style["pill_bg_rgba"], vis))
-            d.text((px0 + int(round(10 * sc)), int(round(17 * sc))), pill_txt, font=f_pill,
-                   fill=_scale_alpha(style["pill_text_rgba"], vis))
-
-        # Live watts + % FTP
-        zcol = _power_zone_color(cur_w, ftp, vis)
-        d.text((pad, int(round(50 * sc))), f"{int(round(cur_w))}", font=f_big, fill=zcol)
-        wb = d.textbbox((pad, int(round(50 * sc))), f"{int(round(cur_w))}", font=f_big)
-        d.text((wb[2] + int(round(8 * sc)), int(round(78 * sc))), "W" if not is_metric else "Вт", font=f_mid,
-               fill=_scale_alpha(style["text_muted_rgba"], vis))
-        pct_txt = f"{int(round(cur_w / ftp * 100))}% FTP"
-        pcb = d.textbbox((0, 0), pct_txt, font=f_mid)
-        d.text((card_w - pad - (pcb[2] - pcb[0]), int(round(78 * sc))), pct_txt, font=f_mid, fill=zcol)
-
-        # Plot
-        gx0, gx1 = pad, card_w - pad
-        gy0, gy1 = int(round(124 * sc)), int(round(248 * sc))
-        gw, gh = gx1 - gx0, gy1 - gy0
-
-        def X(sec: float) -> int:
-            return gx0 + int(round(sec / lap_total * gw))
-
-        def Yp(w: float) -> int:
-            return gy1 - int(round(min(1.0, max(0.0, w) / p_max) * gh))
-
-        # elevation silhouette
-        sil = []
-        n = 90
-        for i in range(n + 1):
-            sec = lap_total * i / n
-            e = (_interp(elev, sec) - e_min) / e_span
-            sil.append((X(sec), gy1 - int(round((0.10 + 0.55 * e) * gh))))
-        d.polygon([(gx0, gy1)] + sil + [(gx1, gy1)], fill=_scale_alpha(style["neatline_rgba"], vis * 0.55))
-        # FTP dashed line
-        y_ftp = Yp(ftp)
-        for x in range(gx0, gx1, int(round(14 * sc))):
-            d.line([(x, y_ftp), (x + int(round(7 * sc)), y_ftp)], fill=_scale_alpha(style["text_muted_rgba"], vis * 0.8),
-                   width=max(1, int(round(2 * sc))))
-        d.text((gx0 + int(round(2 * sc)), y_ftp - int(round(19 * sc))), "FTP", font=f_lbl,
-               fill=_scale_alpha(style["text_muted_rgba"], vis))
-        d.line([(gx0, gy1), (gx1, gy1)], fill=_scale_alpha(style["neatline_rgba"], vis), width=max(1, int(round(2 * sc))))
-
-        seen = _seen_ranges(t_s)
-        steps = max(60, gw // max(1, int(round(3 * sc))))
-        prev_xy = None
-        for i in range(steps + 1):
-            sec = lap_total * i / steps
-            w_v = _interp(sm_p, sec)
-            xy = (X(sec), Yp(w_v))
-            if prev_xy is not None:
-                is_seen = any(a - 0.5 <= sec <= b + 0.5 for a, b in seen)
-                col = _power_zone_color(w_v, ftp, vis) if is_seen else _scale_alpha((176, 186, 198, 120), vis)
-                if is_seen:
-                    d.polygon([(prev_xy[0], gy1), prev_xy, xy, (xy[0], gy1)], fill=_power_zone_color(w_v, ftp, vis * 0.22))
-                d.line([prev_xy, xy], fill=col, width=max(2, int(round((5 if is_seen else 3) * sc))))
-            prev_xy = xy
-
-        # cursor + dot
-        cx = X(cur)
-        d.line([(cx, gy0 - int(round(6 * sc))), (cx, gy1)], fill=_scale_alpha((255, 255, 255, 255), vis * 0.85),
-               width=max(1, int(round(2 * sc))))
-        cy = Yp(cur_w)
-        r_o, r_i = int(round(11 * sc)), int(round(6 * sc))
-        d.ellipse([cx - r_o, cy - r_o, cx + r_o, cy + r_o], fill=_scale_alpha(zcol, vis * 0.35))
-        d.ellipse([cx - r_i, cy - r_i, cx + r_i, cy + r_i], fill=_scale_alpha((255, 255, 255, 255), vis),
-                  outline=zcol, width=max(2, int(round(3 * sc))))
-
-        d.text((pad, int(round(258 * sc))), ("ВРЕМЯ " if is_metric else "TIME ") + f"{_mmss(cur)} / {_mmss(lap_total)}",
-               font=f_lbl, fill=_scale_alpha(style["text_muted_rgba"], vis))
-        canvas.alpha_composite(card, (base_x, base_y))
-        return canvas
+        return render_edge1040_sprint_hud_frame(
+            canvas_size=(cw, ch),
+            layout=layout,
+            title=title,
+            is_metric=is_metric,
+            cur_spd_mph=_interp(spd_sm, cur_q_s),
+            cur_pwr_w=raw_p[q_idx],
+            cur_lap_avg_w=lap_avg_series[q_idx],
+            cur_peak_w=peak_series[q_idx],
+            cur_peak_mpa_w=peak_mpa_series[q_idx],
+            cur_hr_bpm=hr_all[q_idx],
+            cur_mpa_w=mpa_all[q_idx],
+            cur_s=cur_s,
+            cur_q_s=cur_q_s,
+            total_s=lap_total,
+            lap_in_s=lap_in_s,
+            lap_out_s=lap_out_s,
+            pwr_at_s_fn=lambda s_val: _interp(raw_p, s_val),
+            mpa_at_s_fn=lambda s_val: _interp(mpa_all, s_val),
+            y_max_w=y_max_w,
+            position=pos,
+            ftp_w=ftp,
+            lthr_bpm=lthr_bpm,
+            vis=vis,
+            ss=1,
+        )
 
     return _encode_frames_prores4444(out_mov, (cw, ch), fps, total_frames, _frame)
 

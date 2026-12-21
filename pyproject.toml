@@ -30,6 +30,8 @@ agvs-release-queue = "agvs_core.release_pacing:main"
 agvs-hygiene = "agvs_core.storage_hygiene:main"
 agvs-semaphore = "agvs_core.concurrency:main"
 agvs-token-profiler = "agvs_core.token_profiler:main"
+agvs-cockpit = "agvs_core.director_cockpit:main"
+agvs-sync-titles = "agvs_core.title_sync:main"
 
 [project.optional-dependencies]
 dev = [

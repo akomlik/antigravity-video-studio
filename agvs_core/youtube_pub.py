@@ -613,10 +613,16 @@ def build_facebook_promo(
         "ride_title": clean_strava_title,
         "prepend_line": f"🎬 4K Video: {short_yt_url}",
     }
+    share_hold = compute_social_share_hold_window(
+        project_name=project_name,
+        yt_url=yt_url,
+        metadata=meta,
+    )
 
     promo_data: dict[str, Any] = {
         "project_name": project_name,
         "youtube_url": yt_url,
+        "social_share_hold": share_hold,
         "strava": strava_data,
         "options": {
             "option_1_direct_card": {
@@ -656,6 +662,7 @@ def build_facebook_promo(
     md_content = (
         f"# 📱 Social Promotional Copy (≤ 3-Line Visual-First Standard): `{project_name}`\n\n"
         f"> **Target Video:** [{title}]({yt_url})\n\n"
+        f"{share_hold['banner_md']}"
         f"{fb_swap_tip}"
         f"## 🚀 Option 1: 3-Line Direct YouTube Link Card (Default — Do Not Attach Photos)\n```text\n{opt1_body}\n```\n\n"
         f"## 🖼️ Option 2: Native Hero Photo + 2-Line Hook (Max FB Reactions)\n```text\n{opt2_body}\n```\n"
@@ -693,14 +700,205 @@ def build_facebook_promo(
     return promo_data
 
 
+def compute_social_share_hold_window(
+    *,
+    project_name: str,
+    yt_url: str,
+    metadata: dict[str, Any] | None = None,
+    now_utc: Any = None,
+    hold_hours_after_public: float = 24.0,
+) -> dict[str, Any]:
+    """
+    Compute the `+24h after YouTube public flip` hold window for Facebook / WhatsApp YouTube link sharing
+    (preventing logged-out messenger WebView watches from poisoning subsequent logged-in Home-feed CTR,
+    while marking Strava and Flickr `_RU` links immediately safe).
+    """
+    import datetime as dt
+    from agvs_core.release_pacing import (
+        extract_video_id,
+        format_local_human,
+        format_utc_iso,
+        get_public_release_ledger_path,
+        get_release_queue_path,
+        parse_utc_iso,
+    )
+
+    meta = metadata or {}
+    release_tier = _normalize_release_tier_metadata(meta)
+    vid_id = extract_video_id(yt_url) or extract_video_id(meta.get("published_video_id")) or extract_video_id(meta.get("youtube_video_id"))
+    prim_lang = str(meta.get("default_language") or meta.get("primary_language") or "en").strip().lower() or "en"
+    if prim_lang == "uk":
+        prim_lang = "ua"
+
+    if release_tier == "lab_exercise":
+        return {
+            "state": "unlisted_lab_permanent",
+            "hold_hours_after_public": hold_hours_after_public,
+            "public_flip_utc": None,
+            "public_flip_local": None,
+            "safe_external_share_utc": None,
+            "safe_external_share_local": None,
+            "console_headline": "🔒 UNLISTED LAB / STRAVA EDITION — Strava & Flickr links safe now; skip public FB/WhatsApp YT blast.",
+            "banner_md": (
+                "> 🔒 **UNLISTED LAB / STRAVA EDITION:** 🧡 **Strava** & 📸 **Flickr `_RU`** links work immediately. "
+                "Skip public Facebook / WhatsApp YouTube blasts so public-channel Home-feed CTR stays focused on flagship stories.\n\n"
+            ),
+        }
+
+    # 1. Check active pending or suspended reservation in release_queue.json
+    queued_flip_utc: str | None = None
+    is_suspended_reserve = False
+    q_path = get_release_queue_path()
+    if q_path.exists():
+        try:
+            q_raw = json.loads(q_path.read_text(encoding="utf-8"))
+            q_items = q_raw.get("queue", []) if isinstance(q_raw, dict) else q_raw
+            for item in q_items:
+                if not isinstance(item, dict):
+                    continue
+                st = str(item.get("status", "pending"))
+                if st not in ("pending", "suspended"):
+                    continue
+                same_vid = bool(vid_id and item.get("video_id") == vid_id)
+                same_proj = bool(
+                    project_name
+                    and item.get("project_name") == project_name
+                    and str(item.get("lang", "en")).lower() == prim_lang
+                )
+                if same_vid or same_proj:
+                    if st == "suspended":
+                        is_suspended_reserve = True
+                        break
+                    if item.get("publish_after_utc"):
+                        queued_flip_utc = str(item["publish_after_utc"])
+                        break
+        except Exception:
+            pass
+
+    if is_suspended_reserve:
+        return {
+            "state": "suspended_dry_spell_reserve",
+            "hold_hours_after_public": hold_hours_after_public,
+            "public_flip_utc": None,
+            "public_flip_local": None,
+            "safe_external_share_utc": None,
+            "safe_external_share_local": None,
+            "console_headline": "⏸️ SUSPENDED IN DRY-SPELL RESERVE VAULT — Strava & Flickr `_RU` live now; hold public FB/WhatsApp YT blast until auto-released.",
+            "banner_md": (
+                "> ⏸️ **SUSPENDED IN DRY-SPELL RESERVE VAULT (`unlisted`):** Parked behind newer active videos and will auto-flip to `public` "
+                "once the active queue & newer unpublished projects clear (`>= 84h` spacing).  \n"
+                "> **Immediate-Safe Right Now:** 🧡 **Strava** ride link & 📸 **Flickr `_RU`** WhatsApp link.\n\n"
+            ),
+        }
+
+    if queued_flip_utc:
+        flip_dt = parse_utc_iso(queued_flip_utc)
+        safe_dt = flip_dt + dt.timedelta(hours=hold_hours_after_public)
+        flip_local = format_local_human(flip_dt)
+        safe_local = format_local_human(safe_dt)
+        return {
+            "state": "queued_hold_after_flip",
+            "hold_hours_after_public": hold_hours_after_public,
+            "public_flip_utc": format_utc_iso(flip_dt),
+            "public_flip_local": flip_local,
+            "safe_external_share_utc": format_utc_iso(safe_dt),
+            "safe_external_share_local": safe_local,
+            "console_headline": f"⏳ HOLD FACEBOOK / WHATSAPP YT LINK UNTIL: {safe_local} (+{int(hold_hours_after_public)}h after Public Flip at {flip_local})",
+            "banner_md": (
+                f"> ⏳ **HOLD FACEBOOK & WHATSAPP YOUTUBE LINK UNTIL `{safe_local}`** "
+                f"*(+{int(hold_hours_after_public)}h after YouTube Public Flip scheduled for `{flip_local}`)*  \n"
+                f"> **Immediate-Safe Right Now:** 🧡 **Strava** ride link & 📸 **Flickr `_RU`** WhatsApp link. "
+                f"Waiting {int(hold_hours_after_public)}h after the `public` flip lets logged-in YouTube subscribers click organically on their Home feed "
+                f"instead of watching anonymously in Facebook/WhatsApp's in-app browser and later skipping your YouTube impression.\n\n"
+            ),
+        }
+
+    # 2. Check already-public release timestamp in metadata or public_release_ledger.json
+    went_public_utc: str | None = str(meta["went_public_at_utc"]) if meta.get("went_public_at_utc") else None
+    if not went_public_utc:
+        l_path = get_public_release_ledger_path()
+        if l_path.exists():
+            try:
+                l_raw = json.loads(l_path.read_text(encoding="utf-8"))
+                l_items = l_raw.get("releases", []) if isinstance(l_raw, dict) else l_raw
+                for item in reversed(l_items):
+                    if not isinstance(item, dict):
+                        continue
+                    same_vid = bool(vid_id and item.get("video_id") == vid_id)
+                    same_proj = bool(
+                        project_name
+                        and item.get("project_name") == project_name
+                        and str(item.get("lang", "en")).lower() == prim_lang
+                    )
+                    if (same_vid or same_proj) and item.get("went_public_at_utc"):
+                        went_public_utc = str(item["went_public_at_utc"])
+                        break
+            except Exception:
+                pass
+
+    if went_public_utc:
+        flip_dt = parse_utc_iso(went_public_utc)
+        safe_dt = flip_dt + dt.timedelta(hours=hold_hours_after_public)
+        now_dt = parse_utc_iso(now_utc) if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+        flip_local = format_local_human(flip_dt)
+        safe_local = format_local_human(safe_dt)
+        if now_dt < safe_dt:
+            return {
+                "state": "public_cooling_window",
+                "hold_hours_after_public": hold_hours_after_public,
+                "public_flip_utc": format_utc_iso(flip_dt),
+                "public_flip_local": flip_local,
+                "safe_external_share_utc": format_utc_iso(safe_dt),
+                "safe_external_share_local": safe_local,
+                "console_headline": f"⏳ HOLD FACEBOOK / WHATSAPP YT LINK UNTIL: {safe_local} (+{int(hold_hours_after_public)}h after Public Flip at {flip_local})",
+                "banner_md": (
+                    f"> ⏳ **HOLD FACEBOOK & WHATSAPP YOUTUBE LINK UNTIL `{safe_local}`** "
+                    f"*(+{int(hold_hours_after_public)}h after YouTube Public Flip at `{flip_local}`)*  \n"
+                    f"> **Immediate-Safe Right Now:** 🧡 **Strava** & 📸 **Flickr `_RU`**. Holding direct YouTube social blasts for {int(hold_hours_after_public)}h protects Day-1 logged-in Home-feed CTR.\n\n"
+                ),
+            }
+        return {
+            "state": "safe_to_share_now",
+            "hold_hours_after_public": hold_hours_after_public,
+            "public_flip_utc": format_utc_iso(flip_dt),
+            "public_flip_local": flip_local,
+            "safe_external_share_utc": format_utc_iso(safe_dt),
+            "safe_external_share_local": safe_local,
+            "console_headline": f"✅ SAFE TO SHARE ON FACEBOOK / WHATSAPP NOW (>= {int(hold_hours_after_public)}h past Public Flip at {flip_local})",
+            "banner_md": (
+                f"> ✅ **SAFE TO SHARE ON FACEBOOK / WHATSAPP NOW** *(≥ {int(hold_hours_after_public)}h elapsed since YouTube Public Flip at `{flip_local}`)*  \n"
+                f"> *(Share only standout episodes to groups — max 1–2×/week; Flickr `_RU` is always safe for WhatsApp.)*\n\n"
+            ),
+        }
+
+    return {
+        "state": "unlisted_not_queued",
+        "hold_hours_after_public": hold_hours_after_public,
+        "public_flip_utc": None,
+        "public_flip_local": None,
+        "safe_external_share_utc": None,
+        "safe_external_share_local": None,
+        "console_headline": f"⏳ CURRENTLY UNLISTED — Strava & Flickr safe now; if flipping public, wait +{int(hold_hours_after_public)}h AFTER public flip before FB/WhatsApp YT share.",
+        "banner_md": (
+            f"> ⏳ **CURRENTLY `UNLISTED` (NOT YET QUEUED FOR PUBLIC FLIP):** 🧡 **Strava** & 📸 **Flickr `_RU`** links work immediately! "
+            f"If promoting this film to `public`, wait **+{int(hold_hours_after_public)} hours AFTER its `public` flip** before posting the YouTube link to Facebook or WhatsApp "
+            f"(if keeping it permanently `unlisted` as a routine ride log, skip Facebook blasts).\n\n"
+        ),
+    }
+
+
 def print_promo_box(promo: dict[str, Any]) -> None:
     opts = promo.get("options", {})
     opt1 = opts.get("option_1_direct_card", {})
     opt2 = opts.get("option_2_direct_story", {})
     opt4 = opts.get("option_4_mallorca_cycling_group", {})
+    hold = promo.get("social_share_hold") or {}
     print("\n========================================================")
     print("📱 SUGGESTED FACEBOOK PROMOTIONAL COPY")
     print("========================================================")
+    if hold.get("console_headline"):
+        print(hold["console_headline"])
+        print("--------------------------------------------------------")
     print("--- [OPTION 1: PERSONAL FEED (DIRECT LINK CARD)] ---")
     if "strava.com" in opt1.get("post_text", ""):
         print("💡 Tip: If Facebook's preview shows STRAVA.COM instead of YOUTUBE.COM after pasting both links, tap `⇄` (top-left of the preview image)!")
@@ -1416,8 +1614,31 @@ def generate_project_youtube_metadata(
     if release_tier == "lab_exercise":
         metadata["auto_create_playlists"] = True
         metadata["playlist_privacy"] = "public"
+    if json_out.exists():
+        try:
+            prev_meta = json.loads(json_out.read_text(encoding="utf-8"))
+            for keep_key in (
+                "conversation_ids",
+                "strava_previous_title",
+                "strava_synced_title",
+                "strava_crosslinked_video_id",
+                "strava_crosslinked_at",
+                "went_public_at_utc",
+                "flickr_privacy",
+                "audience_restricted",
+            ):
+                if keep_key in prev_meta and keep_key not in metadata:
+                    metadata[keep_key] = prev_meta[keep_key]
+        except Exception:
+            pass
 
     json_out.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        from agvs_core.title_sync import sync_project_titles
+
+        sync_project_titles(proj_dir)
+    except Exception:
+        pass
     promo_out = build_facebook_promo(proj_dir, metadata, live_url=existing_url, edition_urls=existing_editions)
     _assert_youtube_storytelling_and_title_preflight(
         {**metadata, "facebook_promo": promo_out},
@@ -1975,6 +2196,12 @@ def update_existing_video_via_api(
         meta_for_sync["srt_files"] = {}
     if meta_for_sync.get("playlists") or meta_for_sync.get("srt_files"):
         assign_playlists_and_captions(youtube, vid_id, meta_for_sync, meta_path=meta_path)
+    try:
+        from agvs_core.title_sync import sync_project_titles
+
+        sync_project_titles(meta_path.parent, sync_strava=True)
+    except Exception:
+        pass
 
 
 def upload_raw_video(
@@ -2402,6 +2629,12 @@ def output_facebook_promo_after_publish(
 
         promo = build_facebook_promo(meta_path.parent, meta, live_url=live_url, edition_urls=edition_urls)
         print_promo_box(promo)
+        try:
+            from agvs_core.title_sync import sync_project_titles
+
+            sync_project_titles(meta_path.parent)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -2606,6 +2839,9 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-long-title", action="store_true", help="Explicitly bypass the <= 65-char YouTube / <= 52-char Strava mobile title gate")
     p.add_argument("--force-immediate-public", action="store_true", help="Explicitly bypass ReleaseCadenceChallengeError spacing challenges after human confirmation")
     p.add_argument("--enqueue-fifo", action="store_true", help="Upload/keep as unlisted and atomically reserve the next conflict-free project-wide FIFO public slot")
+    p.add_argument("--priority", choices=["high", "normal", "low"], default=None, help="Queue priority lane when --enqueue-fifo or --suspend-reserve is used ('high' jumps ahead of others)")
+    p.add_argument("--front", action="store_true", help="With --enqueue-fifo: jump to the very front of the queue")
+    p.add_argument("--suspend-reserve", action="store_true", help="Upload as unlisted and park in the Dry-Spell Reserve Vault ('suspended' until no newer unpublished videos remain)")
     p.add_argument("--sync-strava", action="store_true", help="Force Strava activity title/link sync even when release_tier == 'lab_exercise'")
     args = p.parse_args(normalize_cli_leading_hyphen_video_ids(argv))
 
@@ -2795,10 +3031,10 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
             allow_long_title=args.allow_long_title,
         )
         yt_url = f"https://www.youtube.com/watch?v={vid_id}"
-        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         if args.enqueue_fifo and release_tier != "lab_exercise" and eff_privacy != "public":
             q_entry = enqueue_public_release(delay_or_iso="auto", video_id=vid_id, lang=prim_lang, metadata_path=meta_path)
             print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')}: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
+        output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         return 0
 
     single_mp4 = _resolve_video_path(meta_path, meta["video_file"])
@@ -2841,9 +3077,20 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         )
         meta["went_public_at_utc"] = rec["went_public_at_utc"]
         rebalance_fifo_release_queue()
+    elif args.suspend_reserve and release_tier != "lab_exercise":
+        from agvs_core.release_pacing import suspend_public_release
+        s_entry = suspend_public_release(video_id=vid_id, lang=prim_lang, priority=args.priority, metadata_path=meta_path)
+        print(f"⏸️ Parked {vid_id} in Dry-Spell Reserve Vault (priority={s_entry.get('priority')}): auto-flips once newer videos clear.")
     elif args.enqueue_fifo and release_tier != "lab_exercise":
-        q_entry = enqueue_public_release(delay_or_iso="auto", video_id=vid_id, lang=prim_lang, metadata_path=meta_path)
-        print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')}: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
+        q_entry = enqueue_public_release(
+            delay_or_iso="auto",
+            video_id=vid_id,
+            lang=prim_lang,
+            priority=args.priority,
+            move_to_front=bool(args.front),
+            metadata_path=meta_path,
+        )
+        print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')} [{q_entry.get('priority')}]: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     register_in_archive_index(meta, yt_url)
     output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)

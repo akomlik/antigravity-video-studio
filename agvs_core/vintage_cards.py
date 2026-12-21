@@ -646,12 +646,16 @@ def draw_vintage_card(
         else (accent_color[0], accent_color[1], accent_color[2], min(255, max(155, int(round(eff_bg_alpha * 1.55)))))
     )
 
-    pad = 48
+    sc = min(canvas.width / 3840.0, canvas.height / 2160.0)
+    pad = max(12, int(round(48 * sc)))
+    blur_r = max(3, int(round(14 * sc)))
+    off_x = max(1, int(round(6 * sc)))
+    off_y = max(2, int(round(10 * sc)))
     s_img = Image.new("RGBA", (cw + pad * 2, ch + pad * 2), (0, 0, 0, 0))
     s_draw = ImageDraw.Draw(s_img)
     s_draw.rounded_rectangle([pad, pad, pad + cw, pad + ch], radius=radius, fill=(25, 20, 16, shadow_alpha))
-    s_blur = s_img.filter(ImageFilter.GaussianBlur(14))
-    canvas.alpha_composite(s_blur, (x0 - pad + 6, y0 - pad + 10))
+    s_blur = s_img.filter(ImageFilter.GaussianBlur(blur_r))
+    canvas.alpha_composite(s_blur, (x0 - pad + off_x, y0 - pad + off_y))
 
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle([x0, y0, x1, y1], radius=radius, fill=fill_col, outline=border_col, width=3)
@@ -1858,7 +1862,7 @@ def render_translation_subtitle_card(
         calc_h = max(int(round(200 * sy)), pad_top + len(trans_lines) * line_h + pad_bot)
         card_h = max(calc_h, card_height) if card_height else calc_h
 
-        x0 = int(round(96 * sx))
+        x0 = int(round(160 * sx))
         y0 = min(int(round(1750 * sy)), max(int(round(1380 * sy)), h - int(round(108 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 
@@ -1923,7 +1927,7 @@ def render_translation_subtitle_card(
         )
         card_h = max(calc_h, card_height) if card_height else calc_h
 
-        x0 = int(round(96 * sx))
+        x0 = int(round(160 * sx))
         y0 = min(int(round(1700 * sy)), max(int(round(1320 * sy)), h - int(round(104 * sy)) - card_h))
         x1, y1 = x0 + card_w, y0 + card_h
 

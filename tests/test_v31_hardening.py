@@ -699,13 +699,13 @@ def test_release_cadence_challenge_guards_all_four_collisions_and_force_override
             ledger_path=ledger_p,
         )
 
-    # Same-Language after 38h -> passes cleanly!
+    # Same-Language after 86h (>= 84h / 3.5-day cadence) -> passes cleanly!
     check_public_release_cadence(
         project_name="2026-12-12_Ceviche_Dinner",
         lang="en",
         release_tier="main_feature",
         target_privacy="public",
-        now_utc=t0 + dt.timedelta(hours=38),
+        now_utc=t0 + dt.timedelta(hours=86),
         ledger_path=ledger_p,
     )
 
