@@ -117,12 +117,12 @@ With **Google AI Ultra (`Gemini 4 Carbon / Argon`)**, run the entire Stage 0 co-
    - Append any new people, companions, recurring gear/wardrobe, or cross-year links into `./my_digital_brain.md`.
 4. **Step 4 (Cockpit Part 1 — Story, Scenes & Visual Creative Audition via `./.venv/bin/agvs-cockpit --stage creative`):**
    - Author `04_Project_Catalog/YEAR/<project>/cockpit_spec.json` containing:
-     - `settings` (`primary_language`, `hud_mode`, `execution_flow`),
+     - `settings` (`primary_language` supporting `en`, `ru`, one-off `es` / `ua` / `tr` / custom ISO, or `none`; `subtitle_languages` defaulting to `["en", "ua", "ru"]` with 1-click toggles for `es`, `tr`, `de`, `fr`, `it`, or `+ Add ISO`; `hud_mode`; `execution_flow`),
      - `music_candidates` (4–6 unused tracks from Epidemic Sound / `03_Audio_Library/01_Curated_BGM/` / `personal_music/`),
      - `treatment_groups` (**Side-by-Side Visual Archival & AI Treatment Examples** — whenever historical B&W scans or off-camera story beats exist, pre-render the actual visual variants [e.g. *Original B&W* vs. *Animated B&W→Color Memory Dissolve* vs. *Colorized Still*, or *Real Camera Frame* vs. *Warm Vintage Illustration* vs. *Skip*] so Alexander compares real pixels rather than guessing from a text label!),
      - `stills` (curated stills & Lightroom flashbacks),
      - `scenes` (all `TL-00 .. TL-N` rows mapping 100% of `transcript.md` `#01..#N` with `preview_src`, `preview_start_s`, `rotation_deg`, and `short` / `medium` / `full` tier durations + descriptions),
-     - `platforms` (orthogonal per-platform columns: `youtube_en`, `youtube_ru`, `flickr` — revealed immediately if Alexander toggles `1-Shot Autopilot`, or shown in **Cockpit Part 2** after `.fcproj` + `qa_critic` + thumbnails are built!).
+     - `platforms` (orthogonal per-platform columns: `youtube_en`, `youtube_ru`, `flickr`, plus `+ Add Column` for one-offs like `youtube_es` or `vimeo` — revealed immediately if Alexander toggles `1-Shot Autopilot`, or shown in **Cockpit Part 2** after `.fcproj` + `qa_critic` + thumbnails are built!).
    - Register `<Artifact Directory Path>/<project>_cockpit_part1.html` via `write_file` (`Content: "<!-- AGVS_COCKPIT_PART1 -->"`, `ArtifactMetadata: {UserFacing: true, RequestFeedback: false, Summary: "..."}`), then populate it in `0` LLM base64 tokens:
      ```bash
      ./.venv/bin/agvs-cockpit --spec "04_Project_Catalog/YEAR/<project>/cockpit_spec.json" --stage creative --html-out "<Artifact Directory Path>/<project>_cockpit_part1.html"

@@ -2,8 +2,8 @@
 Two-Stage Self-Contained Side-Panel Multimedia Director Cockpit (`agvs-cockpit`).
 
 Eliminates 1990s-style multi-turn chat Q&A cards by splitting decisions along their natural dependency boundary:
-  - **Part 1 (`--stage creative`, Stage 0 / `/storyboard` -> `/build-timeline`):**
-      * Primary VO Language, Telemetry HUD Mode, and Review-Gate vs. Autopilot toggle
+    - **Part 1 (`--stage creative`, Stage 0 / `/storyboard` -> `/build-timeline`):**
+      * Primary VO Language (`EN` / `RU` + one-off `ES`, `UA`, `TR`, or any custom ISO code) & CC Subtitles (`.srt` defaults `EN / UA / RU` + 1-click `ES`, `TR`, `DE`, `FR`, `IT`, or `+ Add ISO`), Telemetry HUD Mode, and Review-Gate vs. Autopilot toggle
       * 1-Click Stereo Music Candidate Audition Deck (`18s` scrubbable hooks)
       * Side-by-Side Visual Archival & AI Treatment Comparison Groups (click to zoom/play actual
         rendered examples — e.g. Original B&W vs. B&W->Color Memory Dissolve video vs. Colorized Still,
@@ -12,13 +12,13 @@ Eliminates 1990s-style multi-turn chat Q&A cards by splitting decisions along th
       * 3-Tier Click-to-Play Scene Matrix (`Short YT` / `Medium Compromise` / `Full Documentary`)
         with `5s` upright video+audio previews and live Projected Movie Runtime.
   - **Part 2 (`--stage publish`, Pre-Render & Multi-Platform Release Gate after timeline/QA build):**
-      * Live Editable YouTube Title (`<= 65` chars) with instant preview of Synced Strava Title (`<= 52` chars)
-        and Tight Antigravity Sidebar Chat Name (`YYYY-MM-DD <Short Hook>`)
+      * Live Editable YouTube Title (`<= 65` chars) with instant preview of Synced Strava Title (`<= 52` chars),
+        Tight Antigravity Sidebar Chat Name (`YYYY-MM-DD <Short Hook>`), CC Subtitles & Metadata Localizations bar (`EN / UA / RU` defaults + one-offs), and optional extra localized titles
       * Side-by-Side Click-to-Zoom Composite Thumbnails (`EN` / `RU`) with `P0` Identity QA badge
-      * Orthogonal Per-Platform Publishing Columns (`YouTube EN`, `YouTube RU`, `Flickr`, and extensible
-        future platforms) where every platform column shares the exact same uniform controls:
+      * Orthogonal Per-Platform Publishing Columns (`YouTube EN`, `YouTube RU`, `Flickr`, plus `+ Add Edition / Platform Column`
+        for one-offs like `YouTube ES` or `Vimeo`) where every platform column shares the exact same uniform controls:
           1. `Publish?` (`☑ Enable / Skip`)
-          2. `Audio Track` (`en` / `ru` / `music_only`)
+          2. `Audio Track` (`en` / `ru` / `es` / `ua` / `tr` / custom ISO / `music_only`)
           3. `Resolution` (`4k_uhd` / `1080p_hd` / `9x16_vertical`, with duration-aware file-size check)
           4. `Visibility / Privacy` (`public` / `unlisted` / `private` / `unlisted_gear_lab` or Flickr `public` / `friends_family` / `family` / `private`)
           5. `Flip-to-Public Policy` (`enqueue_84h_fifo` / `stagger_after_primary_18h` / `suspend_reserve` / `no_flip` / `na`)
@@ -37,7 +37,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from agvs_core.config import (
     find_binary,
@@ -116,11 +116,49 @@ class CockpitSceneRow(BaseModel):
     default_tier: Literal["short", "medium", "full"] = "medium"
 
 
+DEFAULT_SUBTITLE_LANGUAGES: tuple[str, ...] = ("en", "ua", "ru")
+
+
+def _normalize_lang_code(code: str, *, default: str = "en") -> str:
+    cleaned = (code or "").strip().lower().replace("_", "-")
+    return cleaned or default
+
+
+def _normalize_subtitle_list(codes: list[str] | None) -> list[str]:
+    if codes is None:
+        return list(DEFAULT_SUBTITLE_LANGUAGES)
+    out: list[str] = []
+    for raw in codes:
+        c = (raw or "").strip().lower().replace("_", "-")
+        if c and c not in ("none", "music_only", "music-only") and c not in out:
+            out.append(c)
+    return out
+
+
 class CockpitCreativeSettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    primary_language: Literal["en", "ru", "none"] = "en"
+    primary_language: str = Field(
+        default="en",
+        description="Primary VO & editing unit language ('en', 'ru', 'es', 'ua', 'tr', custom ISO code, or 'none')",
+    )
+    subtitle_languages: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_SUBTITLE_LANGUAGES),
+        description="CC .srt & YouTube metadata localization tracks (studio default: ['en', 'ua', 'ru'])",
+    )
     hud_mode: Literal["auto", "always_on", "off"] = "auto"
     execution_flow: Literal["pause_for_part2_and_filmcraft", "autopilot_end_to_end"] = "pause_for_part2_and_filmcraft"
+
+    @field_validator("primary_language", mode="before")
+    @classmethod
+    def _clean_primary_lang(cls, v: Any) -> str:
+        return _normalize_lang_code(str(v) if v is not None else "en", default="en")
+
+    @field_validator("subtitle_languages", mode="before")
+    @classmethod
+    def _clean_subtitles(cls, v: Any) -> list[str]:
+        if v is None:
+            return list(DEFAULT_SUBTITLE_LANGUAGES)
+        return _normalize_subtitle_list(list(v))
 
 
 class PlatformVisibilityOption(BaseModel):
@@ -132,7 +170,7 @@ class PlatformVisibilityOption(BaseModel):
 class CockpitPlatformColumn(BaseModel):
     """
     Uniform orthogonal column for any publishing destination (`YouTube EN`, `YouTube RU`, `Flickr`,
-    and future `Instagram`, `Vimeo`, `Google Drive`, etc.).
+    one-off `YouTube ES`, and future `Instagram`, `Vimeo`, `Google Drive`, etc.).
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -140,7 +178,10 @@ class CockpitPlatformColumn(BaseModel):
     label: str
     icon_badge: str = ""
     enabled: bool = True
-    audio_track: Literal["en", "ru", "music_only"] = "en"
+    audio_track: str = Field(
+        default="en",
+        description="Audio edition ('en', 'ru', 'es', 'ua', 'tr', custom ISO code, or 'music_only')",
+    )
     resolution: Literal["4k_uhd", "1080p_hd", "9x16_vertical"] = "4k_uhd"
     max_size_mb: Optional[int] = Field(default=None, description="Platform upload size cap in MB (e.g. 980 for Flickr)")
     visibility: str = "unlisted"
@@ -149,6 +190,14 @@ class CockpitPlatformColumn(BaseModel):
     flip_policy: Literal["enqueue_84h_fifo", "stagger_after_primary_18h", "suspend_reserve", "no_flip", "na"] = "enqueue_84h_fifo"
     next_open_slot_hint: str = ""
     priority: Literal["normal", "high_front", "high", "low"] = "normal"
+
+    @field_validator("audio_track", mode="before")
+    @classmethod
+    def _clean_audio_track(cls, v: Any) -> str:
+        raw = (str(v) if v is not None else "en").strip().lower()
+        if raw in ("music-only", "none"):
+            return "music_only"
+        return raw.replace("_", "-") if raw != "music_only" else "music_only"
 
 
 class CockpitThumbnailPreview(BaseModel):
@@ -164,6 +213,10 @@ class CockpitPackagingSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
     youtube_title_en: str = ""
     youtube_title_ru: str = ""
+    localized_titles: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional extra localized YouTube titles keyed by ISO code (e.g. {'es': '...', 'tr': '...'})",
+    )
     timeline_duration_s: float = 0.0
     qa_summary: str = ""
     thumbnails: list[CockpitThumbnailPreview] = Field(default_factory=list)
@@ -502,14 +555,14 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       <!-- PART 1 CREATIVE BAR (Only shown in creative / combined stage) -->
       <div id="creativeTopControls" class="space-y-3 hidden">
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2.5 border-t border-[var(--card-border)] text-xs">
-          <label class="space-y-1">
+          <div class="space-y-1">
             <span class="text-[var(--muted-foreground)] font-medium block">Primary Editing / VO Language</span>
-            <select id="selLang" onchange="updateCreativeSettings()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-              <option value="en">English (Imperial mi / ft / mph)</option>
-              <option value="ru">Russian (Metric km / m / km/h)</option>
-              <option value="none">No Voice-Over (Music + Live Ambience)</option>
-            </select>
-          </label>
+            <select id="selLang" onchange="onPrimaryLangSelectChange(this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs"></select>
+            <div id="customVoLangBox" class="hidden flex items-center gap-1.5 pt-1">
+              <input id="inpCustomVoLang" type="text" maxlength="10" placeholder="ISO code (e.g. pt, pl, it)" onkeydown="if(event.key==='Enter'){event.preventDefault();applyCustomVoLang();}" class="flex-1 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs font-mono" />
+              <button type="button" onclick="applyCustomVoLang()" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">Set VO</button>
+            </div>
+          </div>
           <label class="space-y-1">
             <span class="text-[var(--muted-foreground)] font-medium block">Telemetry HUD Mode</span>
             <select id="selHud" onchange="updateCreativeSettings()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
@@ -525,6 +578,18 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
               <option value="autopilot_end_to_end">1-Shot Autopilot (Configure Publishing Matrix Now)</option>
             </select>
           </label>
+        </div>
+
+        <!-- CC SUBTITLES & METADATA LOCALIZATIONS (.SRT) BAR (PART 1) -->
+        <div class="pt-2.5 border-t border-[var(--card-border)] space-y-1.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="font-medium text-[var(--muted-foreground)]">CC Subtitles &amp; YouTube Localizations (<code class="text-[var(--code-foreground)]">.srt</code>)</span>
+              <span class="text-[var(--muted-foreground)] ml-1.5">— Defaults: <strong class="text-[var(--foreground)]">EN / UA / RU</strong>; toggle one-offs (<strong class="text-[var(--foreground)]">ES, TR, …</strong>) anytime</span>
+            </div>
+            <button type="button" onclick="resetDefaultSubtitles()" class="text-xs font-mono text-[var(--primary)] hover:underline">Reset EN/UA/RU</button>
+          </div>
+          <div id="subtitlesBarCreative" class="flex flex-wrap items-center gap-1.5"></div>
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--card-border)]">
@@ -661,13 +726,41 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           <div id="thumbsRow" class="grid grid-cols-2 gap-2.5 pt-1"></div>
         </div>
       </div>
+
+      <!-- CC SUBTITLES & ONE-OFF LOCALIZATIONS (.SRT) BAR (PART 2) -->
+      <div class="pt-3 border-t border-[var(--card-border)] space-y-2 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="font-semibold">CC Subtitles &amp; YouTube Metadata Localizations (<code class="text-[var(--code-foreground)]">.srt</code>)</span>
+            <span class="text-[var(--muted-foreground)] ml-1.5">— Studio defaults <strong class="text-[var(--foreground)]">EN / UA / RU</strong> + 1-click one-offs (<strong class="text-[var(--foreground)]">ES, TR, …</strong>)</span>
+          </div>
+          <button type="button" onclick="resetDefaultSubtitles()" class="text-xs font-mono text-[var(--primary)] hover:underline">Reset EN/UA/RU</button>
+        </div>
+        <div id="subtitlesBarPublish" class="flex flex-wrap items-center gap-1.5"></div>
+        <div id="extraLocalizedTitlesBox" class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 hidden"></div>
+      </div>
     </div>
 
     <!-- 6. ORTHOGONAL MULTI-PLATFORM PUBLISHING MATRIX (COLUMNS = PLATFORMS) -->
     <div id="sec-platforms" class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden hidden">
-      <div class="p-4 border-b border-[var(--card-border)]">
-        <h2 class="text-sm font-semibold">Multi-Platform Publishing Matrix — Independent Per-Platform Columns</h2>
-        <p class="text-xs text-[var(--muted-foreground)]">No rigid "Option A / B" bundles — enable any combination of platforms and pick Visibility, Resolution, Public-Flip Policy, and Queue Priority independently per column.</p>
+      <div class="p-4 border-b border-[var(--card-border)] flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 class="text-sm font-semibold">Multi-Platform Publishing Matrix — Independent Per-Platform Columns</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">No rigid "Option A / B" bundles — enable any combination of platforms and pick Audio Edition, Resolution, Visibility, Public-Flip Policy, and Priority per column.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
+          <select id="selAddPlatformPreset" onchange="onAddPlatformPresetChange()" class="rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+            <option value="yt_es">+ YouTube (ES · Spanish 4K)</option>
+            <option value="yt_custom">+ YouTube (Custom Lang 4K)</option>
+            <option value="vimeo">+ Vimeo (4K Master)</option>
+            <option value="instagram">+ Instagram / Reels (9:16)</option>
+            <option value="gdrive">+ Google Drive (4K Share)</option>
+          </select>
+          <input id="inpAddPlatformLang" type="text" maxlength="10" placeholder="ISO (e.g. tr)" class="hidden w-24 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1.5 text-xs font-mono" />
+          <button type="button" onclick="addPlatformColumn()" class="px-2.5 py-1.5 rounded-md text-xs font-semibold border border-[var(--primary)] text-[var(--primary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">
+            + Add Column
+          </button>
+        </div>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left border-collapse text-xs">
@@ -722,12 +815,168 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     const STILL_ITEMS = SPEC.stills || [];
     const SCENES = SPEC.scenes || [];
     const PLATFORMS = SPEC.platforms || [];
-    const PACKAGING = Object.assign({ youtube_title_en: "", youtube_title_ru: "", timeline_duration_s: 0, qa_summary: "", thumbnails: [] }, SPEC.packaging || {});
+    const PACKAGING = Object.assign({ youtube_title_en: "", youtube_title_ru: "", localized_titles: {}, timeline_duration_s: 0, qa_summary: "", thumbnails: [] }, SPEC.packaging || {});
+    PACKAGING.localized_titles = Object.assign({}, PACKAGING.localized_titles || {});
     const settings = Object.assign({
       primary_language: "en",
+      subtitle_languages: ["en", "ua", "ru"],
       hud_mode: "auto",
       execution_flow: "pause_for_part2_and_filmcraft"
     }, SPEC.settings || {});
+    if (!Array.isArray(settings.subtitle_languages)) {
+      settings.subtitle_languages = ["en", "ua", "ru"];
+    }
+
+    const KNOWN_LANGUAGES = [
+      { code: "en", short: "EN", name: "English", units: "Imperial mi/ft/mph", isDefaultSub: true },
+      { code: "ua", short: "UA", name: "Ukrainian", units: "Metric · YT uk", isDefaultSub: true },
+      { code: "ru", short: "RU", name: "Russian", units: "Metric km/m/km/h", isDefaultSub: true },
+      { code: "es", short: "ES", name: "Spanish", units: "Metric · Español", isDefaultSub: false },
+      { code: "tr", short: "TR", name: "Turkish", units: "Metric · Türkçe", isDefaultSub: false },
+      { code: "de", short: "DE", name: "German", units: "Metric · Deutsch", isDefaultSub: false },
+      { code: "fr", short: "FR", name: "French", units: "Metric · Français", isDefaultSub: false },
+      { code: "it", short: "IT", name: "Italian", units: "Metric · Italiano", isDefaultSub: false }
+    ];
+
+    function getLangMeta(code) {
+      const c = (code || "").trim().toLowerCase();
+      const found = KNOWN_LANGUAGES.find(l => l.code === c);
+      if (found) return found;
+      return { code: c, short: c.toUpperCase(), name: c.toUpperCase(), units: "Metric", isDefaultSub: false };
+    }
+
+    function ensureSubtitleChecked(code) {
+      const c = (code || "").trim().toLowerCase();
+      if (!c || c === "none" || c === "music_only" || c === "__custom__") return;
+      if (!settings.subtitle_languages.includes(c)) {
+        settings.subtitle_languages.push(c);
+      }
+    }
+
+    // Ensure initial primary VO language is automatically present in subtitles if voiced
+    if (settings.primary_language && settings.primary_language !== "none") {
+      ensureSubtitleChecked(settings.primary_language);
+    }
+
+    function renderPrimaryLangDropdown() {
+      const sel = document.getElementById("selLang");
+      if (!sel) return;
+      const voCodes = ["en", "ru", "es", "ua", "tr"];
+      const cur = (settings.primary_language || "en").toLowerCase();
+      if (cur !== "none" && !voCodes.includes(cur)) {
+        voCodes.push(cur);
+      }
+      const optsHtml = voCodes.map(c => {
+        const m = getLangMeta(c);
+        const unitTag = c === "en" ? "Imperial mi / ft / mph" : `Metric km / m / km/h${c === "ru" ? "" : " · One-Off"}`;
+        return `<option value="${m.code}" ${cur === m.code ? "selected" : ""}>${m.name} (${m.short} · ${unitTag})</option>`;
+      });
+      optsHtml.push(`<option value="none" ${cur === "none" ? "selected" : ""}>No Voice-Over (Music + Live Ambience)</option>`);
+      optsHtml.push(`<option value="__custom__">+ Custom VO Language (ISO code)...</option>`);
+      sel.innerHTML = optsHtml.join("");
+    }
+
+    function onPrimaryLangSelectChange(val) {
+      const box = document.getElementById("customVoLangBox");
+      if (val === "__custom__") {
+        if (box) {
+          box.classList.remove("hidden");
+          document.getElementById("inpCustomVoLang")?.focus();
+        }
+        return;
+      }
+      if (box) box.classList.add("hidden");
+      settings.primary_language = val;
+      ensureSubtitleChecked(val);
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      renderPlatforms();
+      updateCreativeSettings();
+    }
+
+    function applyCustomVoLang() {
+      const inp = document.getElementById("inpCustomVoLang");
+      const raw = (inp?.value || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+      if (!raw) return;
+      settings.primary_language = raw;
+      ensureSubtitleChecked(raw);
+      if (inp) inp.value = "";
+      document.getElementById("customVoLangBox")?.classList.add("hidden");
+      renderPrimaryLangDropdown();
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      renderPlatforms();
+      updateSummaryAndRecipe();
+    }
+
+    function toggleSubtitleLang(code) {
+      const c = (code || "").trim().toLowerCase();
+      if (!c) return;
+      const idx = settings.subtitle_languages.indexOf(c);
+      if (idx >= 0) {
+        settings.subtitle_languages.splice(idx, 1);
+      } else {
+        settings.subtitle_languages.push(c);
+      }
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      updateSummaryAndRecipe();
+    }
+
+    function addCustomSubtitleFromInput(inputId) {
+      const inp = document.getElementById(inputId);
+      const raw = (inp?.value || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+      if (!raw) return;
+      ensureSubtitleChecked(raw);
+      if (inp) inp.value = "";
+      renderPrimaryLangDropdown();
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      renderPlatforms();
+      updateSummaryAndRecipe();
+    }
+
+    function resetDefaultSubtitles() {
+      settings.subtitle_languages = ["en", "ua", "ru"];
+      if (settings.primary_language && settings.primary_language !== "none") {
+        ensureSubtitleChecked(settings.primary_language);
+      }
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      updateSummaryAndRecipe();
+    }
+
+    function renderSubtitleBars() {
+      const allCodes = KNOWN_LANGUAGES.map(l => l.code);
+      settings.subtitle_languages.forEach(c => {
+        if (!allCodes.includes(c)) allCodes.push(c);
+      });
+      if (settings.primary_language && settings.primary_language !== "none" && !allCodes.includes(settings.primary_language)) {
+        allCodes.push(settings.primary_language);
+      }
+
+      ["subtitlesBarCreative", "subtitlesBarPublish"].forEach(barId => {
+        const bar = document.getElementById(barId);
+        if (!bar) return;
+        const inpId = barId + "_inp";
+        const pillsHtml = allCodes.map(c => {
+          const m = getLangMeta(c);
+          const on = settings.subtitle_languages.includes(c);
+          const cls = on
+            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold"
+            : "border-[var(--border)] bg-[var(--background)] text-[var(--muted-foreground)] hover:border-[var(--primary)] hover:text-[var(--foreground)]";
+          return `<button type="button" onclick="toggleSubtitleLang('${c}')" class="px-2.5 py-1 rounded-md text-xs font-mono border transition ${cls}">${on ? "✓ " : "+ "}${m.short} · ${m.name}</button>`;
+        }).join("");
+
+        bar.innerHTML = `
+          ${pillsHtml}
+          <span class="inline-flex items-center gap-1 pl-1">
+            <input id="${inpId}" type="text" maxlength="10" placeholder="+ ISO (pt, pl)" onkeydown="if(event.key==='Enter'){event.preventDefault();addCustomSubtitleFromInput('${inpId}');}" class="w-24 rounded-md border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-xs font-mono" />
+            <button type="button" onclick="addCustomSubtitleFromInput('${inpId}')" class="px-2 py-1 rounded-md text-xs font-semibold border border-[var(--border)] hover:border-[var(--primary)]">+ Add</button>
+          </span>
+        `;
+      });
+    }
 
     const stageLabels = {
       creative: "Cockpit Part 1 of 2 · Story, Scenes & Creative Audition",
@@ -753,7 +1002,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         : "Copy Unified Recipe for Chat";
 
     if (showCreative) {
-      document.getElementById("selLang").value = settings.primary_language;
+      renderPrimaryLangDropdown();
       document.getElementById("selHud").value = settings.hud_mode;
       document.getElementById("selFlow").value = settings.execution_flow;
       document.getElementById("tab-music").textContent = `Music (${MUSIC_CANDIDATES.length})`;
@@ -762,6 +1011,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("tab-scenes").textContent = `Scene Matrix (${SCENES.length})`;
       if (TREATMENT_GROUPS.length === 0) document.getElementById("tab-treatments").classList.add("hidden");
     }
+    renderSubtitleBars();
 
     const sceneState = SCENES.map(sc => {
       const dt = sc.default_tier || "medium";
@@ -796,7 +1046,10 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function updateCreativeSettings() {
-      settings.primary_language = document.getElementById("selLang").value;
+      const selVal = document.getElementById("selLang")?.value;
+      if (selVal && selVal !== "__custom__") {
+        settings.primary_language = selVal;
+      }
       settings.hud_mode = document.getElementById("selHud").value;
       settings.execution_flow = document.getElementById("selFlow").value;
       applyVisibilityRules();
@@ -1052,7 +1305,176 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           tr.appendChild(div);
         });
       }
+      renderExtraLocalizedTitles();
       updatePackaging();
+    }
+
+    function activeExtraTitleLanguages() {
+      const extra = [];
+      const addIfExtra = (c) => {
+        const k = (c || "").trim().toLowerCase();
+        // EN & RU already have dedicated primary boxes above; UA auto-localizes unless UA is primary VO or explicitly populated
+        if (!k || k === "en" || k === "ru" || k === "none" || k === "music_only") return;
+        if (k === "ua" && settings.primary_language !== "ua" && !PACKAGING.localized_titles.ua && !PLATFORMS.some(p => p.enabled && p.audio_track === "ua")) return;
+        if (!extra.includes(k)) extra.push(k);
+      };
+      addIfExtra(settings.primary_language);
+      settings.subtitle_languages.forEach(addIfExtra);
+      PLATFORMS.forEach(p => { if (p.enabled) addIfExtra(p.audio_track); });
+      Object.keys(PACKAGING.localized_titles || {}).forEach(addIfExtra);
+      return extra;
+    }
+
+    function updateExtraLocalizedTitle(code, val) {
+      PACKAGING.localized_titles[code] = val;
+      const cnt = document.getElementById("locLen_" + code);
+      if (cnt) {
+        const n = (val || "").trim().length;
+        cnt.textContent = `${n} / 65`;
+        cnt.className = `font-mono ${n > 65 ? "text-[var(--error)] font-bold" : "text-[var(--muted-foreground)]"}`;
+      }
+      updateSummaryAndRecipe();
+    }
+
+    function renderExtraLocalizedTitles() {
+      const box = document.getElementById("extraLocalizedTitlesBox");
+      if (!box) return;
+      const langs = activeExtraTitleLanguages();
+      if (langs.length === 0) {
+        box.classList.add("hidden");
+        box.innerHTML = "";
+        return;
+      }
+      box.classList.remove("hidden");
+      box.innerHTML = "";
+      langs.forEach(code => {
+        const m = getLangMeta(code);
+        const curVal = PACKAGING.localized_titles[code] || "";
+        const wrap = document.createElement("div");
+        wrap.className = "space-y-1";
+        wrap.innerHTML = `
+          <div class="flex justify-between">
+            <span class="font-medium text-[var(--muted-foreground)]">${m.name} Localized Title (${m.short}, optional — auto-translated if blank)</span>
+            <span id="locLen_${code}" class="font-mono ${(curVal.trim().length > 65) ? "text-[var(--error)] font-bold" : "text-[var(--muted-foreground)]"}">${curVal.trim().length} / 65</span>
+          </div>
+          <input type="text" data-lang="${code}" placeholder="Auto-translated ${m.name} title if left blank" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-1.5 text-xs font-medium" />
+        `;
+        const inp = wrap.querySelector("input");
+        inp.value = curVal;
+        inp.addEventListener("input", (ev) => updateExtraLocalizedTitle(code, ev.target.value));
+        box.appendChild(wrap);
+      });
+    }
+
+    function onAddPlatformPresetChange() {
+      const sel = document.getElementById("selAddPlatformPreset");
+      const inp = document.getElementById("inpAddPlatformLang");
+      if (!sel || !inp) return;
+      inp.classList.toggle("hidden", sel.value !== "yt_custom");
+      if (sel.value === "yt_custom") inp.focus();
+    }
+
+    function addPlatformColumn() {
+      const preset = document.getElementById("selAddPlatformPreset")?.value || "yt_es";
+      const ytVis = [
+        { value: "unlisted", label: "Unlisted (Default staging)" },
+        { value: "public", label: "Public (Immediate)" },
+        { value: "private", label: "Private" },
+        { value: "unlisted_gear_lab", label: "Unlisted · Gear Lab Playlist" }
+      ];
+      let newCol = null;
+      if (preset === "yt_es" || preset === "yt_custom") {
+        let code = "es";
+        if (preset === "yt_custom") {
+          const inp = document.getElementById("inpAddPlatformLang");
+          code = (inp?.value || "").trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+          if (!code) { inp?.focus(); return; }
+          if (inp) inp.value = "";
+        }
+        const m = getLangMeta(code);
+        const pid = "youtube_" + code;
+        const existing = PLATFORMS.findIndex(p => p.platform_id === pid);
+        if (existing >= 0) {
+          PLATFORMS[existing].enabled = true;
+          ensureSubtitleChecked(code);
+          renderSubtitleBars();
+          renderExtraLocalizedTitles();
+          renderPlatforms();
+          updateSummaryAndRecipe();
+          return;
+        }
+        ensureSubtitleChecked(code);
+        newCol = {
+          platform_id: pid,
+          label: `YouTube (${m.short})`,
+          icon_badge: `YT · ${m.short}`,
+          enabled: true,
+          audio_track: code,
+          resolution: "4k_uhd",
+          max_size_mb: null,
+          visibility: "unlisted",
+          visibility_options: ytVis,
+          supports_flip_queue: true,
+          flip_policy: settings.primary_language === code ? "enqueue_84h_fifo" : "stagger_after_primary_18h",
+          next_open_slot_hint: "",
+          priority: "normal"
+        };
+      } else if (preset === "vimeo") {
+        newCol = {
+          platform_id: "vimeo",
+          label: "Vimeo",
+          icon_badge: "VIMEO",
+          enabled: true,
+          audio_track: settings.primary_language !== "none" ? settings.primary_language : "en",
+          resolution: "4k_uhd",
+          max_size_mb: null,
+          visibility: "unlisted",
+          visibility_options: [{ value: "public", label: "Public" }, { value: "unlisted", label: "Unlisted Link" }, { value: "private", label: "Password / Private" }],
+          supports_flip_queue: false,
+          flip_policy: "na",
+          next_open_slot_hint: "",
+          priority: "normal"
+        };
+      } else if (preset === "instagram") {
+        newCol = {
+          platform_id: "instagram_reels",
+          label: "Instagram Reels",
+          icon_badge: "IG · 9:16",
+          enabled: true,
+          audio_track: settings.primary_language !== "none" ? settings.primary_language : "music_only",
+          resolution: "9x16_vertical",
+          max_size_mb: 650,
+          visibility: "public",
+          visibility_options: [{ value: "public", label: "Public Reel" }, { value: "close_friends", label: "Close Friends" }],
+          supports_flip_queue: false,
+          flip_policy: "na",
+          next_open_slot_hint: "",
+          priority: "normal"
+        };
+      } else {
+        newCol = {
+          platform_id: "google_drive",
+          label: "Google Drive",
+          icon_badge: "GDRIVE",
+          enabled: true,
+          audio_track: settings.primary_language !== "none" ? settings.primary_language : "en",
+          resolution: "4k_uhd",
+          max_size_mb: null,
+          visibility: "unlisted",
+          visibility_options: [{ value: "unlisted", label: "Anyone With Link" }, { value: "private", label: "Restricted / Family" }],
+          supports_flip_queue: false,
+          flip_policy: "na",
+          next_open_slot_hint: "",
+          priority: "normal"
+        };
+      }
+      if (newCol && !PLATFORMS.some(p => p.platform_id === newCol.platform_id)) {
+        PLATFORMS.push(newCol);
+      }
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      renderPlatforms();
+      updateSummaryAndRecipe();
     }
 
     function updatePackaging() {
@@ -1079,6 +1501,14 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 
     function updatePlatformField(pIdx, field, val) {
       PLATFORMS[pIdx][field] = val;
+      if (field === "audio_track" && PLATFORMS[pIdx].enabled) {
+        ensureSubtitleChecked(val);
+        renderSubtitleBars();
+      }
+      if (field === "enabled" && val && PLATFORMS[pIdx].audio_track) {
+        ensureSubtitleChecked(PLATFORMS[pIdx].audio_track);
+        renderSubtitleBars();
+      }
       if (field === "visibility") {
         if (val === "public" || val === "unlisted_gear_lab") {
           PLATFORMS[pIdx].flip_policy = "no_flip";
@@ -1086,6 +1516,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           PLATFORMS[pIdx].flip_policy = PLATFORMS[pIdx].platform_id.endsWith("_ru") ? "stagger_after_primary_18h" : "enqueue_84h_fifo";
         }
       }
+      renderExtraLocalizedTitles();
       renderPlatforms();
       updateSummaryAndRecipe();
     }
@@ -1121,13 +1552,27 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         {
           label: "Audio Edition",
           sub: "Voice-over / mix track",
-          cell: (p, idx) => `
-            <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'audio_track', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-              <option value="en" ${p.audio_track === "en" ? "selected" : ""}>English VO (Imperial)</option>
-              <option value="ru" ${p.audio_track === "ru" ? "selected" : ""}>Russian VO (Metric)</option>
-              <option value="music_only" ${p.audio_track === "music_only" ? "selected" : ""}>Music + Live Audio Only</option>
-            </select>
-          `
+          cell: (p, idx) => {
+            const trackCodes = ["en", "ru", "es", "ua", "tr"];
+            if (settings.primary_language && settings.primary_language !== "none" && !trackCodes.includes(settings.primary_language)) {
+              trackCodes.push(settings.primary_language);
+            }
+            settings.subtitle_languages.forEach(c => { if (!trackCodes.includes(c)) trackCodes.push(c); });
+            if (p.audio_track && p.audio_track !== "music_only" && !trackCodes.includes(p.audio_track)) {
+              trackCodes.push(p.audio_track);
+            }
+            const opts = trackCodes.map(c => {
+              const m = getLangMeta(c);
+              const unitLbl = c === "en" ? "Imperial" : "Metric";
+              return `<option value="${c}" ${p.audio_track === c ? "selected" : ""}>${m.name} VO (${m.short} · ${unitLbl})</option>`;
+            });
+            opts.push(`<option value="music_only" ${p.audio_track === "music_only" ? "selected" : ""}>Music + Live Audio Only</option>`);
+            return `
+              <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'audio_track', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
+                ${opts.join("")}
+              </select>
+            `;
+          }
         },
         {
           label: "Resolution & Size",
@@ -1487,7 +1932,9 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
             : "px-2.5 py-1 rounded-md text-xs font-medium border border-[var(--border)] hover:border-[var(--primary)]";
         });
 
-        lines.push(`creative_settings: { lang: "${settings.primary_language}", hud: "${settings.hud_mode}", next_gate: "${settings.execution_flow}" }`);
+        const unitSys = settings.primary_language === "en" ? "imperial" : "metric";
+        lines.push(`creative_settings: { primary_vo: "${settings.primary_language}", units: "${unitSys}", hud: "${settings.hud_mode}", next_gate: "${settings.execution_flow}" }`);
+        lines.push(`subtitles_srt (${settings.subtitle_languages.length}): ${settings.subtitle_languages.join(", ") || "none"}`);
         lines.push(`cut_tier: "${currentPresetName}"  # Projected Runtime: ${fmtTime(durSec)} (${Math.round(durSec)}s)`);
         lines.push(`selected_music (${keptMusic.length}): ${keptMusic.map(m => m.file).join(" | ") || "none"}`);
         if (TREATMENT_GROUPS.length > 0) {
@@ -1504,6 +1951,13 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       if (showPublish) {
         lines.push(`youtube_title_en: "${PACKAGING.youtube_title_en}"`);
         if (PACKAGING.youtube_title_ru) lines.push(`youtube_title_ru: "${PACKAGING.youtube_title_ru}"`);
+        Object.keys(PACKAGING.localized_titles || {}).forEach(code => {
+          const v = (PACKAGING.localized_titles[code] || "").trim();
+          if (v) lines.push(`youtube_title_${code}: "${v}"`);
+        });
+        if (!showCreative) {
+          lines.push(`subtitles_srt (${settings.subtitle_languages.length}): ${settings.subtitle_languages.join(", ") || "none"}`);
+        }
         lines.push(`synced_strava_title: "${deriveStravaTitle(PACKAGING.youtube_title_en)}"`);
         lines.push(`synced_chat_sidebar: "${deriveTightChatTitle(SPEC.project_name, PACKAGING.youtube_title_en)}"`);
       }

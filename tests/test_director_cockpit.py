@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from agvs_core.director_cockpit import default_platform_columns, main as cockpit_main
+from agvs_core.director_cockpit import CockpitSpec, default_platform_columns, main as cockpit_main
 from agvs_core.photo_restore import generate_vintage_story_illustration
 
 
@@ -125,7 +125,72 @@ def test_two_stage_cockpit_renders_visual_treatment_examples_and_platform_column
     assert '"youtube_ru"' in txt_p2
     assert '"flickr"' in txt_p2
     assert '"th_en":"' in txt_p2
+    assert '"subtitle_languages":["en","ua","ru"]' in txt_p2
     _assert_inline_js_valid(txt_p2, tmp_path / "check_p2.js")
+
+
+def test_cockpit_supports_default_en_ua_ru_subtitles_and_oneoff_es_vo_or_turkish_subtitles(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "2026-05-01_Mallorca_Spanish_Ride"
+    raw_dir.mkdir(parents=True)
+    thumb = raw_dir / "thumbnail.jpg"
+    Image.new("RGB", (640, 360), (200, 120, 40)).save(thumb, quality=85)
+
+    # Default CockpitSpec automatically populates EN/UA/RU subtitle defaults
+    default_spec = CockpitSpec(project_name="2026-12-21_Defaults", title="Default Subtitles Test")
+    assert default_spec.settings.subtitle_languages == ["en", "ua", "ru"]
+
+    # One-off movie with Spanish (ES) primary VO + Turkish (TR) subtitle track + YouTube ES platform column
+    cols = [p.model_dump() for p in default_platform_columns()]
+    cols.append(
+        {
+            "platform_id": "youtube_es",
+            "label": "YouTube (ES)",
+            "icon_badge": "YT · ES",
+            "enabled": True,
+            "audio_track": "es",
+            "resolution": "4k_uhd",
+            "visibility": "unlisted",
+            "supports_flip_queue": True,
+            "flip_policy": "enqueue_84h_fifo",
+            "priority": "normal",
+        }
+    )
+    spec_data = {
+        "stage": "combined",
+        "project_name": "2026-05-01_Mallorca_Spanish_Ride",
+        "title": "Mallorca Coastal Climb",
+        "raw_dir": str(raw_dir),
+        "settings": {
+            "primary_language": "es",
+            "subtitle_languages": ["en", "ua", "ru", "es", "tr"],
+            "hud_mode": "auto",
+            "execution_flow": "autopilot_end_to_end",
+        },
+        "packaging": {
+            "youtube_title_en": "Mallorca Coastal Climb | Sa Calobra",
+            "youtube_title_ru": "Мальорка: подъём Са-Калобра",
+            "localized_titles": {
+                "es": "Ascenso a Sa Calobra en Mallorca",
+                "tr": "Mallorca Sa Calobra Tırmanışı",
+            },
+            "timeline_duration_s": 610.0,
+            "thumbnails": [
+                {"id": "th_es", "label": "YouTube ES (4K)", "file": "thumbnail.jpg", "qa_passed": True}
+            ],
+        },
+        "platforms": cols,
+    }
+    spec_path = tmp_path / "oneoff_spec.json"
+    spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
+
+    html_out = tmp_path / "oneoff_combined.html"
+    assert cockpit_main(["--spec", str(spec_path), "--stage", "combined", "--html-out", str(html_out)]) == 0
+    txt = html_out.read_text(encoding="utf-8")
+    assert '"primary_language":"es"' in txt
+    assert '"subtitle_languages":["en","ua","ru","es","tr"]' in txt
+    assert '"youtube_es"' in txt
+    assert '"Ascenso a Sa Calobra en Mallorca"' in txt
+    _assert_inline_js_valid(txt, tmp_path / "check_oneoff.js")
 
 
 def _assert_inline_js_valid(html_text: str, js_out: Path) -> None:
