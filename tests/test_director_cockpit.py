@@ -115,6 +115,7 @@ def test_two_stage_cockpit_renders_visual_treatment_examples_and_platform_column
     assert '"opt_color":"' in txt_p1
     assert '"m1":"' in txt_p1
     assert '"TL-01":"' in txt_p1
+    _assert_inline_js_valid(txt_p1, tmp_path / "check_p1.js")
 
     # Part 2: Publish Matrix
     html_p2 = tmp_path / "part2.html"
@@ -124,6 +125,19 @@ def test_two_stage_cockpit_renders_visual_treatment_examples_and_platform_column
     assert '"youtube_ru"' in txt_p2
     assert '"flickr"' in txt_p2
     assert '"th_en":"' in txt_p2
+    _assert_inline_js_valid(txt_p2, tmp_path / "check_p2.js")
+
+
+def _assert_inline_js_valid(html_text: str, js_out: Path) -> None:
+    import re
+    import shutil
+
+    blocks = re.findall(r"<script>(.*?)</script>", html_text, flags=re.DOTALL)
+    assert len(blocks) == 1, "Expected exactly 1 inline <script> block"
+    js_out.write_text(blocks[0], encoding="utf-8")
+    node_bin = shutil.which("node")
+    if node_bin:
+        subprocess.run([node_bin, "--check", str(js_out)], check=True)
 
 
 def test_conceptual_illustration_enforces_no_invented_stranger_face_or_uses_subject_ref(tmp_path: Path) -> None:

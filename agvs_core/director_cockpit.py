@@ -1519,7 +1519,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         });
       }
 
-      document.getElementById("recipePreview").textContent = lines.join("\n");
+      document.getElementById("recipePreview").textContent = lines.join("\\n");
     }
 
     function copyRecipe() {
@@ -1652,8 +1652,8 @@ def build_director_cockpit_html(
                 else:
                     pack["stills"][vid_id] = payload_b64
 
-    spec_json = spec.model_dump_json()
-    pack_json = json.dumps(pack, separators=(",", ":"))
+    spec_json = spec.model_dump_json().replace("</", "<\\/")
+    pack_json = json.dumps(pack, separators=(",", ":")).replace("</", "<\\/")
     html_text = (
         _COCKPIT_HTML_TEMPLATE
         .replace("/*__SPEC_JSON__*/ {}", spec_json, 1)
