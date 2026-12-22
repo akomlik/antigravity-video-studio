@@ -1191,7 +1191,7 @@ def _interpolate_gpx_for_utc(
 
 
 def is_bleequp_rover_still(entry: Path, manifest_item: Optional[dict[str, Any]] = None) -> bool:
-    """Return True iff `entry` is a BleeqUP Rover helmet snapshot (NEVER import into Lightroom Classic!)."""
+    """Return True iff `entry` is a BleeqUP Rover helmet snapshot (`IMG_<epoch_ms>.JPG`, `BleeqUp_*`, or EXIF BleeqUP/Rover)."""
     low = entry.name.lower()
     if re.match(r"^(?:img_\d{10,16}|bleequp_.*|img_rover_.*)\.(?:jpe?g|png|heic|heif)$", low):
         return True
@@ -1216,14 +1216,35 @@ def is_bleequp_rover_still(entry: Path, manifest_item: Optional[dict[str, Any]] 
     return False
 
 
+def _has_real_camera_exif_or_prefix(entry: Path, manifest_item: Optional[dict[str, Any]] = None) -> bool:
+    """Return True if a standalone `.jpg` comes from a physical camera (EXIF Make/Model or DJI/Lumix/Pentax filename) rather than a web graphic."""
+    low = entry.name.lower()
+    if re.match(r"^(?:dji_\d+|p\d{6,8}|dscf?\d+|im?g?p\d{4,6}|apc_\d+)\.jpe?g$", low):
+        return True
+    if manifest_item and any(manifest_item.get(k) for k in ("camera_make", "camera_model", "make", "model")):
+        return True
+    if entry.suffix.lower() in {".jpg", ".jpeg"} and entry.exists():
+        try:
+            from PIL import Image
+
+            with Image.open(entry) as im:
+                ex = im.getexif()
+                if str(ex.get(271, "")).strip() or str(ex.get(272, "")).strip():
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def discover_keeper_stills(
     raw_dir: Path | str,
     cat_dir: Optional[Path | str] = None,
     *,
     burst_window_s: float = 2.5,
+    include_rover: bool = True,
     include_standalone_jpegs: bool = False,
 ) -> dict[str, Any]:
-    """Identify original `.HEIC`/RAW camera master stills in `raw_dir`, strictly excluding BleeqUP Rover snapshots, calibration shots, `.HEIC`-derived/flashback `.jpg`s, and bursts."""
+    """Identify all camera stills in `raw_dir` (`.HEIC`/RAW, BleeqUP Rover `.JPG`s, and real-camera `.JPG`s) for Lightroom review, excluding calibration shots, `.HEIC`-derived duplicate `.jpg`s, thumbnails, and tight same-camera bursts."""
     raw_p = Path(raw_dir).expanduser().resolve()
     cat_p = Path(cat_dir).expanduser().resolve() if cat_dir else None
     if not raw_p.exists():
@@ -1281,12 +1302,16 @@ def discover_keeper_stills(
         if is_cal and not is_featured_still:
             skipped_calibration.append(entry.name)
             continue
-        if is_bleequp_rover_still(entry, m_item):
-            if not is_featured_still or is_cal:
+        is_rover = is_bleequp_rover_still(entry, m_item)
+        if is_rover:
+            if is_cal or (not include_rover and not is_featured_still):
                 skipped_rover.append(entry.name)
                 continue
         elif ext in STANDALONE_JPEG_EXTS:
-            if (not include_standalone_jpegs and not is_featured_still) or entry.name.lower().startswith("thumbnail"):
+            low_name = entry.name.lower()
+            is_generated_art = low_name.startswith(("thumbnail", "pillarbox_", "contact_strip")) or low_name.endswith(("_head.jpg", "_thumb.jpg", "_strip.jpg"))
+            is_real_cam_jpg = _has_real_camera_exif_or_prefix(entry, m_item)
+            if is_generated_art or (not include_standalone_jpegs and not is_featured_still and not is_real_cam_jpg):
                 skipped_non_master_jpg.append(entry.name)
                 continue
 
@@ -1306,6 +1331,7 @@ def discover_keeper_stills(
             "path": entry,
             "filename": entry.name,
             "stem": entry.stem.lower(),
+            "camera_family": "rover" if is_rover else "primary_cam",
             "size_bytes": entry.stat().st_size,
             "creation_utc": ts_utc,
             "is_featured": entry.stem.lower() in featured_stems,
@@ -1314,12 +1340,13 @@ def discover_keeper_stills(
             "ele_m": float(ele_m) if ele_m is not None else None,
         })
 
-    # Burst deduplication: cluster consecutive shots within `<= burst_window_s`
-    raw_candidates.sort(key=lambda c: (c["creation_utc"], c["filename"]))
+    # Burst deduplication: cluster consecutive shots from the SAME camera family within `<= burst_window_s`
+    raw_candidates.sort(key=lambda c: (c["camera_family"], c["creation_utc"], c["filename"]))
     clusters: list[list[dict[str, Any]]] = []
     for cand in raw_candidates:
         if (
             clusters
+            and cand["camera_family"] == clusters[-1][-1]["camera_family"]
             and (cand["creation_utc"] - clusters[-1][-1]["creation_utc"]).total_seconds() <= burst_window_s
         ):
             clusters[-1].append(cand)

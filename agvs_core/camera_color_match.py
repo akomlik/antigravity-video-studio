@@ -202,9 +202,17 @@ def detect_camera_color_profile(
 
     raw_str = str(source_name or "").replace("\\", "/").lower()
     if is_still:
-        # Leave pre-edited Lightroom 4K archival masters (`LR_Published_4K` / `Archival_Pulls`, `P11*`, `APC_*`)
-        # and UI/telemetry screenshots untouched unless explicitly requested via `color_profile` / `is_flashback`.
-        if "lr_published_4k" in raw_str or "archival_pulls" in raw_str or cut and cut.get("is_archival"):
+        # Leave human-graded Lightroom Classic exports (`lr_curated/`, legacy `LR_Published_4K`),
+        # archival pulls (`Archival_Pulls`, `archival/`), and UI/telemetry screenshots untouched
+        # unless explicitly requested via `color_profile` / `is_flashback` (never double-grade LR edits!).
+        if (
+            "lr_curated/" in raw_str
+            or raw_str.startswith("lr_curated")
+            or "lr_published_4k" in raw_str
+            or "archival_pulls" in raw_str
+            or "/archival/" in raw_str
+            or (cut and cut.get("is_archival"))
+        ):
             return None
         if re.match(r"^(?:img|video)_1\d{11,13}\.(?:jpg|jpeg|png)$", low):
             return "bleequp_rover"

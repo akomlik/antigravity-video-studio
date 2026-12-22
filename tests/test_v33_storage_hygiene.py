@@ -429,20 +429,20 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     )
     assert imp_res["status"] == "imported"
     assert imp_res["dest_dir"] == str(env["pictures_root"] / "2026" / "2026-12-Palm_Springs")
-    assert sorted(imp_res["imported_files"]) == ["IMG_9802.HEIC", "IMG_9803.HEIC"]
+    assert sorted(imp_res["imported_files"]) == ["IMG_1797283668831.JPG", "IMG_9802.HEIC", "IMG_9803.HEIC", "IMG_ROVER_01.JPG"]
     assert imp_res["already_in_catalog"] == ["IMG_9805.HEIC"]
-    assert sorted(imp_res["skipped_rover"]) == ["IMG_1797283668831.JPG", "IMG_ROVER_01.JPG"]
+    assert imp_res["skipped_rover"] == []
     assert imp_res["skipped_calibration"] == ["IMG_9800.HEIC"]
     assert imp_res["skipped_heic_dup_jpg"] == ["img_9801.jpg"]
     assert imp_res["skipped_bursts"] == ["IMG_9801.HEIC"]
     assert "California|Palm Springs" in imp_res["keywords_applied"]
     assert "Mexico" in imp_res["keywords_applied"]
 
-    # Both `.HEIC` keeper files copied into `~/Pictures/2026/2026-12-Palm_Springs/`, while Rover snapshots are banned!
+    # Both `.HEIC` and BleeqUP Rover `.JPG` stills are copied into `~/Pictures/2026/2026-12-Palm_Springs/` for user review in LR!
     assert (mx_dest / "IMG_9802.HEIC").exists()
     assert (mx_dest / "IMG_9803.HEIC").exists()
-    assert not (mx_dest / "IMG_ROVER_01.JPG").exists()
-    assert not (mx_dest / "IMG_1797283668831.JPG").exists()
+    assert (mx_dest / "IMG_ROVER_01.JPG").exists()
+    assert (mx_dest / "IMG_1797283668831.JPG").exists()
 
     # Single folder-level `import_photos` call (so LR `Previous Import` holds full batch), zero Develop presets applied
     import_calls = [args for name, args in mcp_calls if name == "import_photos"]
@@ -457,7 +457,7 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
     add_coll_calls = [args for name, args in mcp_calls if name == "add_to_collection"]
     assert len(add_coll_calls) == 1
     assert add_coll_calls[0]["collection_name"] == "AGVS / Last Import — To Review"
-    assert len(add_coll_calls[0]["photo_ids"]) == 2
+    assert len(add_coll_calls[0]["photo_ids"]) == 4
     flag_calls = [args for name, args in mcp_calls if name == "set_rating_and_flag"]
     assert flag_calls == []
     color_calls = [args for name, args in mcp_calls if name == "set_color_label"]
@@ -468,12 +468,13 @@ def test_keeper_stills_import_event_trip_folder_including_mexico_leg_burst_and_c
         for c in kw_calls
     )
 
-    # Verify GPX interpolation stamped onto un-geotagged `IMG_9803.HEIC` via `set_gps`
+    # Verify GPX interpolation stamped onto un-geotagged `IMG_9803.HEIC` AND `IMG_ROVER_01.JPG` via `set_gps`
     gps_calls = [args for name, args in mcp_calls if name == "set_gps"]
-    assert len(gps_calls) == 2
-    interp_gps = next(c for c in gps_calls if c["photo_ids"][0].endswith("IMG_9803.HEIC"))
-    assert interp_gps["latitude"] == pytest.approx(32.7155, abs=1e-3)
-    assert interp_gps["longitude"] == pytest.approx(-114.7310, abs=1e-3)
+    assert len(gps_calls) >= 3
+    for fname in ("IMG_9803.HEIC", "IMG_ROVER_01.JPG"):
+        interp_gps = next(c for c in gps_calls if c["photo_ids"][0].endswith(fname))
+        assert interp_gps["latitude"] == pytest.approx(32.7155, abs=1e-3)
+        assert interp_gps["longitude"] == pytest.approx(-114.7310, abs=1e-3)
 
 
 def test_stage_b_hot_to_cold_tiering_and_stage_c_sunset_safety_gates(tmp_path: Path):
@@ -1173,7 +1174,8 @@ def test_stage_a_preserves_fcproj_heic_duplicate_jpg_in_scratch_and_resolver_con
     assert scratch_jpg.read_bytes() == b"SIPS_CONVERTED_JPEG"
 
 
-def test_movie_featured_rover_stills_are_imported_while_unselected_rover_stills_stay_skipped(tmp_path: Path):
+def test_all_non_calibration_rover_stills_are_imported_and_lr_curated_skips_double_grading(tmp_path: Path):
+    from agvs_core.camera_color_match import detect_camera_color_profile
     from agvs_core.storage_hygiene import discover_keeper_stills
 
     env = _create_mock_studio(tmp_path)
@@ -1183,7 +1185,7 @@ def test_movie_featured_rover_stills_are_imported_while_unselected_rover_stills_
     cat_d.mkdir(parents=True, exist_ok=True)
     raw_d.mkdir(parents=True, exist_ok=True)
 
-    # 3 Rover stills on disk: 1 featured in Storyboard/timeline_spec, 1 unselected, 1 calibration
+    # 3 Rover stills on disk: 1 featured in Storyboard/timeline_spec, 1 unreferenced shot, 1 calibration
     (raw_d / "IMG_1797550961645.JPG").write_bytes(b"FEATURED_BLUE_DOOR_ROVER" * 100)
     (raw_d / "IMG_1797549999999.JPG").write_bytes(b"UNSELECTED_ROVER_SNAPSHOT" * 100)
     (raw_d / "IMG_1797544000000.JPG").write_bytes(b"CALIBRATION_BIGCLOCK_ROVER" * 100)
@@ -1218,10 +1220,17 @@ def test_movie_featured_rover_stills_are_imported_while_unselected_rover_stills_
     )
 
     disc = discover_keeper_stills(raw_d, cat_d)
-    assert [k["filename"] for k in disc["keepers"]] == ["IMG_1797550961645.JPG"]
-    assert disc["keepers"][0]["is_featured"] is True
-    assert disc["skipped_rover"] == ["IMG_1797549999999.JPG"]
+    assert sorted(k["filename"] for k in disc["keepers"]) == ["IMG_1797549999999.JPG", "IMG_1797550961645.JPG"]
+    by_name = {k["filename"]: k for k in disc["keepers"]}
+    assert by_name["IMG_1797550961645.JPG"]["is_featured"] is True
+    assert by_name["IMG_1797549999999.JPG"]["is_featured"] is False
+    assert disc["skipped_rover"] == []
     assert disc["skipped_calibration"] == ["IMG_1797544000000.JPG"]
+
+    # Uncurated raw Rover still gets bleequp_rover LUT, whereas Lightroom-curated `lr_curated/` still is NEVER double-graded!
+    assert detect_camera_color_profile("IMG_1797550961645.jpg", is_still=True) == "bleequp_rover"
+    assert detect_camera_color_profile("lr_curated/IMG_1797550961645.jpg", is_still=True) is None
+    assert detect_camera_color_profile("/Users/akomlik/Movies/2026/proj/lr_curated/IMG_0012.jpg", is_still=True) is None
 
 
 

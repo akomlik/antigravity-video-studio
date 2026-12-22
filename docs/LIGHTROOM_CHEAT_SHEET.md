@@ -34,7 +34,7 @@ Never turn on catalog-wide face indexing across 30,000+ photos at once—it floo
 
 ## 2. Stage 0.5 Movie Still Curation (`agvs-hygiene import-stills`)
 
-Before `/build-timeline` renders final movie stills (iPhone `.HEIC`/RAW + movie-selected BleeqUP Rover `.JPG`s needing White Balance warming):
+Before `/build-timeline` renders final movie stills (importing **all** camera stills—iPhone `.HEIC`/RAW, dedicated-camera `.JPG`s, **and all BleeqUP Rover `.JPG`s**—so you decide what stays in Lightroom):
 
 1. **Where Fresh Movie Stills Land:**
    - Look under **Collections $\blacktriangleright$ `AGVS` $\blacktriangleright$ `Last Import — To Review`** (auto-cleared on each new import batch; `Catalog ▸ Previous Import` is bypassed by Lightroom's Lua SDK).
@@ -42,8 +42,9 @@ Before `/build-timeline` renders final movie stills (iPhone `.HEIC`/RAW + movie-
 2. **Permanently Delete Rejects Straight From the Collection (`⌘⌥⇧⌫`):**
    - Plain `Delete` (`⌫`) inside a Collection only removes the photo from the collection!
    - Press **`Cmd + Opt + Shift + Delete` (`⌘⌥⇧⌫`)** (*"Splat-Delete"*) to immediately delete selected rejects from **both Lightroom Catalog and disk (macOS Trash)** in one keystroke—recorded permanently in `00_Archive_Indexes/lightroom_imported_stills_ledger.json` so deleted shots are never re-imported.
-3. **Zero Publish-Service Maintenance (`LR_Published_4K` Retired):**
-   - Simply edit/level/WB-warm your keepers in **Develop (`D`)** (especially Rover `HDR: ON` deep-shade stills that turn cold blue). `/build-timeline` exports your exact developed stills on demand via `lightroom` MCP `export_photos` straight into `<raw_dir>/lr_curated/`.
+3. **5-Second Rover `HDR: ON` Shaded-Asphalt Fix & Zero Double-Grading (`lr_curated/`):**
+   - In split lighting (bright desert sky above + mountain-shaded street below), warming global Temp/Tint rescues trees/walls **but turns blue `12,000 K` asphalt lavender-purple** and shifts bright skies neon cyan. Fix in 5 seconds: press **`M` (Linear Gradient)**, drag up from the bottom edge over the shaded road, and dial **Saturation `-65..-80`** + **Exposure `-0.8..-1.2 EV`** (plus optionally pull `HSL ▸ Aqua/Cyan Saturation -25` in the sky)—and when intercutting with a wide DJI video shot of the same spot, **crop `2–3×` tighter onto the subject** (or use a `V2` `editorial_print`/`polaroid` card) so the cut never acts like a wide sensor A/B test.
+   - `/build-timeline` exports your developed stills via `lightroom` MCP `export_photos` into `<raw_dir>/lr_curated/` and **skips FilmCraft's automatic `bleequp_rover` LUT** so your Lightroom grade renders 1:1 with zero double-grading.
 
 ---
 
