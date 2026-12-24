@@ -595,8 +595,8 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
         "enabled": True,
         "intro_duration_s": DEFAULT_INTRO_DURATION_S,
         "outro_duration_s": DEFAULT_OUTRO_DURATION_S,
-        "studio_motto": "Discipline · Data · Gratitude",
-        "studio_motto_ru": "Дисциплина · Данные · Благодарность",
+        "studio_motto": "Outsmarting Cancer Therapy · Powered by AI & Joy",
+        "studio_motto_ru": "Перехитрить онкотерапию · На энергии ИИ и радости жизни",
         "location_badge": "",
         "place_name": "MALLORCA",
         "place_name_ru": "МАЙОРКА",
@@ -676,13 +676,6 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
         m_ele = re.search(r"([\d,]+)\s*ft\s*ascent", text, re.IGNORECASE)
         if m_ele:
             spec["elevation_ft"] = int(m_ele.group(1).replace(",", ""))
-
-        if spec["elevation_ft"] >= 1500:
-            spec["studio_motto"] = "Gravity Reduction Module: FAILED (Climbing Anyway)"
-        elif spec["distance_mi"] <= 25:
-            spec["studio_motto"] = "Powered by Espresso, Pastries & 0.2s FFmpeg Remux"
-        else:
-            spec["studio_motto"] = "No Riders Were Dropped in the Making of This Film (Mostly)"
 
         if "agvs_bookends:" in text:
             try:
@@ -2410,7 +2403,10 @@ def generate_project_bookends(
     spec_ru["route_subtitle"] = spec.get("route_subtitle_ru") or (
         "БОНАЙРЕ  ➔  ЗАЛИВ ПОЙЕНСА И АЛЬКУДИЯ" if is_mallorca_proj else spec.get("route_subtitle", "")
     )
-    spec_ru["studio_motto"] = spec.get("studio_motto_ru", "ДИСЦИПЛИНА · ДАННЫЕ · БЛАГОДАРНОСТЬ")
+    spec_ru["studio_motto"] = spec.get(
+        "studio_motto_ru",
+        "Перехитрить онкотерапию · На энергии ИИ и радости жизни",
+    )
     spec_ru["short_title"] = spec.get("short_title_ru") or (
         "МАЙОРКА: ЗАЕЗД И ВОСПОМИНАНИЯ" if is_mallorca_proj else spec.get("short_title", "AGVS 4K")
     )

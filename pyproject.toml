@@ -22,6 +22,7 @@ dependencies = [
     "requests-oauthlib>=2.0",
     "PyYAML>=6.0",
     "bleequp-ranger-sync @ git+https://github.com/akomlik/bleequp-ranger-sync.git",
+    "unison-vo-studio @ git+https://github.com/akomlik/unison-vo-studio.git",
 ]
 
 [project.scripts]
@@ -32,6 +33,7 @@ agvs-semaphore = "agvs_core.concurrency:main"
 agvs-token-profiler = "agvs_core.token_profiler:main"
 agvs-cockpit = "agvs_core.director_cockpit:main"
 agvs-sync-titles = "agvs_core.title_sync:main"
+agvs-unison-vo = "unison_vo_studio.cli:main"
 
 [project.optional-dependencies]
 dev = [

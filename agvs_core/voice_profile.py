@@ -593,6 +593,11 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     p.add_argument("--recreate-voice", action="store_true")
     p.add_argument("--only", help="Optional comma-separated lang:part filter, e.g. en:cue01,ru:cue01")
     p.add_argument("--skip-existing", action="store_true")
+    p.add_argument(
+        "--force-tts",
+        action="store_true",
+        help="Synthesize AI TTS even when human_vo/voiceover_<lang>_<cue>.wav recordings exist in project folder",
+    )
     from agvs_core.config import get_cloud_io_workers
 
     p.add_argument("--no-cache", action="store_true", help="Bypass SHA-256 TTS disk cache")
@@ -650,6 +655,7 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     voice_id = args.voice_id or ensure_custom_voice(main_client)
     eff_cache_dir = None if (args.no_cache or args.recreate_voice) else get_tts_cache_dir()
 
+    human_vo_dir = proj_dir / "human_vo"
     tasks: list[tuple[str, Path, str, str]] = []
     for lang, val in scripts.items():
         l_low = lang.lower()
@@ -664,10 +670,23 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
             for seg_key, seg_text in val.items():
                 if only_set and f"{lang}:{seg_key}" not in only_set and lang not in only_set:
                     continue
+                dest_scratch = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{seg_key}.wav", for_write=True)
+                human_take = human_vo_dir / f"voiceover_{lang}_{seg_key}.wav"
+                if not args.force_tts and human_take.exists() and human_take.stat().st_size > 4096:
+                    dest_scratch.parent.mkdir(parents=True, exist_ok=True)
+                    if not dest_scratch.exists() or dest_scratch.stat().st_mtime < human_take.stat().st_mtime:
+                        shutil.copy2(human_take, dest_scratch)
+                        paced_scr = resolve_project_scratch_file(
+                            proj_dir, f"voiceover_{lang}_{seg_key}_paced.wav", for_write=False
+                        )
+                        if paced_scr.exists():
+                            paced_scr.unlink(missing_ok=True)
+                    print(f"[HUMAN-VO] Staged recorded human voice -> {human_take.name}", flush=True)
+                    continue
                 seg_style = str(cue_styles_cfg.get(seg_key) or default_style)
                 tasks.append((
                     seg_text,
-                    resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{seg_key}.wav", for_write=True),
+                    dest_scratch,
                     lang,
                     seg_style,
                 ))
