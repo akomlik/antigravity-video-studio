@@ -655,7 +655,8 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
     voice_id = args.voice_id or ensure_custom_voice(main_client)
     eff_cache_dir = None if (args.no_cache or args.recreate_voice) else get_tts_cache_dir()
 
-    human_vo_dir = proj_dir / "human_vo"
+    from agvs_core.config import find_human_vo_take
+
     tasks: list[tuple[str, Path, str, str]] = []
     for lang, val in scripts.items():
         l_low = lang.lower()
@@ -671,11 +672,18 @@ def generate_voiceover_cli_main(argv: Optional[list[str]] = None) -> None:
                 if only_set and f"{lang}:{seg_key}" not in only_set and lang not in only_set:
                     continue
                 dest_scratch = resolve_project_scratch_file(proj_dir, f"voiceover_{lang}_{seg_key}.wav", for_write=True)
-                human_take = human_vo_dir / f"voiceover_{lang}_{seg_key}.wav"
-                if not args.force_tts and human_take.exists() and human_take.stat().st_size > 4096:
+                human_take = None if args.force_tts else find_human_vo_take(proj_dir, lang, seg_key)
+                if human_take is not None:
                     dest_scratch.parent.mkdir(parents=True, exist_ok=True)
-                    if not dest_scratch.exists() or dest_scratch.stat().st_mtime < human_take.stat().st_mtime:
+                    dry_sidecar = dest_scratch.with_suffix(dest_scratch.suffix + ".studio_dry")
+                    needs_stage = (
+                        not dest_scratch.exists()
+                        or dest_scratch.stat().st_mtime < human_take.stat().st_mtime
+                        or not dry_sidecar.exists()
+                    )
+                    if needs_stage:
                         shutil.copy2(human_take, dest_scratch)
+                        dry_sidecar.write_text("agvs_human_vo=1\n", encoding="utf-8")
                         paced_scr = resolve_project_scratch_file(
                             proj_dir, f"voiceover_{lang}_{seg_key}_paced.wav", for_write=False
                         )

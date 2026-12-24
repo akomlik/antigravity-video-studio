@@ -98,7 +98,7 @@ RECIPE_EXACT_FILENAMES = {
     "master_archive_receipt.json",
 }
 RECIPE_SUFFIXES = {".fcproj", ".srt"}
-TRANSIENT_CATALOG_DIRS = {"overlays", ".proxies", ".flashback_candidates", "generated"}
+TRANSIENT_CATALOG_DIRS = {"overlays", ".proxies", ".flashback_candidates", "generated", "guides"}
 TRANSIENT_RAW_DIRS = {".proxies", ".flashback_candidates", "overlays", "generated"}
 
 
@@ -174,6 +174,9 @@ def is_catalog_recipe_entry(entry: Path) -> bool:
 
 def is_catalog_transient_entry(entry: Path) -> bool:
     """Return True iff `entry` inside `04_Project_Catalog/<YEAR>/<project>/` is regenerable build scratch."""
+    if entry.is_symlink():
+        # 0-byte directory symlinks (e.g., `human_vo -> ~/Movies/.../human_vo` or `guides -> .../guides`) add 0 MB to Google Drive.
+        return False
     low = entry.name.lower()
     if entry.is_dir():
         return low in TRANSIENT_CATALOG_DIRS
@@ -326,7 +329,41 @@ def evacuate_catalog_transient_files(
     newest_ts = _newest_mtime_epoch(cat_p)
     age_min = (now_ts - newest_ts) / 60.0 if newest_ts > 0 else 1e9
 
-    if not transients:
+    # Migrate any real (non-symlink) `human_vo/` directory out of Google Drive into `<raw_media_dir>/human_vo`
+    # with a 0-byte directory symlink so irreplaceable human takes live alongside raw camera footage (never purged as scratch!).
+    from agvs_core.config import resolve_project_raw_media_dir
+
+    human_vo_p = cat_p / "human_vo"
+    human_vo_migrated_mb = 0.0
+    raw_vault_dir = resolve_project_raw_media_dir(cat_p, studio_root=root)
+    can_migrate_human_vo = (
+        human_vo_p.exists()
+        and human_vo_p.is_dir()
+        and not human_vo_p.is_symlink()
+        and raw_vault_dir is not None
+        and (include_recent or age_min >= active_grace_minutes)
+    )
+    if can_migrate_human_vo and raw_vault_dir is not None:
+        human_vo_migrated_mb = round(_dir_size_bytes(human_vo_p) / (1024 * 1024), 2)
+        if not dry_run:
+            ext_human_vo = raw_vault_dir / "human_vo"
+            ext_human_vo.mkdir(parents=True, exist_ok=True)
+            for child in list(human_vo_p.iterdir()):
+                dest_c = ext_human_vo / child.name
+                if dest_c.exists():
+                    if child.is_file() and child.stat().st_mtime > dest_c.stat().st_mtime:
+                        shutil.copy2(child, dest_c)
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+                else:
+                    shutil.move(str(child), str(dest_c))
+            shutil.rmtree(human_vo_p, ignore_errors=True)
+            human_vo_p.symlink_to(ext_human_vo, target_is_directory=True)
+            classified = classify_catalog_project_files(cat_p)
+
+    if not transients and human_vo_migrated_mb == 0.0:
         return {
             "project_name": cat_p.name,
             "status": "clean",
@@ -366,6 +403,20 @@ def evacuate_catalog_transient_files(
     should_purge_outright = is_published and not retain_scratch
     mode = "purge_published" if should_purge_outright else "move_to_scratch"
 
+    if not transients and human_vo_migrated_mb > 0.0:
+        return {
+            "project_name": cat_p.name,
+            "status": "evacuated" if not dry_run else "dry_run_ready",
+            "mode": "relocated_human_vo_to_raw_vault",
+            "scratch_dir": None,
+            "scratch_retention_reason": None,
+            "evacuated_mb": human_vo_migrated_mb if not dry_run else 0.0,
+            "candidate_mb": human_vo_migrated_mb,
+            "recipe_mb": classified["recipe_mb"],
+            "items": ["human_vo"],
+            "dry_run": dry_run,
+        }
+
     if not dry_run:
         if should_purge_outright:
             for item in transients:
@@ -382,10 +433,10 @@ def evacuate_catalog_transient_files(
         "mode": mode,
         "scratch_dir": None if should_purge_outright else str(dest_scratch),
         "scratch_retention_reason": retain_reason if not should_purge_outright else None,
-        "evacuated_mb": candidate_mb if not dry_run else 0.0,
-        "candidate_mb": candidate_mb,
+        "evacuated_mb": round(candidate_mb + human_vo_migrated_mb, 2) if not dry_run else 0.0,
+        "candidate_mb": round(candidate_mb + human_vo_migrated_mb, 2),
         "recipe_mb": classified["recipe_mb"],
-        "items": [p.name for p in transients],
+        "items": [p.name for p in transients] + (["human_vo"] if human_vo_migrated_mb > 0.0 else []),
         "dry_run": dry_run,
     }
 
@@ -675,7 +726,7 @@ def purge_published_raw_video(
 
     raw_video_files: list[Path] = []
     for entry in sorted(eff_raw.rglob("*")):
-        if not entry.is_file():
+        if not entry.is_file() or "human_vo" in entry.parts:
             continue
         ext = entry.suffix.lower()
         low_name = entry.name.lower()
@@ -2790,7 +2841,7 @@ def stage_c_sunset_cold_raw_video(
 
     raw_video_files: list[Path] = []
     for entry in sorted(cold_proj.rglob("*")):
-        if not entry.is_file():
+        if not entry.is_file() or "human_vo" in entry.parts:
             continue
         ext = entry.suffix.lower()
         low_name = entry.name.lower()

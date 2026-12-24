@@ -93,7 +93,7 @@ def get_audio_duration(path: Path) -> float:
 
 
 def has_studio_dry_marker(wav_path: Path) -> bool:
-    """Check whether a WAV stem was already processed through STUDIO_DRY_CORE_FILTER."""
+    """Check whether a WAV stem was already processed through STUDIO_DRY_CORE_FILTER or Unison VO Studio human mastering."""
     sidecar = wav_path.with_suffix(wav_path.suffix + ".studio_dry")
     if sidecar.exists():
         return True
@@ -108,7 +108,32 @@ def has_studio_dry_marker(wav_path: Path) -> bool:
             ],
             stderr=subprocess.DEVNULL,
         ).decode("utf-8", errors="replace")
-        return "agvs_studio_dry=1" in out
+        return ("agvs_studio_dry=1" in out) or ("agvs_human_vo=1" in out)
+    except Exception:
+        return False
+
+
+def is_human_vo_stem(wav_path: Path) -> bool:
+    """Return True iff `wav_path` originated from a real human recording (`human_vo/` / `agvs_human_vo=1`)."""
+    sidecar = wav_path.with_suffix(wav_path.suffix + ".studio_dry")
+    if sidecar.exists():
+        try:
+            if "human_vo" in sidecar.read_text(encoding="utf-8", errors="ignore"):
+                return True
+        except OSError:
+            pass
+    ffprobe_bin = find_binary("ffprobe") or "ffprobe"
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe_bin, "-v", "error",
+                "-show_entries", "format_tags=comment",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(wav_path),
+            ],
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="replace")
+        return "agvs_human_vo=1" in out
     except Exception:
         return False
 
@@ -891,11 +916,13 @@ def prepare_paced_voiceovers(
 
     import concurrent.futures
 
+    from agvs_core.config import find_human_vo_take
+
     pace_jobs: list[tuple[Path, Path, float]] = []
     cue_meta_by_lang: dict[str, list[tuple[str, float, Path]]] = {}
     for lang in languages:
         cue_meta_by_lang[lang] = []
-        for cue in vo_cues:
+        for c_idx, cue in enumerate(vo_cues):
             cue_key = cue["id"]
             start_s = float(cue["start_s"])
             max_dur = float(cue.get("max_dur_s", 25.0))
@@ -904,13 +931,21 @@ def prepare_paced_voiceovers(
                 proj_dir, f"voiceover_{lang}_{cue_key}_paced.wav", for_write=raw_wav.exists()
             )
             if raw_wav.exists():
+                eff_max_dur = max_dur
+                # Allow natural human VO cadence to breathe into open post-cue gap (up to next VO cue - 0.15s)
+                if is_human_vo_stem(raw_wav) or find_human_vo_take(proj_dir, lang, cue_key) is not None:
+                    if c_idx + 1 < len(vo_cues):
+                        next_cue_st = float(vo_cues[c_idx + 1]["start_s"])
+                        eff_max_dur = max(max_dur, next_cue_st - start_s - 0.15)
+                    else:
+                        eff_max_dur = max(max_dur, max_dur + 4.0)
                 up_to_date = (
                     paced_wav.exists()
                     and paced_wav.stat().st_size > 4096
                     and paced_wav.stat().st_mtime >= raw_wav.stat().st_mtime
                 )
                 if not up_to_date:
-                    pace_jobs.append((raw_wav, paced_wav, max_dur))
+                    pace_jobs.append((raw_wav, paced_wav, eff_max_dur))
             cue_meta_by_lang[lang].append((cue_key, start_s, paced_wav))
 
     if len(pace_jobs) == 1:

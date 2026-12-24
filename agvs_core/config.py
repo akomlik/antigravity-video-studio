@@ -431,6 +431,90 @@ def resolve_project_scratch_file(
     return cand
 
 
+def resolve_project_raw_media_dir(
+    proj_dir: Union[Path, str],
+    *,
+    create_if_hot_parent_exists: bool = False,
+    studio_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve the hot (`~/Movies/<YEAR>/<project>`) or cold (`/Volumes/Crucial-4T/Movies/<YEAR>/<project>`) raw media directory."""
+    p = Path(proj_dir).expanduser().resolve()
+    if not is_catalog_project_dir(p, studio_root=studio_root):
+        return p if p.exists() else None
+    year_str = p.parent.name if re.match(r"^\d{4}$", p.parent.name) else ""
+    hot_root = get_hot_media_dir()
+    cold_root = get_cold_media_dir()
+    if year_str:
+        hot_cand = hot_root / year_str / p.name
+        if hot_cand.exists():
+            return hot_cand
+        cold_cand = cold_root / year_str / p.name
+        if cold_cand.exists():
+            return cold_cand
+    man_p = p / "project_manifest.json"
+    if man_p.exists():
+        try:
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            sf = str(man.get("source_folder") or man.get("raw_dir") or "").strip()
+            if sf:
+                sf_p = Path(sf).expanduser()
+                if sf_p.exists():
+                    return sf_p
+        except Exception:
+            pass
+    if create_if_hot_parent_exists and year_str and (hot_root / year_str).exists():
+        hot_cand = hot_root / year_str / p.name
+        hot_cand.mkdir(parents=True, exist_ok=True)
+        return hot_cand
+    return None
+
+
+def resolve_project_human_vo_dir(
+    proj_dir: Union[Path, str],
+    *,
+    create: bool = False,
+    studio_root: Optional[Path] = None,
+) -> Path:
+    """Resolve permanent `human_vo/` directory (preferring `<raw_media_dir>/human_vo` outside Google Drive)."""
+    p = Path(proj_dir).expanduser().resolve()
+    local_link = p / "human_vo"
+    if local_link.exists():
+        return local_link
+    raw_dir = resolve_project_raw_media_dir(p, create_if_hot_parent_exists=create, studio_root=studio_root)
+    if raw_dir is not None:
+        ext_vo = raw_dir / "human_vo"
+        if create:
+            ext_vo.mkdir(parents=True, exist_ok=True)
+        if ext_vo.exists() or create:
+            return ext_vo
+    if create:
+        local_link.mkdir(parents=True, exist_ok=True)
+    return local_link
+
+
+def find_human_vo_take(
+    proj_dir: Union[Path, str],
+    lang: str,
+    cue_id: str,
+    *,
+    studio_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Return the recorded `voiceover_<lang>_<cue_id>.wav` path if a valid (`> 4 KB`) human VO recording exists."""
+    p = Path(proj_dir).expanduser().resolve()
+    fname = f"voiceover_{str(lang).strip().lower()}_{str(cue_id).strip()}.wav"
+    candidates: list[Path] = [p / "human_vo" / fname]
+    raw_dir = resolve_project_raw_media_dir(p, studio_root=studio_root)
+    if raw_dir is not None:
+        candidates.append(raw_dir / "human_vo" / fname)
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.stat().st_size > 4096:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def get_map_tile_cache_dir() -> Path:
     """Persistent disk cache for OpenStreetMap/Carto map tiles outside Google Drive."""
     p = get_cache_dir() / "tiles"

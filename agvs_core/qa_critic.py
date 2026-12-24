@@ -4631,6 +4631,14 @@ def apply_qa_patches_to_timeline_spec(
         act = str(patch.action or "none").strip().lower()
         dtype = defect.defect_type.lower()
 
+        lookup_ts = (
+            (float(defect.start_s) + float(defect.end_s)) / 2.0
+            if float(defect.end_s) > float(defect.start_s)
+            else float(defect.start_s)
+        )
+        target_cut = _find_spec_cut_by_num_or_ts(patch.cut_num, lookup_ts)
+        target_cnum = int(target_cut["cut_num"]) if target_cut else (int(patch.cut_num) if patch.cut_num else -1)
+
         # Infer patch action when multimodal critic leaves action generic or mismatched
         if act in ("none", ""):
             if any(k in dtype for k in ("severed_or_occluded_face", "clipped_face", "cut_off_face", "tilted_horizon", "leaning_vertical", "tower_of_pisa", "tilted_still")):
@@ -4669,14 +4677,6 @@ def apply_qa_patches_to_timeline_spec(
                 act = "sanitize_card_semantics"
             elif any(k in dtype for k in ("visual_factual", "factual_contradiction", "fact_check", "slip_of_tongue")):
                 act = "rewrite_vo_cue" if (patch.cue_id or target_cnum not in bd_cut_nums) else "demote_a1_dialog"
-
-        lookup_ts = (
-            (float(defect.start_s) + float(defect.end_s)) / 2.0
-            if float(defect.end_s) > float(defect.start_s)
-            else float(defect.start_s)
-        )
-        target_cut = _find_spec_cut_by_num_or_ts(patch.cut_num, lookup_ts)
-        target_cnum = int(target_cut["cut_num"]) if target_cut else (int(patch.cut_num) if patch.cut_num else -1)
 
         # Protect live A1 dialogue cuts from destructive `drop_cut` / `trim_cut` / wrong `rotate_cut`
         if target_cnum in bd_cut_nums and act in ("drop_cut", "trim_cut"):
@@ -5548,10 +5548,7 @@ def apply_qa_patches_to_timeline_spec(
                     sanitize_display_telemetry_text(raw_new_vo_ru, field_role="bookend_label")
                 ).strip() if raw_new_vo_ru else ""
 
-                if cleaned_en and "text" in target_vo:
-                    target_vo["text"] = cleaned_en
-                if cleaned_ru and "text_ru" in target_vo:
-                    target_vo["text_ru"] = cleaned_ru
+                from agvs_core.config import find_human_vo_take
 
                 ns_path = proj_dir / "narration_scripts.json"
                 ns_doc_rw: dict[str, Any] = {}
@@ -5561,21 +5558,37 @@ def apply_qa_patches_to_timeline_spec(
                     except Exception:
                         ns_doc_rw = {}
                 mutated_langs: list[str] = []
+                protected_human_langs: list[str] = []
                 if cleaned_en:
-                    b_ed = ns_doc_rw.get(ed)
-                    if not isinstance(b_ed, dict):
-                        b_ed = {}
-                        ns_doc_rw[ed] = b_ed
-                    b_ed[cid] = cleaned_en
-                    mutated_langs.append(ed)
+                    if find_human_vo_take(proj_dir, ed, cid) is not None:
+                        protected_human_langs.append(ed)
+                    else:
+                        if "text" in target_vo:
+                            target_vo["text"] = cleaned_en
+                        b_ed = ns_doc_rw.get(ed)
+                        if not isinstance(b_ed, dict):
+                            b_ed = {}
+                            ns_doc_rw[ed] = b_ed
+                        b_ed[cid] = cleaned_en
+                        mutated_langs.append(ed)
                 if cleaned_ru:
-                    b_ru = ns_doc_rw.get("ru")
-                    if not isinstance(b_ru, dict):
-                        b_ru = {}
-                        ns_doc_rw["ru"] = b_ru
-                    b_ru[cid] = cleaned_ru
-                    if "ru" not in mutated_langs:
-                        mutated_langs.append("ru")
+                    if find_human_vo_take(proj_dir, "ru", cid) is not None:
+                        if "ru" not in protected_human_langs:
+                            protected_human_langs.append("ru")
+                    else:
+                        if "text_ru" in target_vo:
+                            target_vo["text_ru"] = cleaned_ru
+                        b_ru = ns_doc_rw.get("ru")
+                        if not isinstance(b_ru, dict):
+                            b_ru = {}
+                            ns_doc_rw["ru"] = b_ru
+                        b_ru[cid] = cleaned_ru
+                        if "ru" not in mutated_langs:
+                            mutated_langs.append("ru")
+                if protected_human_langs:
+                    applied_actions.append(
+                        f"rewrite_vo_cue_protected_human_vo(cue_id='{cid}', langs={protected_human_langs})"
+                    )
                 if mutated_langs:
                     ns_path.write_text(json.dumps(ns_doc_rw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                     # Invalidate cached synthesized TTS WAVs & full_audio mixes for mutated languages so next rebuild re-voices!
