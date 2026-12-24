@@ -717,18 +717,75 @@ def set_photo_geolocation(
         pass
 
 
+def check_flickr_video_playable_state(session: Any, photo_id: str) -> dict[str, Any]:
+    """Inspect both `flickr.photos.getInfo` and `flickr.photos.getSizes` to verify real playback readiness."""
+    rest_url = "https://api.flickr.com/services/rest/"
+    r_info = session.get(
+        rest_url,
+        params={
+            "method": "flickr.photos.getInfo",
+            "photo_id": photo_id,
+            "format": "json",
+            "nojsoncallback": "1",
+        },
+    ).json()
+    photo = r_info.get("photo", {}) if isinstance(r_info, dict) else {}
+    vid = photo.get("video", {}) if isinstance(photo, dict) else {}
+    failed = int(vid.get("failed") or 0)
+    if failed:
+        raise RuntimeError(f"Flickr server-side video transcode failed for {photo_id}: {vid}")
+    ready = int(vid.get("ready") or 0)
+    pending = int(vid.get("pending") or 0)
+
+    playable_streams = 0
+    if not vid or (ready == 1 and pending == 0):
+        r_sizes = session.get(
+            rest_url,
+            params={
+                "method": "flickr.photos.getSizes",
+                "photo_id": photo_id,
+                "format": "json",
+                "nojsoncallback": "1",
+            },
+        ).json()
+        sizes = r_sizes.get("sizes", {}).get("size", []) if isinstance(r_sizes, dict) else []
+        playable_streams = sum(1 for s in sizes if str(s.get("media") or "").lower() == "video")
+
+    is_playable = bool((not vid or (ready == 1 and pending == 0)) and (not vid or playable_streams > 0))
+    return {
+        "is_playable": is_playable,
+        "ready": ready,
+        "pending": pending,
+        "failed": failed,
+        "playable_streams": playable_streams,
+    }
+
+
 def wait_for_flickr_video_ready_and_lock_perms(
     session: Any,
     photo_id: str,
     *,
     privacy: str = "public",
-    timeout_s: float = 600.0,
-    poll_interval_s: float = 5.0,
-) -> None:
-    """Wait until Flickr finishes server-side video processing (`video.ready == 1`) and lock exact viewing/comment/tag permissions."""
+    timeout_s: float = 1800.0,
+    poll_interval_s: float = 10.0,
+) -> dict[str, Any]:
+    """Wait until Flickr finishes server-side video processing (`video.ready == 1` + playable MP4 streams) and lock permissions.
+
+    Returns a status dict (`is_playable`, `ready`, `pending`, `playable_streams`, `elapsed_s`) — NEVER silently pretends
+    a timed-out transcode is ready!
+    """
     is_public, is_friend, is_family, perm_comment, perm_addmeta = flickr_privacy_to_flags(privacy)
     rest_url = "https://api.flickr.com/services/rest/"
-    deadline = time.time() + max(5.0, float(timeout_s))
+    t0 = time.time()
+    deadline = t0 + max(5.0, float(timeout_s))
+    last_log_t = 0.0
+    last_state: dict[str, Any] = {
+        "is_playable": False,
+        "ready": 0,
+        "pending": 1,
+        "failed": 0,
+        "playable_streams": 0,
+    }
 
     while True:
         try:
@@ -746,30 +803,29 @@ def wait_for_flickr_video_ready_and_lock_perms(
                     "nojsoncallback": "1",
                 },
             ).json()
-            r_info = session.get(
-                rest_url,
-                params={
-                    "method": "flickr.photos.getInfo",
-                    "photo_id": photo_id,
-                    "format": "json",
-                    "nojsoncallback": "1",
-                },
-            ).json()
-            photo = r_info.get("photo", {}) if isinstance(r_info, dict) else {}
-            vid = photo.get("video", {}) if isinstance(photo, dict) else {}
-            if int(vid.get("failed") or 0):
-                raise RuntimeError(f"Flickr server-side video transcode failed for {photo_id}: {vid}")
-            ready = int(vid.get("ready") or 0)
-            pending = int(vid.get("pending") or 0)
-            if (not vid or (ready == 1 and pending == 0)) and r_set.get("stat") == "ok":
-                return
+            last_state = check_flickr_video_playable_state(session, photo_id)
+            if last_state["is_playable"] and r_set.get("stat") == "ok":
+                last_state["elapsed_s"] = round(time.time() - t0, 1)
+                return last_state
         except RuntimeError:
             raise
         except Exception:
             pass
 
-        if time.time() >= deadline:
-            return
+        now = time.time()
+        elapsed = now - t0
+        if now - last_log_t >= 60.0:
+            print(
+                f"  [Flickr Transcode] Still processing on Flickr (photo_id={photo_id}, "
+                f"ready={last_state['ready']}, pending={last_state['pending']}, "
+                f"playable_streams={last_state['playable_streams']}, elapsed={int(elapsed)}s)...",
+                flush=True,
+            )
+            last_log_t = now
+
+        if now >= deadline:
+            last_state["elapsed_s"] = round(elapsed, 1)
+            return last_state
         time.sleep(poll_interval_s)
 
 
@@ -921,6 +977,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip waiting for Flickr server-side video processing (`video.ready == 1`)",
     )
+    p.add_argument(
+        "--wait-timeout-sec",
+        type=float,
+        default=1800.0,
+        help="Max seconds to wait for Flickr server-side video transcode (`video.ready == 1`, default: 1800s / 30m)",
+    )
+    p.add_argument(
+        "--verify-ready",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Wait for an already-uploaded Flickr photo ID (or auto-read from youtube_metadata.json) to finish processing, lock perms, and cross-link",
+    )
     p.add_argument("--auth", action="store_true")
     p.add_argument("--force", action="store_true", help="Override Option B / flickr_publishing=skip guard")
     args = p.parse_args(argv)
@@ -930,6 +999,53 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     proj_p = Path(args.project_dir).expanduser().resolve()
+    if args.verify_ready is not None:
+        effective_privacy = resolve_project_flickr_privacy(
+            proj_p,
+            explicit_privacy=args.privacy,
+            allow_public_on_restricted=args.allow_public_on_restricted,
+        )
+        meta = extract_project_metadata(proj_p, edition=args.edition)
+        meta["privacy"] = effective_privacy
+        ym_p = proj_p / "youtube_metadata.json"
+        ym_d = json.loads(ym_p.read_text(encoding="utf-8")) if ym_p.exists() else {}
+        photo_id = None if args.verify_ready == "auto" else str(args.verify_ready).strip()
+        if not photo_id:
+            fl_url = str(ym_d.get("published_flickr_url") or "")
+            m_id = re.search(r"/photos/[^/]+/(\d+)", fl_url)
+            if not m_id:
+                sys.exit(f"Error: Could not resolve Flickr photo_id from {ym_p}")
+            photo_id = m_id.group(1)
+        state = wait_for_flickr_video_ready_and_lock_perms(
+            session,
+            photo_id,
+            privacy=effective_privacy,
+            timeout_s=args.wait_timeout_sec,
+        )
+        username = token_info.get("username", "apkom")
+        flickr_url = f"https://www.flickr.com/photos/{username}/{photo_id}/"
+        if not state["is_playable"]:
+            print(
+                f"⏳ [FLICKR STILL PROCESSING — DO NOT SHARE YET] {flickr_url} "
+                f"(ready={state['ready']}, pending={state['pending']}, playable_streams={state['playable_streams']} "
+                f"after {state.get('elapsed_s')}s)."
+            )
+            return 2
+        if ym_p.exists():
+            ym_d["flickr_processing_pending"] = False
+            ym_p.write_text(json.dumps(ym_d, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        cross_link_flickr_on_youtube(meta, flickr_url)
+        print(
+            f"✅ VERIFIED PLAYABLE FLICKR URL (ready=1, playable_streams={state['playable_streams']}): {flickr_url}"
+        )
+        if meta.get("cat_dir"):
+            try:
+                from agvs_core.export_cleanup import cleanup_verified_project_exports
+                cleanup_verified_project_exports(Path(meta["cat_dir"]))
+            except Exception:
+                pass
+        return 0
+
     if not args.force:
         from agvs_core.export_cleanup import _is_flickr_explicitly_skipped
 
@@ -984,8 +1100,14 @@ def main(argv: list[str] | None = None) -> int:
         is_family=is_family,
         is_friend=is_friend,
     )
+    ready_state: dict[str, Any] = {"is_playable": False, "ready": 0, "pending": 1, "playable_streams": 0}
     if not args.no_wait_ready:
-        wait_for_flickr_video_ready_and_lock_perms(session, photo_id, privacy=effective_privacy)
+        ready_state = wait_for_flickr_video_ready_and_lock_perms(
+            session,
+            photo_id,
+            privacy=effective_privacy,
+            timeout_s=args.wait_timeout_sec,
+        )
     if meta.get("date_taken"):
         set_photo_date_taken(session, photo_id, meta["date_taken"])
     if lat and lon:
@@ -1004,8 +1126,29 @@ def main(argv: list[str] | None = None) -> int:
     username = token_info.get("username", "apkom")
     flickr_url = f"https://www.flickr.com/photos/{username}/{photo_id}/"
     register_in_flickr_index(meta, flickr_url)
+
+    if not ready_state.get("is_playable"):
+        ym_p = proj_p / "youtube_metadata.json"
+        if ym_p.exists():
+            try:
+                ym_d = json.loads(ym_p.read_text(encoding="utf-8"))
+                ym_d["published_flickr_url"] = flickr_url
+                ym_d["flickr_privacy"] = effective_privacy
+                ym_d["flickr_processing_pending"] = True
+                ym_p.write_text(json.dumps(ym_d, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+        print(
+            f"⏳ [FLICKR STILL PROCESSING — DO NOT SHARE YET] {flickr_url} "
+            f"(ready={ready_state.get('ready')}, pending={ready_state.get('pending')}, "
+            f"playable_streams={ready_state.get('playable_streams')}). "
+            f"Hold WhatsApp/family sharing & YouTube cross-link until Flickr finishes server-side transcoding "
+            f"(run `--verify-ready {photo_id}` to confirm playback and clean up exports)."
+        )
+        return 0
+
     cross_link_flickr_on_youtube(meta, flickr_url)
-    print(f"Live Flickr URL: {flickr_url}")
+    print(f"✅ Live Flickr URL (verified playable, streams={ready_state.get('playable_streams')}): {flickr_url}")
     if meta.get("cat_dir"):
         try:
             from agvs_core.export_cleanup import cleanup_verified_project_exports

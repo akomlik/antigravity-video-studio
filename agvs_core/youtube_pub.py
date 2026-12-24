@@ -2599,18 +2599,26 @@ def output_facebook_promo_after_publish(
                     meta["strava_activity_id"] = s_aid
                     meta["strava_url"] = s_res["strava_url"]
             if s_aid and live_url and "YOUR_VIDEO" not in live_url:
-                custom_strava_title = ((meta.get("facebook_promo") or {}).get("strava") or {}).get("ride_title")
-                raw_for_strava = (
-                    meta.get("title", "")
-                    if not custom_strava_title or len(custom_strava_title) >= 60
-                    else custom_strava_title
-                )
-                target_strava_title = clean_strava_title_from_video_title(raw_for_strava)
+                leave_strava_as_is = bool(meta.get("strava_leave_title_as_is"))
+                explicit_wry_strava_title = str(meta.get("strava_custom_title") or "").strip()
+                if leave_strava_as_is:
+                    target_strava_title = None
+                elif explicit_wry_strava_title:
+                    target_strava_title = explicit_wry_strava_title[:100].strip()
+                else:
+                    custom_strava_title = ((meta.get("facebook_promo") or {}).get("strava") or {}).get("ride_title")
+                    raw_for_strava = (
+                        meta.get("title", "")
+                        if not custom_strava_title or len(custom_strava_title) >= 60
+                        else custom_strava_title
+                    )
+                    target_strava_title = clean_strava_title_from_video_title(raw_for_strava)
                 link_res = prepend_youtube_link_to_strava(
                     video_id_or_url=live_url,
                     activity_id=int(s_aid),
                     project_dir=str(meta_path.parent),
                     new_title=target_strava_title,
+                    story_teaser=str(meta.get("strava_story_teaser") or "").strip() or None,
                 )
                 meta["strava_url"] = link_res["strava_url"]
                 if link_res.get("previous_name") and not meta.get("strava_previous_title"):

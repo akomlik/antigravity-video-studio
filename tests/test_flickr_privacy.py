@@ -106,20 +106,24 @@ def test_wait_for_flickr_video_ready_polls_until_transcode_done() -> None:
 
         def get(self, url: str, params: dict) -> FakeResp:
             calls.append(f"get:{params['method']}")
+            if params["method"] == "flickr.photos.getSizes":
+                return FakeResp({"sizes": {"size": [{"label": "1080p", "media": "video"}]}})
             if self.tick == 0:
                 self.tick += 1
                 return FakeResp({"photo": {"video": {"ready": 0, "pending": 1, "failed": 0}}})
             return FakeResp({"photo": {"video": {"ready": 1, "pending": 0, "failed": 0}}})
 
-    wait_for_flickr_video_ready_and_lock_perms(
+    state = wait_for_flickr_video_ready_and_lock_perms(
         FakeSession(),
         "55719636489",
         privacy="friends_family",
         timeout_s=5.0,
         poll_interval_s=0.01,
     )
+    assert state["is_playable"] is True
+    assert state["playable_streams"] == 1
     assert "post:flickr.photos.setPerms:0:1:1" in calls
-    assert len(calls) == 4
+    assert len(calls) == 5
 
 
 def test_upload_payload_uses_content_type_1_video_not_3_animation_cgi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

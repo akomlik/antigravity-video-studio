@@ -54,6 +54,14 @@ class TierOptionSpec(BaseModel):
     desc: str = Field(default="", description="Concise explanation of this tier's cut")
 
 
+class CockpitControllingIdeaOption(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    label: str = Field(description="Short angle name, e.g. 'Coach Plan vs. Tailwind Temptation (Recommended)'")
+    idea: str = Field(description="1-2 sentence overarching Controlling Idea (Сверхзадача) statement")
+    tone_note: str = Field(default="", description="Optional note on how this angle shapes VO, music & title focus")
+
+
 class CockpitMusicCandidate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
@@ -98,6 +106,11 @@ class CockpitTreatmentGroup(BaseModel):
     title: str
     prompt_note: str = ""
     selected_option_id: str
+    existing_option_id: str = ""
+    custom_note: str = Field(
+        default="",
+        description="Optional custom tweak or 'Brainstorm: ...' prompt for this visual beat",
+    )
     options: list[CockpitTreatmentOption] = Field(default_factory=list)
 
 
@@ -212,10 +225,59 @@ class CockpitThumbnailPreview(BaseModel):
 class CockpitPackagingSpec(BaseModel):
     model_config = ConfigDict(extra="ignore")
     youtube_title_en: str = ""
+    youtube_title_en_options: list[str] = Field(
+        default_factory=list,
+        description="3 suggested YouTube EN titles (Universal Single-Choice Law)",
+    )
+    existing_youtube_title_en: str = Field(
+        default="",
+        description="Optional pre-existing live/Storyboard YouTube EN title for 'Leave As-Is'",
+    )
     youtube_title_ru: str = ""
+    youtube_title_ru_options: list[str] = Field(
+        default_factory=list,
+        description="3 suggested localized RU titles (Universal Single-Choice Law)",
+    )
+    existing_youtube_title_ru: str = Field(
+        default="",
+        description="Optional pre-existing live/Storyboard RU title for 'Leave As-Is'",
+    )
     localized_titles: dict[str, str] = Field(
         default_factory=dict,
         description="Optional extra localized YouTube titles keyed by ISO code (e.g. {'es': '...', 'tr': '...'})",
+    )
+    has_strava_activity: Optional[bool] = Field(
+        default=None,
+        description="Whether an actual Strava activity exists for this project (auto-detected from project metadata/GPX/Storyboard when None; hides Strava UI & recipe fields on non-activity vlogs/events)",
+    )
+    strava_activity_id: str = Field(
+        default="",
+        description="Optional explicit Strava activity ID when known",
+    )
+    strava_title: str = Field(
+        default="",
+        description="Optional bespoke wry Strava ride title (<= 95 chars; falls back to auto-derived YouTube hook if empty)",
+    )
+    strava_title_options: list[str] = Field(
+        default_factory=list,
+        description="3 suggested wry, curiosity-gap Strava titles drawn from real on-ride irony/moments",
+    )
+    existing_strava_title: str = Field(
+        default="",
+        description="Original rider-authored Strava activity title (enables 'Leave As-Is' pill!)",
+    )
+    strava_title_mode: Literal["custom_or_option", "leave_as_is", "sync_youtube"] = "custom_or_option"
+    strava_story_teaser: str = Field(
+        default="",
+        description="Optional 1-2 line curiosity teaser placed below `🎬 4K Video:` on Strava ('see video for the story behind the title')",
+    )
+    strava_teaser_options: list[str] = Field(
+        default_factory=list,
+        description="3 suggested Strava teaser angles (e.g. Curiosity Gap, Wry 2-Line Irony, Link-Only Minimal)",
+    )
+    existing_strava_teaser: str = Field(
+        default="",
+        description="Optional pre-existing custom teaser line on Strava for 'Leave As-Is'",
     )
     timeline_duration_s: float = 0.0
     qa_summary: str = ""
@@ -288,6 +350,9 @@ class CockpitSpec(BaseModel):
     title: str
     subtitle: str = ""
     controlling_idea: str = ""
+    existing_controlling_idea: str = ""
+    controlling_idea_options: list[CockpitControllingIdeaOption] = Field(default_factory=list)
+    selected_controlling_idea_id: str = ""
     raw_dir: Optional[str] = None
     settings: CockpitCreativeSettings = Field(default_factory=CockpitCreativeSettings)
     music_candidates: list[CockpitMusicCandidate] = Field(default_factory=list)
@@ -595,6 +660,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-[var(--card-border)]">
           <div class="flex items-center gap-1.5 overflow-x-auto">
             <button onclick="setTab('all')" id="tab-all" class="px-3 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]">All Creative</button>
+            <button onclick="setTab('idea')" id="tab-idea" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Super Idea</button>
             <button onclick="setTab('music')" id="tab-music" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Music</button>
             <button onclick="setTab('treatments')" id="tab-treatments" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">AI &amp; Archival Examples</button>
             <button onclick="setTab('stills')" id="tab-stills" class="px-3 py-1 rounded-md text-xs font-medium border border-[var(--border)]">Stills</button>
@@ -618,8 +684,30 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <!-- =================================================================== -->
-    <!-- PART 1 SECTIONS: MUSIC, VISUAL AI EXAMPLES, STILLS & 3-TIER SCENES  -->
+    <!-- PART 1 SECTIONS: SUPER IDEA, MUSIC, VISUAL AI, STILLS & SCENES      -->
     <!-- =================================================================== -->
+
+    <!-- 0. CONTROLLING IDEA (СВЕРХЗАДАЧА / MAIN SUPER IDEA) SELECTOR -->
+    <div id="sec-idea" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold">Movie Controlling Idea (Сверхзадача / Main Super Idea)</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">3 suggestions + Leave As-Is (when pre-existing) + Custom or <code class="text-[var(--code-foreground)]">Brainstorm: …</code> to riff interactively in chat.</p>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <button type="button" id="btnLeaveIdeaAsIs" onclick="pickLeaveIdeaAsIs()" class="hidden px-2.5 py-1 rounded-md text-xs font-mono border border-[var(--border)] hover:border-[var(--primary)]">🔒 Leave As-Is</button>
+          <button type="button" onclick="startBrainstormOnInput('inpCustomIdea', onCustomIdeaInput)" class="px-2.5 py-1 rounded-md text-xs font-semibold border border-[var(--primary)] text-[var(--primary)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+        </div>
+      </div>
+      <div id="ideaOptionsGrid" class="grid grid-cols-1 md:grid-cols-3 gap-2.5"></div>
+      <div class="pt-1 space-y-1">
+        <div class="flex items-center justify-between text-xs">
+          <label for="inpCustomIdea" class="font-medium text-[var(--muted-foreground)]">Active / Custom Controlling Idea (or type <code class="text-[var(--code-foreground)]">Brainstorm: your direction</code>):</label>
+          <span id="activeIdeaBadge" class="font-mono text-xs text-[var(--primary)]"></span>
+        </div>
+        <textarea id="inpCustomIdea" rows="2" oninput="onCustomIdeaInput(this.value)" placeholder="Write/refine your Controlling Idea, or start with 'Brainstorm: ...' to open an interactive dialog..." class="w-full rounded-lg border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs leading-relaxed"></textarea>
+      </div>
+    </div>
 
     <!-- 1. MUSIC AUDITION DECK -->
     <div id="sec-music" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 hidden">
@@ -698,32 +786,74 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     <div id="sec-packaging" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4 hidden">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-sm font-semibold">Title, 4-Surface Sync Preview &amp; Composite Thumbnails</h2>
-          <p class="text-xs text-[var(--muted-foreground)]">Edit the primary title once — Strava ride name, tight Antigravity chat sidebar name, and Finder <code class="text-[var(--code-foreground)]">.webloc</code> stay synchronized automatically.</p>
+          <h2 id="sec5Heading" class="text-sm font-semibold">Title, 4-Surface Sync Preview &amp; Composite Thumbnails</h2>
+          <p id="sec5Sub" class="text-xs text-[var(--muted-foreground)]">Edit the primary title once — Strava ride name, tight Antigravity chat sidebar name, and Finder <code class="text-[var(--code-foreground)]">.webloc</code> stay synchronized automatically.</p>
         </div>
         <span id="qaBadge" class="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-[var(--background)] border border-[var(--border)] text-[var(--success)] hidden"></span>
       </div>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
         <div class="space-y-1.5">
-          <div class="flex justify-between">
+          <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-[var(--muted-foreground)]">YouTube Primary Title (EN, &le; 65 chars)</span>
-            <span id="ytTitleLen" class="font-mono">0 / 65</span>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="startBrainstormOnInput('inpYtTitleEn', () => updatePackaging())" class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-semibold hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+              <span id="ytTitleLen" class="font-mono">0 / 65</span>
+            </div>
           </div>
-          <input id="inpYtTitleEn" type="text" oninput="updatePackaging()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
+          <div id="ytEnOptionPills" class="flex flex-wrap items-center gap-1.5 hidden"></div>
+          <input id="inpYtTitleEn" type="text" oninput="updatePackaging()" placeholder="Pick one of 3 suggestions, type custom, or 'Brainstorm: ...'" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
           <div class="pt-1 space-y-1 font-mono text-xs text-[var(--muted-foreground)]">
-            <div>🧡 Strava Name (&le;52): <span id="prevStravaTitle" class="text-[var(--foreground)]"></span></div>
             <div>💬 Chat Sidebar (&le;36): <span id="prevChatTitle" class="text-[var(--primary)] font-semibold"></span></div>
           </div>
         </div>
 
         <div class="space-y-1.5">
-          <div class="flex justify-between">
+          <div class="flex items-center justify-between gap-2">
             <span class="font-medium text-[var(--muted-foreground)]">Russian Localized Title (RU, Flickr / YT RU)</span>
-            <span id="ruTitleLen" class="font-mono">0 / 65</span>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="startBrainstormOnInput('inpYtTitleRu', () => updatePackaging())" class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-semibold hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+              <span id="ruTitleLen" class="font-mono">0 / 65</span>
+            </div>
           </div>
-          <input id="inpYtTitleRu" type="text" oninput="updatePackaging()" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
+          <div id="ytRuOptionPills" class="flex flex-wrap items-center gap-1.5 hidden"></div>
+          <input id="inpYtTitleRu" type="text" oninput="updatePackaging()" placeholder="Pick suggestion, type custom, or 'Brainstorm: ...'" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
           <div id="thumbsRow" class="grid grid-cols-2 gap-2.5 pt-1"></div>
+        </div>
+      </div>
+
+      <!-- STRAVA WRY TITLE SELECTOR & CURIOSITY TEASER (ONLY SHOWN WHEN PROJECT HAS AN ACTUAL STRAVA ACTIVITY) -->
+      <div id="stravaPackagingSection" class="pt-3 border-t border-[var(--card-border)] space-y-2.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span class="font-semibold">🧡 Strava Ride Title &amp; Curiosity Teaser (Below <code class="text-[var(--code-foreground)]">🎬 4K Video</code> Link)</span>
+            <span class="text-[var(--muted-foreground)] ml-1.5">— 3 wry suggestions + Leave As-Is (keep original Strava title) + Custom / <code class="text-[var(--code-foreground)]">Brainstorm: …</code></span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="syncStravaFromYoutube()" class="text-xs font-mono text-[var(--primary)] hover:underline">↺ Match YouTube Title</button>
+          </div>
+        </div>
+        <div id="stravaTitlePills" class="flex flex-wrap items-center gap-1.5"></div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-[var(--muted-foreground)]">Active Strava Activity Title (&le; 95 chars)</span>
+              <div class="flex items-center gap-2">
+                <button type="button" onclick="startBrainstormOnInput('inpStravaTitle', onStravaTitleInput)" class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-semibold hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+                <span id="stravaTitleLen" class="font-mono">0 / 95</span>
+              </div>
+            </div>
+            <input id="inpStravaTitle" type="text" oninput="onStravaTitleInput(this.value)" placeholder="Pick suggestion, Leave As-Is, type custom, or 'Brainstorm: ...'" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-2 text-xs font-medium" />
+            <div id="stravaModeBadge" class="text-xs font-mono text-[var(--primary)]"></div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-[var(--muted-foreground)]">Strava Description Teaser (Below <code class="text-[var(--code-foreground)]">🎬 4K Video</code>, Above Riduck)</span>
+              <button type="button" onclick="startBrainstormOnInput('inpStravaTeaser', onStravaTeaserInput)" class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] font-semibold hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+            </div>
+            <div id="stravaTeaserPills" class="flex flex-wrap items-center gap-1.5 hidden"></div>
+            <textarea id="inpStravaTeaser" rows="2" oninput="onStravaTeaserInput(this.value)" placeholder="Pick teaser option, type custom, leave empty for link-only, or 'Brainstorm: ...'" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-3 py-1.5 text-xs leading-relaxed"></textarea>
+          </div>
         </div>
       </div>
 
@@ -770,13 +900,18 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
 
-    <!-- UNIFIED RECIPE -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
-      <div class="flex items-center justify-between">
+      <!-- UNIFIED RECIPE -->
+    <div id="recipeCard" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <span id="recipeHeaderLabel" class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Director Recipe (Paste into Chat When Ready)</span>
-        <span id="copyToast" class="text-xs font-semibold text-[var(--success)] hidden">Copied to clipboard!</span>
+        <div class="flex items-center gap-2">
+          <span id="copyToast" class="text-xs font-semibold text-[var(--success)] hidden">Copied to clipboard!</span>
+          <button type="button" onclick="copyRecipe()" class="px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90 transition">
+            Copy Recipe
+          </button>
+        </div>
       </div>
-      <pre id="recipePreview" class="text-xs font-mono text-[var(--code-foreground)] bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap"></pre>
+      <pre id="recipePreview" onclick="selectRecipePre()" title="Click to highlight all, then press Cmd+C" class="select-all cursor-pointer text-xs font-mono text-[var(--code-foreground)] bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap"></pre>
     </div>
   </div>
 
@@ -978,6 +1113,171 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
+    function isBrainstormText(s) {
+      return /^\\s*brainstorm\\s*:/i.test(s || "");
+    }
+
+    function extractBrainstormPrompt(s) {
+      return (s || "").replace(/^\\s*brainstorm\\s*:\\s*/i, "").trim() || "(open interactive brainstorm)";
+    }
+
+    function startBrainstormOnInput(inpId, handlerFn) {
+      const el = document.getElementById(inpId);
+      if (!el) return;
+      const cur = (el.value || "").trim();
+      if (!isBrainstormText(cur)) {
+        el.value = cur ? `Brainstorm: ${cur}` : "Brainstorm: ";
+      }
+      el.focus();
+      if (el.setSelectionRange) {
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+      if (handlerFn) handlerFn(el.value);
+    }
+
+    const IDEA_OPTIONS = Array.isArray(SPEC.controlling_idea_options) ? SPEC.controlling_idea_options : [];
+    const EXISTING_IDEA = (SPEC.existing_controlling_idea || "").trim();
+    let selectedIdeaId = SPEC.selected_controlling_idea_id || (IDEA_OPTIONS.length > 0 ? IDEA_OPTIONS[0].id : "__custom__");
+    let activeControllingIdea = SPEC.controlling_idea || "";
+    if (!activeControllingIdea && IDEA_OPTIONS.length > 0) {
+      const foundOpt = IDEA_OPTIONS.find(o => o.id === selectedIdeaId) || IDEA_OPTIONS[0];
+      selectedIdeaId = foundOpt.id;
+      activeControllingIdea = foundOpt.idea;
+    } else if (IDEA_OPTIONS.length > 0) {
+      const matchOpt = IDEA_OPTIONS.find(o => o.id === selectedIdeaId || o.idea === activeControllingIdea);
+      if (matchOpt) {
+        selectedIdeaId = matchOpt.id;
+        if (!SPEC.controlling_idea) activeControllingIdea = matchOpt.idea;
+      } else {
+        selectedIdeaId = "__custom__";
+      }
+    }
+
+    function syncHeaderControllingIdea() {
+      document.getElementById("hdrSubtitle").textContent = activeControllingIdea
+        ? `Controlling Idea: ${activeControllingIdea}`
+        : (SPEC.subtitle || "");
+    }
+
+    function pickLeaveIdeaAsIs() {
+      if (!EXISTING_IDEA) return;
+      selectedIdeaId = "leave_as_is";
+      activeControllingIdea = EXISTING_IDEA;
+      const ta = document.getElementById("inpCustomIdea");
+      if (ta) ta.value = activeControllingIdea;
+      syncHeaderControllingIdea();
+      renderControllingIdeas();
+      updateSummaryAndRecipe();
+    }
+
+    function renderControllingIdeas() {
+      const grid = document.getElementById("ideaOptionsGrid");
+      const ta = document.getElementById("inpCustomIdea");
+      const badge = document.getElementById("activeIdeaBadge");
+      const leaveBtn = document.getElementById("btnLeaveIdeaAsIs");
+      if (leaveBtn) {
+        leaveBtn.classList.toggle("hidden", !EXISTING_IDEA);
+        leaveBtn.className = `${EXISTING_IDEA ? "" : "hidden "}px-2.5 py-1 rounded-md text-xs font-mono border transition ${
+          selectedIdeaId === "leave_as_is"
+            ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold"
+            : "border-[var(--border)] hover:border-[var(--primary)]"
+        }`;
+      }
+      if (ta && ta.value !== activeControllingIdea) {
+        ta.value = activeControllingIdea;
+      }
+      if (badge) {
+        if (isBrainstormText(activeControllingIdea)) {
+          badge.textContent = "💬 Interactive Brainstorm Requested";
+        } else if (selectedIdeaId === "leave_as_is") {
+          badge.textContent = "🔒 Leave As-Is";
+        } else if (selectedIdeaId === "__custom__") {
+          badge.textContent = "✏️ Custom / Edited";
+        } else {
+          const opt = IDEA_OPTIONS.find(o => o.id === selectedIdeaId);
+          badge.textContent = opt ? `✓ ${opt.label}` : "";
+        }
+      }
+      if (!grid) return;
+      if (IDEA_OPTIONS.length === 0) {
+        grid.classList.add("hidden");
+        return;
+      }
+      grid.classList.remove("hidden");
+      grid.innerHTML = "";
+      IDEA_OPTIONS.forEach((opt) => {
+        const isSel = selectedIdeaId === opt.id;
+        const card = document.createElement("button");
+        card.type = "button";
+        card.onclick = () => pickControllingIdea(opt.id);
+        card.className = `text-left rounded-lg border p-3 flex flex-col justify-between gap-2 transition ${
+          isSel
+            ? "border-[var(--primary)] ring-1 ring-[var(--primary)] bg-[var(--background)]"
+            : "border-[var(--card-border)] hover:border-[var(--border)] opacity-85"
+        }`;
+        card.innerHTML = `
+          <div class="space-y-1.5">
+            <div class="flex items-start justify-between gap-2">
+              <span class="text-xs font-semibold ${isSel ? "text-[var(--primary)]" : "text-[var(--foreground)]"}">${opt.label}</span>
+              <input type="radio" name="controlling_idea_radio" ${isSel ? "checked" : ""} class="mt-0.5 accent-[var(--primary)] shrink-0" />
+            </div>
+            <p class="text-xs leading-relaxed text-[var(--foreground)]">${opt.idea}</p>
+          </div>
+          ${opt.tone_note ? `<div class="text-xs font-mono text-[var(--muted-foreground)] pt-1 border-t border-[var(--card-border)]">${opt.tone_note}</div>` : ""}
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    function pickControllingIdea(optId) {
+      const opt = IDEA_OPTIONS.find(o => o.id === optId);
+      if (!opt) return;
+      selectedIdeaId = opt.id;
+      activeControllingIdea = opt.idea;
+      const ta = document.getElementById("inpCustomIdea");
+      if (ta) ta.value = activeControllingIdea;
+      syncHeaderControllingIdea();
+      renderControllingIdeas();
+      updateSummaryAndRecipe();
+    }
+
+    function onCustomIdeaInput(val) {
+      activeControllingIdea = (val || "").trim();
+      const exactMatch = IDEA_OPTIONS.find(o => o.idea.trim() === activeControllingIdea);
+      selectedIdeaId = exactMatch ? exactMatch.id : "__custom__";
+      syncHeaderControllingIdea();
+      const badge = document.getElementById("activeIdeaBadge");
+      if (badge) {
+        if (isBrainstormText(activeControllingIdea)) {
+          badge.textContent = "💬 Interactive Brainstorm Requested";
+        } else if (EXISTING_IDEA && activeControllingIdea === EXISTING_IDEA) {
+          selectedIdeaId = "leave_as_is";
+          badge.textContent = "🔒 Leave As-Is";
+        } else {
+          badge.textContent = selectedIdeaId === "__custom__"
+            ? "✏️ Custom / Edited"
+            : `✓ ${exactMatch.label}`;
+        }
+      }
+      // Update radio visual highlight without clobbering textarea cursor
+      const grid = document.getElementById("ideaOptionsGrid");
+      if (grid && IDEA_OPTIONS.length > 0) {
+        Array.from(grid.children).forEach((el, idx) => {
+          const opt = IDEA_OPTIONS[idx];
+          const isSel = opt && selectedIdeaId === opt.id;
+          el.className = `text-left rounded-lg border p-3 flex flex-col justify-between gap-2 transition ${
+            isSel
+              ? "border-[var(--primary)] ring-1 ring-[var(--primary)] bg-[var(--background)]"
+              : "border-[var(--card-border)] hover:border-[var(--border)] opacity-85"
+          }`;
+          const r = el.querySelector("input[type='radio']");
+          if (r) r.checked = Boolean(isSel);
+        });
+      }
+      updateSummaryAndRecipe();
+    }
+
     const stageLabels = {
       creative: "Cockpit Part 1 of 2 · Story, Scenes & Creative Audition",
       publish: "Cockpit Part 2 of 2 · Packaging, Thumbnails & Platform Release Matrix",
@@ -986,9 +1286,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("hdrStagePill").textContent = stageLabels[STAGE] || stageLabels.creative;
     document.getElementById("hdrProject").textContent = SPEC.project_name || "";
     document.getElementById("hdrTitle").textContent = SPEC.title || SPEC.project_name || "";
-    document.getElementById("hdrSubtitle").textContent = SPEC.controlling_idea
-      ? `Controlling Idea: ${SPEC.controlling_idea}`
-      : (SPEC.subtitle || "");
+    syncHeaderControllingIdea();
 
     const showCreative = (STAGE === "creative" || STAGE === "combined");
     const showPublish = (STAGE === "publish" || STAGE === "combined");
@@ -1005,6 +1303,10 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       renderPrimaryLangDropdown();
       document.getElementById("selHud").value = settings.hud_mode;
       document.getElementById("selFlow").value = settings.execution_flow;
+      const tabIdea = document.getElementById("tab-idea");
+      if (tabIdea) {
+        tabIdea.textContent = IDEA_OPTIONS.length > 0 ? `Super Idea (${IDEA_OPTIONS.length})` : "Super Idea";
+      }
       document.getElementById("tab-music").textContent = `Music (${MUSIC_CANDIDATES.length})`;
       document.getElementById("tab-treatments").textContent = `AI & Archival (${TREATMENT_GROUPS.length})`;
       document.getElementById("tab-stills").textContent = `Stills (${STILL_ITEMS.length})`;
@@ -1058,7 +1360,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 
     function setTab(tab) {
       currentTab = tab;
-      ["all", "music", "treatments", "stills", "scenes"].forEach(t => {
+      ["all", "idea", "music", "treatments", "stills", "scenes"].forEach(t => {
         const btn = document.getElementById("tab-" + t);
         if (!btn) return;
         btn.className = t === tab
@@ -1069,6 +1371,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function applyVisibilityRules() {
+      const hasIdeaBlock = Boolean(activeControllingIdea || IDEA_OPTIONS.length > 0 || showCreative);
+      document.getElementById("sec-idea").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "idea") || !hasIdeaBlock);
       document.getElementById("sec-music").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "music") || MUSIC_CANDIDATES.length === 0);
       document.getElementById("sec-treatments").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "treatments") || TREATMENT_GROUPS.length === 0);
       document.getElementById("sec-stills").classList.toggle("hidden", !showCreative || (currentTab !== "all" && currentTab !== "stills") || STILL_ITEMS.length === 0);
@@ -1168,6 +1472,16 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       updateSummaryAndRecipe();
     }
 
+    function onTreatmentNoteInput(gIdx, val) {
+      TREATMENT_GROUPS[gIdx].custom_note = (val || "").trim();
+      updateSummaryAndRecipe();
+    }
+
+    function startTreatmentBrainstorm(gIdx) {
+      const inpId = "inpTgNote_" + gIdx;
+      startBrainstormOnInput(inpId, (v) => onTreatmentNoteInput(gIdx, v));
+    }
+
     function renderTreatments() {
       const wrap = document.getElementById("treatmentsContainer");
       if (!wrap) return;
@@ -1211,9 +1525,15 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="text-xs font-mono font-bold text-[var(--primary)] mr-1.5">${grp.scene_ref || grp.group_id}</span>
               <span class="text-xs font-semibold">${grp.title}</span>
             </div>
-            ${grp.prompt_note ? `<span class="text-xs text-[var(--muted-foreground)]">${grp.prompt_note}</span>` : ""}
+            <div class="flex items-center gap-2">
+              ${grp.prompt_note ? `<span class="text-xs text-[var(--muted-foreground)]">${grp.prompt_note}</span>` : ""}
+              <button type="button" onclick="startTreatmentBrainstorm(${gIdx})" class="px-2 py-0.5 rounded border border-[var(--primary)] text-[var(--primary)] text-xs font-semibold hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] transition">💬 Brainstorm…</button>
+            </div>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">${colsHtml}</div>
+          <div class="pt-1">
+            <input id="inpTgNote_${gIdx}" type="text" value="${(grp.custom_note || "").replace(/"/g, "&quot;")}" oninput="onTreatmentNoteInput(${gIdx}, this.value)" placeholder="Optional custom tweak or 'Brainstorm: try tighter crop / different style...'" class="w-full rounded-md border border-[var(--border)] bg-[var(--card)] px-2.5 py-1.5 text-xs" />
+          </div>
         `;
         wrap.appendChild(box);
       });
@@ -1258,10 +1578,66 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     // --- Part 2 Packaging & Orthogonal Platform Columns ---
+    function stripUnclosedClause(str, minPrefix = 10) {
+      let s = (str || "").trim().replace(/[\\s·\\-—–,:;]+$/, "");
+      const pairs = [["(", ")"], ["[", "]"], ["«", "»"], ["\\u201c", "\\u201d"]];
+      let changed = true;
+      while (changed && s) {
+        changed = false;
+        for (const [op, cl] of pairs) {
+          const lo = s.lastIndexOf(op);
+          const lc = s.lastIndexOf(cl);
+          if (lo > lc) {
+            s = (lo >= minPrefix ? s.slice(0, lo) : (s.slice(0, lo) + s.slice(lo + 1))).trim().replace(/[\\s·\\-—–,:;]+$/, "");
+            changed = true;
+            break;
+          }
+        }
+        if (!changed && ((s.match(/"/g) || []).length % 2 === 1)) {
+          const lq = s.lastIndexOf('"');
+          s = (lq >= minPrefix && lq < s.length - 1 ? s.slice(0, lq) : (s.slice(0, lq) + s.slice(lq + 1))).trim().replace(/[\\s·\\-—–,:;]+$/, "");
+          changed = true;
+        }
+      }
+      return s;
+    }
+
     function deriveStravaTitle(ytTitle) {
-      let s = (ytTitle || "").replace(/\\s*\\|\\s*[^|]+$/, "").trim();
-      if (s.length > 52) s = s.slice(0, 52).replace(/\\s+\\S*$/, "").trim();
-      return s || "—";
+      let s = (ytTitle || "")
+        .replace(/^\\d{4}-\\d{2}-\\d{2}\\s*[·\\-–—]\\s*/, "")
+        .replace(/\\s*\\|\\s*[^|]+$/, "")
+        .replace(/\\s*\\(\\d+(?:[.,]\\d+)?\\s*(?:mi|km|миль|км)[^)]*\\)\\s*$/i, "")
+        .trim()
+        .replace(/[\\s·\\-—–,:]+$/, "");
+      if (s.length <= 52) return s || "—";
+
+      const mParen = s.match(/^(.+?)\\s*([\\(\\[])([^()\\[\\]]+)([\\)\\]])$/);
+      if (mParen) {
+        const head = mParen[1].trim().replace(/[\\s·\\-—–,:]+$/, "");
+        let inner = mParen[3].trim()
+          .replace(/\\bwithout\\s+going\\s+/i, m => (m[0] === "W" ? "Without " : "without "))
+          .replace(/\\bwithout\\s+having\\s+to\\s+/i, m => (m[0] === "W" ? "Without " : "without "))
+          .replace(/\\bfirst\\s+time\\s+ever\\b/i, m => (m[0] === "F" ? "First Time" : "first time"))
+          .replace(/\\bmiles\\s+per\\s+hour\\b/i, "MPH");
+        const compact = `${head} ${mParen[2]}${inner}${mParen[4]}`;
+        if (compact.length <= 52) return compact;
+        if (head.length >= 8 && head.length <= 52) return head;
+      }
+
+      const mLoc = s.match(/^(.{14,}?)\\s+in\\s+[A-Z][A-Za-z]+(?:\\s+[A-Z][A-Za-z]+){0,2}$/);
+      if (mLoc && mLoc[1].trim().length <= 52) return mLoc[1].trim().replace(/[\\s·\\-—–,:]+$/, "");
+
+      for (const sep of [" — ", " – ", ": ", " · "]) {
+        if (s.includes(sep)) {
+          const head = stripUnclosedClause(s.split(sep)[0], 8);
+          if (head.length >= 12 && head.length <= 52) return head;
+          if (head.length > 52) { s = head; break; }
+        }
+      }
+
+      s = s.slice(0, 53).replace(/\\s+\\S*$/, "").trim();
+      s = stripUnclosedClause(s, 8).replace(/\\s+(?:&|and|with|in|on|at|for|to|of|from|the|a|an)$/i, "").trim();
+      return stripUnclosedClause(s, 8) || "—";
     }
 
     function deriveTightChatTitle(projName, ytTitle) {
@@ -1270,20 +1646,215 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       let s = (ytTitle || "").replace(/\\s*\\|\\s*[^|]+$/, "").trim();
       if (s.length > 36) {
         let cut = "";
-        [", ", " & ", ": ", " - "].forEach(sep => {
+        [", ", " & ", ": ", " - ", " — ", " – ", " (", " ["].forEach(sep => {
           const idx = s.lastIndexOf(sep, 36);
-          if (idx >= 12 && idx > cut.length) cut = s.slice(0, idx);
+          if (idx >= 8 && idx > cut.length) cut = s.slice(0, idx);
         });
-        s = cut || s.slice(0, 36).replace(/\\s+\\S*$/, "");
+        s = cut || s.slice(0, 37).replace(/\\s+\\S*$/, "");
+        s = stripUnclosedClause(s, 8);
       }
       return `${dt} ${s}`.trim();
     }
 
+    let stravaTitleLockedCustom = Boolean((PACKAGING.strava_title && PACKAGING.strava_title.trim()) || PACKAGING.strava_title_mode === "leave_as_is");
+
+    function renderUniversalChoicePills(containerId, optionsArr, existingVal, currentVal, onPickFn, isLeaveAsIsActive) {
+      const box = document.getElementById(containerId);
+      if (!box) return;
+      const opts = Array.isArray(optionsArr) ? optionsArr : [];
+      const ex = (existingVal || "").trim();
+      if (opts.length === 0 && !ex) {
+        box.classList.add("hidden");
+        return;
+      }
+      box.classList.remove("hidden");
+      box.innerHTML = "";
+      if (ex) {
+        const isSel = Boolean(isLeaveAsIsActive) || (!isBrainstormText(currentVal) && (currentVal || "").trim() === ex && Boolean(isLeaveAsIsActive));
+        const exBtn = document.createElement("button");
+        exBtn.type = "button";
+        exBtn.onclick = () => onPickFn("__leave_as_is__", ex);
+        exBtn.className = `text-left px-2.5 py-1 rounded-lg border text-xs transition ${
+          isSel
+            ? "border-[var(--primary)] ring-1 ring-[var(--primary)] bg-[var(--background)] text-[var(--primary)] font-semibold"
+            : "border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)]"
+        }`;
+        const shortEx = ex.length > 46 ? ex.slice(0, 45) + "…" : ex;
+        exBtn.textContent = `${isSel ? "✓ " : ""}🔒 Leave As-Is: "${shortEx}"`;
+        exBtn.title = `Keep existing untouched: ${ex}`;
+        box.appendChild(exBtn);
+      }
+      opts.forEach((optText, idx) => {
+        const cleanOpt = (optText || "").trim();
+        const isSel = !isLeaveAsIsActive && (currentVal || "").trim() === cleanOpt;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.onclick = () => onPickFn(idx, cleanOpt);
+        btn.className = `text-left px-2.5 py-1 rounded-lg border text-xs transition ${
+          isSel
+            ? "border-[var(--primary)] ring-1 ring-[var(--primary)] bg-[var(--background)] text-[var(--primary)] font-semibold"
+            : "border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)]"
+        }`;
+        const shortLbl = cleanOpt.length > 62 ? cleanOpt.slice(0, 61) + "…" : cleanOpt;
+        btn.textContent = `${isSel ? "✓ " : ""}#${idx + 1}: ${shortLbl}`;
+        btn.title = cleanOpt;
+        box.appendChild(btn);
+      });
+    }
+
+    function renderAllPackagingPills() {
+      renderUniversalChoicePills(
+        "ytEnOptionPills",
+        PACKAGING.youtube_title_en_options,
+        PACKAGING.existing_youtube_title_en,
+        PACKAGING.youtube_title_en,
+        (modeOrIdx, val) => {
+          PACKAGING.youtube_title_en = val;
+          const inp = document.getElementById("inpYtTitleEn");
+          if (inp) inp.value = val;
+          updatePackaging();
+        },
+        PACKAGING.existing_youtube_title_en && PACKAGING.youtube_title_en === PACKAGING.existing_youtube_title_en
+      );
+      renderUniversalChoicePills(
+        "ytRuOptionPills",
+        PACKAGING.youtube_title_ru_options,
+        PACKAGING.existing_youtube_title_ru,
+        PACKAGING.youtube_title_ru,
+        (modeOrIdx, val) => {
+          PACKAGING.youtube_title_ru = val;
+          const inp = document.getElementById("inpYtTitleRu");
+          if (inp) inp.value = val;
+          updatePackaging();
+        },
+        PACKAGING.existing_youtube_title_ru && PACKAGING.youtube_title_ru === PACKAGING.existing_youtube_title_ru
+      );
+      if (PACKAGING.has_strava_activity === false) return;
+      renderUniversalChoicePills(
+        "stravaTitlePills",
+        PACKAGING.strava_title_options,
+        PACKAGING.existing_strava_title,
+        PACKAGING.strava_title,
+        (modeOrIdx, val) => {
+          stravaTitleLockedCustom = true;
+          if (modeOrIdx === "__leave_as_is__") {
+            PACKAGING.strava_title_mode = "leave_as_is";
+            PACKAGING.strava_title = val;
+          } else {
+            PACKAGING.strava_title_mode = "custom_or_option";
+            PACKAGING.strava_title = val;
+          }
+          const inp = document.getElementById("inpStravaTitle");
+          if (inp) inp.value = PACKAGING.strava_title;
+          renderAllPackagingPills();
+          updateStravaCounter();
+          updateSummaryAndRecipe();
+        },
+        PACKAGING.strava_title_mode === "leave_as_is"
+      );
+      renderUniversalChoicePills(
+        "stravaTeaserPills",
+        PACKAGING.strava_teaser_options,
+        PACKAGING.existing_strava_teaser,
+        PACKAGING.strava_story_teaser,
+        (modeOrIdx, val) => {
+          PACKAGING.strava_story_teaser = val === "(No teaser — YouTube link only)" ? "" : val;
+          const ta = document.getElementById("inpStravaTeaser");
+          if (ta) ta.value = PACKAGING.strava_story_teaser;
+          renderAllPackagingPills();
+          updateSummaryAndRecipe();
+        },
+        PACKAGING.existing_strava_teaser && PACKAGING.strava_story_teaser === PACKAGING.existing_strava_teaser
+      );
+    }
+
+    function syncStravaFromYoutube() {
+      stravaTitleLockedCustom = false;
+      PACKAGING.strava_title_mode = "sync_youtube";
+      const autoTitle = deriveStravaTitle(PACKAGING.youtube_title_en || SPEC.title || "");
+      PACKAGING.strava_title = autoTitle === "—" ? "" : autoTitle;
+      const inp = document.getElementById("inpStravaTitle");
+      if (inp) inp.value = PACKAGING.strava_title;
+      renderAllPackagingPills();
+      updateStravaCounter();
+      updateSummaryAndRecipe();
+    }
+
+    function onStravaTitleInput(val) {
+      const trimmed = (val || "").trim();
+      stravaTitleLockedCustom = Boolean(trimmed);
+      PACKAGING.strava_title = trimmed;
+      if (PACKAGING.existing_strava_title && trimmed === PACKAGING.existing_strava_title.trim()) {
+        PACKAGING.strava_title_mode = "leave_as_is";
+      } else {
+        PACKAGING.strava_title_mode = "custom_or_option";
+      }
+      renderAllPackagingPills();
+      updateStravaCounter();
+      updateSummaryAndRecipe();
+    }
+
+    function onStravaTeaserInput(val) {
+      PACKAGING.strava_story_teaser = (val || "").trim();
+      renderAllPackagingPills();
+      updateSummaryAndRecipe();
+    }
+
+    function updateStravaCounter() {
+      const stLenEl = document.getElementById("stravaTitleLen");
+      const badgeEl = document.getElementById("stravaModeBadge");
+      const val = (PACKAGING.strava_title || "").trim();
+      if (stLenEl) {
+        stLenEl.textContent = `${val.length} / 95`;
+        stLenEl.className = `font-mono ${val.length > 95 ? "text-[var(--error)] font-bold" : "text-[var(--muted-foreground)]"}`;
+      }
+      if (badgeEl) {
+        if (isBrainstormText(val)) {
+          badgeEl.textContent = "💬 Interactive Brainstorm Requested in Chat";
+        } else if (PACKAGING.strava_title_mode === "leave_as_is") {
+          badgeEl.textContent = "🔒 Leave As-Is (Original Strava ride title will NOT be overwritten)";
+        } else if (PACKAGING.strava_title_mode === "sync_youtube") {
+          badgeEl.textContent = "↺ Auto-synced from YouTube title";
+        } else {
+          badgeEl.textContent = "";
+        }
+      }
+    }
+
     function initPackaging() {
+      const hasStrava = PACKAGING.has_strava_activity !== false;
+      const stravaSec = document.getElementById("stravaPackagingSection");
+      if (stravaSec) stravaSec.classList.toggle("hidden", !hasStrava);
+      const sec5H = document.getElementById("sec5Heading");
+      const sec5S = document.getElementById("sec5Sub");
+      if (!hasStrava) {
+        if (sec5H) sec5H.textContent = "Title, 3-Surface Sync Preview & Composite Thumbnails";
+        if (sec5S) sec5S.innerHTML = 'Edit the primary title once — tight Antigravity chat sidebar name and Finder <code class="text-[var(--code-foreground)]">.webloc</code> stay synchronized automatically.';
+      }
       const enInp = document.getElementById("inpYtTitleEn");
       const ruInp = document.getElementById("inpYtTitleRu");
       if (enInp) enInp.value = PACKAGING.youtube_title_en || SPEC.title || "";
       if (ruInp) ruInp.value = PACKAGING.youtube_title_ru || "";
+      if (hasStrava && !PACKAGING.strava_title && PACKAGING.strava_title_mode !== "leave_as_is") {
+        const opts = Array.isArray(PACKAGING.strava_title_options) ? PACKAGING.strava_title_options : [];
+        if (opts.length > 0) {
+          PACKAGING.strava_title = opts[0].trim();
+          stravaTitleLockedCustom = true;
+        } else if (PACKAGING.existing_strava_title) {
+          PACKAGING.strava_title = PACKAGING.existing_strava_title.trim();
+          PACKAGING.strava_title_mode = "leave_as_is";
+          stravaTitleLockedCustom = true;
+        } else {
+          const autoTitle = deriveStravaTitle(PACKAGING.youtube_title_en || SPEC.title || "");
+          PACKAGING.strava_title = autoTitle === "—" ? "" : autoTitle;
+        }
+      } else if (PACKAGING.strava_title_mode === "leave_as_is" && PACKAGING.existing_strava_title && !PACKAGING.strava_title) {
+        PACKAGING.strava_title = PACKAGING.existing_strava_title.trim();
+      }
+      const stInp = document.getElementById("inpStravaTitle");
+      if (stInp) stInp.value = PACKAGING.strava_title || "";
+      const teaserInp = document.getElementById("inpStravaTeaser");
+      if (teaserInp) teaserInp.value = PACKAGING.strava_story_teaser || "";
       if (PACKAGING.qa_summary) {
         const qb = document.getElementById("qaBadge");
         qb.textContent = PACKAGING.qa_summary;
@@ -1305,6 +1876,8 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           tr.appendChild(div);
         });
       }
+      renderAllPackagingPills();
+      updateStravaCounter();
       renderExtraLocalizedTitles();
       updatePackaging();
     }
@@ -1494,8 +2067,16 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       }
       const stEl = document.getElementById("prevStravaTitle");
       const chEl = document.getElementById("prevChatTitle");
-      if (stEl) stEl.textContent = deriveStravaTitle(enVal);
+      if (PACKAGING.has_strava_activity !== false && !stravaTitleLockedCustom) {
+        const autoTitle = deriveStravaTitle(enVal);
+        PACKAGING.strava_title = autoTitle === "—" ? "" : autoTitle;
+        const stInp = document.getElementById("inpStravaTitle");
+        if (stInp) stInp.value = PACKAGING.strava_title;
+        updateStravaCounter();
+      }
+      if (stEl && PACKAGING.has_strava_activity !== false) stEl.textContent = PACKAGING.strava_title || deriveStravaTitle(enVal);
       if (chEl) chEl.textContent = deriveTightChatTitle(SPEC.project_name, enVal);
+      renderAllPackagingPills();
       updateSummaryAndRecipe();
     }
 
@@ -1897,6 +2478,42 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("totalRuntime").textContent = fmtTime(durSec);
 
       const lines = [`project: "${SPEC.project_name}"`, `cockpit_stage: "${STAGE}"`];
+      const brainstormItems = [];
+      if (showCreative) {
+        if (isBrainstormText(activeControllingIdea)) {
+          brainstormItems.push(`  - controlling_idea: "${extractBrainstormPrompt(activeControllingIdea).replace(/"/g, '\\\\"')}"`);
+        }
+        TREATMENT_GROUPS.forEach(g => {
+          if (isBrainstormText(g.custom_note)) {
+            brainstormItems.push(`  - treatment_${g.group_id}: "${extractBrainstormPrompt(g.custom_note).replace(/"/g, '\\\\"')}"`);
+          }
+        });
+      }
+      if (showPublish) {
+        if (isBrainstormText(PACKAGING.youtube_title_en)) {
+          brainstormItems.push(`  - youtube_title_en: "${extractBrainstormPrompt(PACKAGING.youtube_title_en).replace(/"/g, '\\\\"')}"`);
+        }
+        if (isBrainstormText(PACKAGING.youtube_title_ru)) {
+          brainstormItems.push(`  - youtube_title_ru: "${extractBrainstormPrompt(PACKAGING.youtube_title_ru).replace(/"/g, '\\\\"')}"`);
+        }
+        if (PACKAGING.has_strava_activity !== false && isBrainstormText(PACKAGING.strava_title)) {
+          brainstormItems.push(`  - strava_title: "${extractBrainstormPrompt(PACKAGING.strava_title).replace(/"/g, '\\\\"')}"`);
+        }
+        if (PACKAGING.has_strava_activity !== false && isBrainstormText(PACKAGING.strava_story_teaser)) {
+          brainstormItems.push(`  - strava_story_teaser: "${extractBrainstormPrompt(PACKAGING.strava_story_teaser).replace(/"/g, '\\\\"')}"`);
+        }
+      }
+      if (brainstormItems.length > 0) {
+        lines.push(`action_mode: "INTERACTIVE_BRAINSTORM_FIRST"  # Lock in other choices & open dialog before render/upload!`);
+        lines.push("brainstorm_requests:");
+        brainstormItems.forEach(b => lines.push(b));
+      }
+      const mainBtn = document.getElementById("mainCopyBtn");
+      if (mainBtn && !mainBtn.textContent.startsWith("✓") && !mainBtn.textContent.startsWith("Selected")) {
+        mainBtn.textContent = brainstormItems.length > 0
+          ? "💬 Copy Recipe & Open Brainstorm"
+          : (STAGE === "creative" ? "Copy Part 1 Creative Recipe" : STAGE === "publish" ? "Copy Part 2 Render & Publish Recipe" : "Copy Unified Recipe for Chat");
+      }
 
       if (showCreative) {
         const sShort = tierSum("short"), sMed = tierSum("medium"), sFull = tierSum("full");
@@ -1933,12 +2550,16 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         });
 
         const unitSys = settings.primary_language === "en" ? "imperial" : "metric";
+        if (activeControllingIdea) {
+          const safeIdea = activeControllingIdea.replace(/"/g, '\\\\"').replace(/\\s+/g, " ");
+          lines.push(`controlling_idea (${selectedIdeaId}): "${safeIdea}"`);
+        }
         lines.push(`creative_settings: { primary_vo: "${settings.primary_language}", units: "${unitSys}", hud: "${settings.hud_mode}", next_gate: "${settings.execution_flow}" }`);
         lines.push(`subtitles_srt (${settings.subtitle_languages.length}): ${settings.subtitle_languages.join(", ") || "none"}`);
         lines.push(`cut_tier: "${currentPresetName}"  # Projected Runtime: ${fmtTime(durSec)} (${Math.round(durSec)}s)`);
         lines.push(`selected_music (${keptMusic.length}): ${keptMusic.map(m => m.file).join(" | ") || "none"}`);
         if (TREATMENT_GROUPS.length > 0) {
-          lines.push(`visual_treatments: { ${TREATMENT_GROUPS.map(g => `${g.group_id}: "${g.selected_option_id}"`).join(", ")} }`);
+          lines.push(`visual_treatments: { ${TREATMENT_GROUPS.map(g => `${g.group_id}: "${g.selected_option_id}"${g.custom_note ? ` (note: "${g.custom_note.replace(/"/g, '\\\\"')}")` : ""}`).join(", ")} }`);
         }
         lines.push(`selected_stills (${keptStills.length}/${STILL_ITEMS.length}): ${keptStills.map(s => s.id).join(", ") || "none"}${skippedStills.length ? `  [excluded: ${skippedStills.map(s => s.id).join(", ")}]` : ""}`);
         const keptTokens = SCENES.map((sc, i) => (sceneState[i].enabled && sc[sceneState[i].tier].s > 0) ? `${sc.id}:${sceneState[i].tier}(${sc[sceneState[i].tier].s}s)` : null).filter(Boolean);
@@ -1958,7 +2579,18 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         if (!showCreative) {
           lines.push(`subtitles_srt (${settings.subtitle_languages.length}): ${settings.subtitle_languages.join(", ") || "none"}`);
         }
-        lines.push(`synced_strava_title: "${deriveStravaTitle(PACKAGING.youtube_title_en)}"`);
+        if (PACKAGING.has_strava_activity !== false) {
+          if (PACKAGING.strava_title_mode === "leave_as_is") {
+            lines.push(`synced_strava_title: LEAVE_AS_IS ("${(PACKAGING.existing_strava_title || PACKAGING.strava_title || "").replace(/"/g, '\\\\"')}")`);
+          } else {
+            const finalStravaTitle = (PACKAGING.strava_title || "").trim() || deriveStravaTitle(PACKAGING.youtube_title_en);
+            lines.push(`synced_strava_title: "${finalStravaTitle.replace(/"/g, '\\\\"')}"`);
+          }
+          if (PACKAGING.strava_story_teaser && PACKAGING.strava_story_teaser.trim()) {
+            const cleanTeaser = PACKAGING.strava_story_teaser.trim().replace(/"/g, '\\\\"').replace(/\\s+/g, " ");
+            lines.push(`strava_story_teaser: "${cleanTeaser}"`);
+          }
+        }
         lines.push(`synced_chat_sidebar: "${deriveTightChatTitle(SPEC.project_name, PACKAGING.youtube_title_en)}"`);
       }
       if (includePlatformMatrix && PLATFORMS.length > 0) {
@@ -1976,15 +2608,77 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("recipePreview").textContent = lines.join("\\n");
     }
 
-    function copyRecipe() {
-      navigator.clipboard.writeText(document.getElementById("recipePreview").textContent).then(() => {
-        const t = document.getElementById("copyToast");
+    function selectRecipePre() {
+      const pre = document.getElementById("recipePreview");
+      if (!pre) return;
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(pre);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+
+    function showCopyFeedback(msg, isFallback) {
+      const t = document.getElementById("copyToast");
+      const btn = document.getElementById("mainCopyBtn");
+      if (t) {
+        t.textContent = msg;
         t.classList.remove("hidden");
-        setTimeout(() => t.classList.add("hidden"), 2500);
-      });
+        setTimeout(() => t.classList.add("hidden"), 3200);
+      }
+      if (btn) {
+        const orig = btn.dataset.origLabel || btn.textContent;
+        btn.dataset.origLabel = orig;
+        btn.textContent = isFallback ? "Selected below — press ⌘C" : "✓ Copied!";
+        setTimeout(() => { btn.textContent = orig; }, 2600);
+      }
+    }
+
+    function fallbackExecCopy(text) {
+      let ok = false;
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (e) {
+        ok = false;
+      }
+      if (ok) {
+        showCopyFeedback("Copied to clipboard!", false);
+      } else {
+        const card = document.getElementById("recipeCard") || document.getElementById("recipePreview");
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        selectRecipePre();
+        showCopyFeedback("Recipe highlighted below — press ⌘C to copy!", true);
+      }
+    }
+
+    function copyRecipe() {
+      const pre = document.getElementById("recipePreview");
+      const text = pre ? pre.textContent : "";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => {
+          showCopyFeedback("Copied to clipboard!", false);
+        }).catch(() => {
+          fallbackExecCopy(text);
+        });
+      } else {
+        fallbackExecCopy(text);
+      }
     }
 
     if (showCreative) {
+      renderControllingIdeas();
       renderMusic();
       renderTreatments();
       renderStills();
@@ -2000,6 +2694,80 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+def _detect_project_has_strava_activity(
+    spec: CockpitSpec,
+    spec_dir: Path,
+    raw_dir: Optional[Path],
+) -> bool:
+    """
+    Determines whether an actual Strava activity exists for this project.
+    Non-activity vlogs (circus, parties, dinners, dental trips, archival slideshows)
+    hide the Strava title/teaser section and omit Strava lines from Cockpit Part 2.
+    """
+    import re
+
+    if spec.packaging.has_strava_activity is not None:
+        return bool(spec.packaging.has_strava_activity)
+    if (spec.packaging.strava_activity_id or "").strip():
+        return True
+
+    ym_file = spec_dir / "youtube_metadata.json"
+    if ym_file.exists():
+        try:
+            ym = json.loads(ym_file.read_text(encoding="utf-8"))
+            if str(ym.get("strava_activity_id") or "").strip() or str(ym.get("strava_url") or "").strip():
+                return True
+        except Exception:
+            pass
+
+    pm_file = spec_dir / "project_manifest.json"
+    if pm_file.exists():
+        try:
+            pm = json.loads(pm_file.read_text(encoding="utf-8"))
+            if (
+                str(pm.get("strava_activity_id") or "").strip()
+                or str(pm.get("gpx_file") or "").strip()
+                or bool(pm.get("telemetry_summary"))
+            ):
+                return True
+        except Exception:
+            pass
+
+    sb_file = spec_dir / "Storyboard.md"
+    if sb_file.exists():
+        try:
+            sb_txt = sb_file.read_text(encoding="utf-8")
+            if re.search(r"(?:Strava\s*#\s*\d{6,}|strava\.com/activities/\d{6,})", sb_txt, flags=re.IGNORECASE):
+                return True
+        except Exception:
+            pass
+
+    for folder in (raw_dir, spec_dir):
+        if folder and folder.exists():
+            try:
+                if any(p.suffix.lower() in (".gpx", ".fit") for p in folder.iterdir() if p.is_file()):
+                    return True
+            except Exception:
+                pass
+
+    has_project_context = (
+        raw_dir is not None
+        or ym_file.exists()
+        or pm_file.exists()
+        or sb_file.exists()
+        or (spec_dir / "timeline_spec.json").exists()
+    )
+    if has_project_context:
+        return False
+
+    return bool(
+        spec.packaging.existing_strava_title
+        or spec.packaging.strava_title_options
+        or spec.packaging.strava_title
+        or spec.packaging.strava_story_teaser
+    )
 
 
 def build_director_cockpit_html(
@@ -2043,6 +2811,8 @@ def build_director_cockpit_html(
 
     need_creative = spec.stage in ("creative", "combined")
     need_publish = spec.stage in ("publish", "combined")
+    resolved_has_strava = _detect_project_has_strava_activity(spec, spec_dir, raw_dir)
+    spec.packaging.has_strava_activity = resolved_has_strava
     video_crf = 32 if len(spec.scenes) >= 22 else 30
 
     pack: dict[str, dict[str, str]] = {"thumbs": {}, "clips": {}, "music": {}, "stills": {}}

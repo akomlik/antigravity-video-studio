@@ -234,3 +234,97 @@ def test_conceptual_illustration_enforces_no_invented_stranger_face_or_uses_subj
         assert out2.exists()
         assert captured_calls[-1]["source_image_path"] == ref_photo.resolve()
         assert "LIKENESS LOCK" in captured_calls[-1]["prompt"]
+
+
+def test_cockpit_part2_only_shows_strava_section_when_actual_strava_activity_exists(tmp_path: Path) -> None:
+    import shutil
+
+    node_bin = shutil.which("node")
+
+    # 1. Non-activity Vlog (e.g. Circus / Party / Dinner): zero .gpx/.fit and zero Strava ID in folder
+    vlog_dir = tmp_path / "2026-12-19_Circus_Vlog"
+    vlog_raw = tmp_path / "raw_circus"
+    vlog_dir.mkdir(parents=True)
+    vlog_raw.mkdir(parents=True)
+    (vlog_dir / "Storyboard.md").write_text("# Storyboard: Circus Show Night\nNo cycling or GPS track.\n", encoding="utf-8")
+
+    vlog_spec_path = vlog_dir / "cockpit_spec.json"
+    vlog_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "publish",
+                "project_name": "2026-12-19_Circus",
+                "title": "Caballero Circus Night in Coachella Valley",
+                "raw_dir": str(vlog_raw),
+                "packaging": {
+                    "youtube_title_en": "Caballero Circus Night in Coachella Valley",
+                    "youtube_title_ru": "Цирк братьев Кабальеро в Палм-Спрингс",
+                    # Even if an agent mistakenly passed strava_title_options on a vlog, auto-detect suppresses Strava!
+                    "strava_title_options": ["Accidental Fake Strava Option"],
+                    "timeline_duration_s": 210.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    vlog_html = tmp_path / "circus_part2.html"
+    assert cockpit_main(["--spec", str(vlog_spec_path), "--stage", "publish", "--html-out", str(vlog_html)]) == 0
+    vlog_txt = vlog_html.read_text(encoding="utf-8")
+    assert '"has_strava_activity":false' in vlog_txt
+    _assert_inline_js_valid(vlog_txt, tmp_path / "check_vlog.js")
+
+    # 2. Ride project with an actual GPX / Strava activity in raw_dir -> has_strava_activity: true
+    ride_dir = tmp_path / "2026-12-22_Ride_Project"
+    ride_raw = tmp_path / "raw_ride"
+    ride_dir.mkdir(parents=True)
+    ride_raw.mkdir(parents=True)
+    (ride_raw / "ride.gpx").write_text("<gpx></gpx>", encoding="utf-8")
+    ride_spec_path = ride_dir / "cockpit_spec.json"
+    ride_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "publish",
+                "project_name": "2026-12-22_Ride",
+                "title": "Morning Desert Loop",
+                "raw_dir": str(ride_raw),
+                "packaging": {
+                    "youtube_title_en": "Morning Desert Loop",
+                    "strava_title_options": ["Wry Ride Title #1"],
+                    "timeline_duration_s": 300.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ride_html = tmp_path / "ride_part2.html"
+    assert cockpit_main(["--spec", str(ride_spec_path), "--stage", "publish", "--html-out", str(ride_html)]) == 0
+    ride_txt = ride_html.read_text(encoding="utf-8")
+    assert '"has_strava_activity":true' in ride_txt
+    if node_bin:
+        _assert_inline_js_valid(ride_txt, tmp_path / "check_ride.js")
+
+
+def test_parenthetical_safe_strava_and_chat_title_derivation() -> None:
+    from agvs_core.strava_intel import clean_strava_title_from_video_title
+    from agvs_core.title_sync import compact_sidebar_chat_title
+
+    assert (
+        clean_strava_title_from_video_title("Beat the 2:30 Circus Deadline (Without Going Full Gas)")
+        == "Beat the 2:30 Circus Deadline (Without Full Gas)"
+    )
+    assert (
+        clean_strava_title_from_video_title(
+            "Beat the 2:30 Circus Deadline (Without Assembling Another Kalashnikov Race)"
+        )
+        == "Beat the 2:30 Circus Deadline"
+    )
+    assert (
+        clean_strava_title_from_video_title("$20 Tickets & A 65-Year Mexican Circus in Palm Springs")
+        == "$20 Tickets & A 65-Year Mexican Circus"
+    )
+    assert (
+        compact_sidebar_chat_title("2026-12-19", "Short Hook (With Extra Words Inside That Push Over Limit)")
+        == "2026-12-19 Short Hook"
+    )
+
+

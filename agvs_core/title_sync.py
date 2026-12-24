@@ -111,9 +111,9 @@ def compact_sidebar_chat_title(
     full_words = subj.split()
     was_truncated = len(subj) > max_subject_chars
     if was_truncated:
-        # Prefer a clean clause separator between char 12 and max_subject_chars
+        # Prefer a clean clause separator (including opening ` (` / ` [`) between char 12 and max_subject_chars
         best_clause = ""
-        for sep in (", ", " & ", " + ", ": ", " - ", " vs. ", " vs "):
+        for sep in (", ", " & ", " + ", ": ", " - ", " vs. ", " vs ", " (", " ["):
             idx = subj.rfind(sep, 0, max_subject_chars + 1)
             if idx >= 12:
                 cand = subj[:idx].strip(" -–—·|,;:")
@@ -124,6 +124,14 @@ def compact_sidebar_chat_title(
         else:
             cut = subj[: max_subject_chars + 1].rsplit(" ", 1)[0].strip()
             subj = cut if len(cut) >= 10 else subj[:max_subject_chars].strip()
+        # Never emit an unclosed `(`, `[`, `«`, `“`, or `"` after truncation
+        for op, cl in (("(", ")"), ("[", "]"), ("«", "»"), ("“", "”")):
+            lo, lc = subj.rfind(op), subj.rfind(cl)
+            if lo > lc:
+                subj = (subj[:lo] if lo >= 10 else subj[:lo] + subj[lo + 1 :]).strip(" -–—·|,;:")
+        if subj.count('"') % 2 == 1:
+            lq = subj.rfind('"')
+            subj = (subj[:lq] if (lq >= 10 and lq < len(subj) - 1) else subj[:lq] + subj[lq + 1 :]).strip(" -–—·|,;:")
 
     tokens = subj.split()
     # If truncation ended on a possessive (`Designer's`, `Springs'`) and the next word is short (`Eyes`, `Secret`), include it cleanly
@@ -556,8 +564,9 @@ def sync_project_titles(
                     s_aid = s_res["activity_id"]
                     meta["strava_activity_id"] = s_aid
                     meta["strava_url"] = s_res["strava_url"]
-            if s_aid:
-                target_strava = clean_strava_title_from_video_title(live_title)
+            if s_aid and not bool(meta.get("strava_leave_title_as_is")):
+                explicit_wry = str(meta.get("strava_custom_title") or "").strip()
+                target_strava = explicit_wry[:100].strip() if explicit_wry else clean_strava_title_from_video_title(live_title)
                 if target_strava and target_strava != strava_synced_name:
                     if not dry_run:
                         lres = prepend_youtube_link_to_strava(
@@ -565,6 +574,7 @@ def sync_project_titles(
                             activity_id=int(s_aid),
                             project_dir=str(cat_dir),
                             new_title=target_strava,
+                            story_teaser=str(meta.get("strava_story_teaser") or "").strip() or None,
                         )
                         strava_synced_name = lres.get("activity_name", target_strava)
                         meta["strava_synced_title"] = strava_synced_name

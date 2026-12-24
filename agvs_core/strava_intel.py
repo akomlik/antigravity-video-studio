@@ -1192,19 +1192,56 @@ _TRAILING_STOPWORDS_RE = re.compile(
 )
 
 
+_PAIRED_DELIMITERS = (("(", ")"), ("[", "]"), ("«", "»"), ("“", "”"))
+
+
+def _strip_unclosed_trailing_clause(text: str, min_prefix: int = 12) -> str:
+    s = text.strip().rstrip(" ·-—–,:")
+    changed = True
+    while changed and s:
+        changed = False
+        for op, cl in _PAIRED_DELIMITERS:
+            lo = s.rfind(op)
+            lc = s.rfind(cl)
+            if lo > lc:
+                if lo >= min_prefix:
+                    s = s[:lo].strip().rstrip(" ·-—–,:;")
+                else:
+                    s = (s[:lo] + s[lo + 1 :]).strip().rstrip(" ·-—–,:;")
+                changed = True
+                break
+        if not changed and s.count('"') % 2 == 1:
+            lq = s.rfind('"')
+            if lq >= min_prefix and lq < len(s) - 1:
+                s = s[:lq].strip().rstrip(" ·-—–,:;")
+            else:
+                s = (s[:lq] + s[lq + 1 :]).strip().rstrip(" ·-—–,:;")
+            changed = True
+    return s
+
+
 def _trim_at_word_boundary(text: str, max_chars: int) -> str:
     s = text.strip().rstrip(" ·-—–,:")
     if len(s) <= max_chars:
         return s
     cut = s[: max_chars + 1]
     sp = cut.rfind(" ")
-    out = (cut[:sp] if sp >= 12 else s[:max_chars]).strip().rstrip(" ·-—–,:")
+    out = (cut[:sp] if sp >= 8 else s[:max_chars]).strip().rstrip(" ·-—–,:")
+    out = _strip_unclosed_trailing_clause(out, min_prefix=8)
     while True:
         cleaned = _TRAILING_STOPWORDS_RE.sub("", out).strip().rstrip(" ·-—–,:")
-        if cleaned == out or len(cleaned) < 12:
+        if cleaned == out or len(cleaned) < 8:
             break
         out = cleaned
-    return out
+    return _strip_unclosed_trailing_clause(out, min_prefix=8)
+
+
+_COMPACT_PAREN_SUBS = (
+    (re.compile(r"\bwithout\s+going\s+", re.IGNORECASE), lambda m: ("Without " if m.group(0)[0].isupper() else "without ")),
+    (re.compile(r"\bwithout\s+having\s+to\s+", re.IGNORECASE), lambda m: ("Without " if m.group(0)[0].isupper() else "without ")),
+    (re.compile(r"\bfirst\s+time\s+ever\b", re.IGNORECASE), lambda m: ("First Time" if m.group(0)[0].isupper() else "first time")),
+    (re.compile(r"\bmiles\s+per\s+hour\b", re.IGNORECASE), lambda _: "MPH"),
+)
 
 
 def clean_strava_title_from_video_title(
@@ -1212,13 +1249,16 @@ def clean_strava_title_from_video_title(
     max_chars: int = MAX_STRAVA_MOBILE_TITLE_CHARS,
 ) -> str:
     """
-    Derives a mobile-safe (`<= 52` chars, zero cutoff / zero mid-word slicing) Strava activity
-    title directly from the YouTube video title:
+    Derives a mobile-safe (`<= 52` chars, zero cutoff / zero mid-word or mid-parenthetical slicing)
+    Strava activity title directly from the YouTube video title:
       - Strips any leading `YYYY-MM-DD · ` archive date prefix
       - Strips trailing ` | <Region>` SEO suffix and redundant `(10.1 mi)` distance parentheticals
         (Strava already displays city/state above and exact distance below the title!)
-      - If still over `max_chars`, drops secondary ` — ...` / `: ...` / `, ...` subtitle clauses
-        cleanly at phrase or whole-word boundaries.
+      - If a trailing `(...)` or `[...]` clause pushes the title slightly over `max_chars`, compacts
+        filler words inside it when possible or drops the whole trailing parenthetical cleanly so an
+        unclosed `(` / `[` never escapes.
+      - If still over `max_chars`, drops trailing ` in <City/Region>` or secondary ` — ...` / `: ...`
+        / `, ...` subtitle clauses cleanly at phrase or whole-word boundaries.
     """
     t = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·\-–—]\s*", "", (video_title or "").strip())
     t = re.sub(r"\s*\|\s*[^|]+$", "", t).strip()
@@ -1227,11 +1267,28 @@ def clean_strava_title_from_video_title(
     if len(t) <= max_chars:
         return t
 
+    m_paren = re.match(r"^(.+?)\s*([\(\[])([^()\[\]]+)([\)\]])$", t)
+    if m_paren:
+        head = m_paren.group(1).strip().rstrip(" ·-—–,:")
+        op, inner, cl = m_paren.group(2), m_paren.group(3).strip(), m_paren.group(4)
+        compact_inner = inner
+        for pat, repl in _COMPACT_PAREN_SUBS:
+            compact_inner = pat.sub(repl, compact_inner)
+        compact_cand = f"{head} {op}{compact_inner}{cl}"
+        if len(compact_cand) <= max_chars:
+            return compact_cand
+        if 8 <= len(head) <= max_chars:
+            return head
+
+    m_loc = re.match(r"^(.{14,}?)\s+in\s+[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}$", t)
+    if m_loc and len(m_loc.group(1).strip()) <= max_chars:
+        return m_loc.group(1).strip().rstrip(" ·-—–,:")
+
     for sep in (" — ", " – ", ": ", " · "):
         if sep in t:
             head = t.split(sep, 1)[0].strip().rstrip(" ·-—–,:")
             if 14 <= len(head) <= max_chars:
-                return head
+                return _strip_unclosed_trailing_clause(head, min_prefix=12)
             if len(head) > max_chars:
                 t = head
                 break
@@ -1239,6 +1296,7 @@ def clean_strava_title_from_video_title(
     for sub_sep in (", ", " & "):
         while len(t) > max_chars and sub_sep in t:
             cand = t.rsplit(sub_sep, 1)[0].strip().rstrip(" ·-—–,:")
+            cand = _strip_unclosed_trailing_clause(cand, min_prefix=12)
             if len(cand) < 16:
                 break
             t = cand
@@ -1306,15 +1364,37 @@ def prepend_youtube_link_to_strava(
     date: Optional[str] = None,
     project_dir: Optional[str] = None,
     new_title: Optional[str] = None,
+    story_teaser: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Idempotently prepends `🎬 4K Video: https://youtu.be/<VIDEO_ID>` as Line 1 of the
-    Strava activity description via `PUT /api/v3/activities/{id}`, strictly preserving
+    Idempotently prepends `🎬 4K Video: https://youtu.be/<VIDEO_ID>` (plus optional wry
+    1–3 line `💬 ...` / `• ...` ride-story curiosity teaser right underneath) at the top
+    of the Strava activity description via `PUT /api/v3/activities/{id}`, strictly preserving
     all existing Riduck (`🙂 ...`, `🧀 Fat / 🍞 Carb`, `🕯️ Matches`), myWindsock, and
     personal notes underneath. Requires `activity:write` OAuth scope.
     """
     vid_id = extract_youtube_video_id(video_id_or_url)
     prepend_line = f"🎬 4K Video: https://youtu.be/{vid_id}"
+
+    if story_teaser is None and project_dir:
+        try:
+            meta_file = Path(project_dir).expanduser().resolve() / "youtube_metadata.json"
+            if meta_file.exists():
+                m_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                if m_obj.get("strava_story_teaser"):
+                    story_teaser = str(m_obj["strava_story_teaser"]).strip()
+        except Exception:
+            pass
+
+    teaser_lines: List[str] = []
+    if story_teaser and story_teaser.strip():
+        for raw_ln in story_teaser.strip().splitlines():
+            clean_ln = raw_ln.strip()
+            if not clean_ln:
+                continue
+            if not (clean_ln.startswith("💬") or clean_ln.startswith("•") or clean_ln.startswith("-")):
+                clean_ln = f"💬 {clean_ln}"
+            teaser_lines.append(clean_ln)
 
     if activity_id is None and project_dir:
         resolved = resolve_project_strava_activity(project_dir, date=date)
@@ -1330,19 +1410,25 @@ def prepend_youtube_link_to_strava(
 
     existing_desc = str(detail.get("description") or "")
     kept_lines: List[str] = []
+    in_prior_agvs_header = True
     for idx, ln in enumerate(existing_desc.splitlines()):
         stripped = ln.strip()
-        # Strip any prior AGVS video prepend line on Line 1/2 so re-runs are 100% idempotent
-        if idx <= 2 and (
-            stripped.startswith("🎬 4K Video:")
-            or stripped.startswith("🎬 Video:")
-            or re.fullmatch(r"(?:🎬\s*(?:4K\s*)?Video:\s*)?https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=)[A-Za-z0-9_-]{11}", stripped)
-        ):
-            continue
+        if in_prior_agvs_header and idx <= 6:
+            if (
+                stripped.startswith("🎬 4K Video:")
+                or stripped.startswith("🎬 Video:")
+                or re.fullmatch(r"(?:🎬\s*(?:4K\s*)?Video:\s*)?https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=)[A-Za-z0-9_-]{11}", stripped)
+                or stripped.startswith("💬 ")
+            ):
+                continue
+            if not stripped and not kept_lines:
+                continue
+        in_prior_agvs_header = False
         kept_lines.append(ln)
 
+    header_block = "\n".join([prepend_line, *teaser_lines])
     remainder = "\n".join(kept_lines).lstrip("\n")
-    updated_desc = f"{prepend_line}\n{remainder}" if remainder else prepend_line
+    updated_desc = f"{header_block}\n{remainder}" if remainder else header_block
 
     put_payload: Dict[str, Any] = {"description": updated_desc}
     if new_title and new_title.strip():
