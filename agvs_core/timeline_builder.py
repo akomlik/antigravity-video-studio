@@ -2397,6 +2397,10 @@ def prepare_timeline_restore_cuts(
             continue
 
         src_path = resolve_cut_media_path(src, proj_dir=proj_dir, overlays_dir=overlays_dir, raw_dir=raw_dir)
+        if src_path.suffix.lower() in {".mp4", ".mov", ".m4v"}:
+            c["is_still"] = False
+            prepared.append(c)
+            continue
         dur = float(c["dur"])
         dur_tag = int(round(dur * 100))
 
@@ -4903,12 +4907,20 @@ def build_project_timeline(
         )
 
     prim_edition = str(spec.get("primary_language") or "en").strip().lower() or "en"
+    explicit_editions = [str(x).strip().lower() for x in (spec.get("editions") or []) if str(x).strip()]
     need_ru_edition = bool(
         render_ru_only
         or prim_edition == "ru"
+        or "ru" in explicit_editions
         or should_render_secondary_ru_edition(proj_dir, spec)
     )
-    active_build_langs: tuple[str, ...] = ("en", "ru") if need_ru_edition else (prim_edition,)
+    langs_acc: list[str] = [prim_edition]
+    if need_ru_edition and "ru" not in langs_acc:
+        langs_acc.append("ru")
+    for ex_lg in explicit_editions:
+        if ex_lg not in langs_acc:
+            langs_acc.append(ex_lg)
+    active_build_langs = tuple(langs_acc)
     ensure_v3_fn = getattr(_vintage_cards_mod, "ensure_foreign_speech_v3_cards", None)
     assert_v3_fn = getattr(_vintage_cards_mod, "assert_foreign_speech_v3_coverage", None)
     if not mux_audio_only and callable(ensure_v3_fn):

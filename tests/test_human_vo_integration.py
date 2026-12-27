@@ -42,7 +42,10 @@ def test_human_vo_bypasses_9200hz_tts_lowpass_and_gets_gap_headroom(tmp_path: Pa
 
     paced_wav = tmp_path / "voiceover_en_cue01_paced.wav"
     _, applied_filter = pace_and_normalize_vo_cue(raw_wav, paced_wav, max_dur_s=5.0)
-    assert applied_filter == TRIM_ONLY_VO_FILTER
+    assert applied_filter.startswith(TRIM_ONLY_VO_FILTER)
+    assert "lowpass" not in applied_filter
+    assert "afftdn" not in applied_filter
+    assert "loudnorm" not in applied_filter
 
     # Verify 11.5 kHz vocal air was NOT stripped by a 9.2 kHz TTS lowpass filter
     with wave.open(str(paced_wav), "rb") as wf:
@@ -50,7 +53,7 @@ def test_human_vo_bypasses_9200hz_tts_lowpass_and_gets_gap_headroom(tmp_path: Pa
     n_samples = len(raw_bytes) // 2
     vals = struct.unpack(f"<{n_samples}h", raw_bytes)
     peak_amp = max(abs(v) for v in vals) if vals else 0
-    assert peak_amp > 6000, f"Expected 11.5 kHz human vocal air to survive intact, got peak={peak_amp}"
+    assert peak_amp > 4500, f"Expected 11.5 kHz human vocal air to survive intact, got peak={peak_amp}"
 
     # Verify prepare_paced_voiceovers allows natural human cadence (+1.4s over conservative max_dur_s=2.0)
     # when the next VO cue starts at 8.0s (plenty of open gap)

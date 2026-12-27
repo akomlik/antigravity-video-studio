@@ -2656,6 +2656,74 @@ def run_deterministic_qa_audit(
             except Exception:
                 pass
 
+        # 3. Washed-out milky black floor or harsh +EV exposure jump against adjacent video (`still_washed_out_or_exposure_jump`, `P1` Human Red-Flag)
+        eval_still_p = pol_jpg if pol_jpg.exists() else (src_p if src_p.exists() else None)
+        is_parchment_diagram = any(tok in src_rel.lower() for tok in ("ai_candidates/", "illust_", "diagram", "parchment"))
+        if eval_still_p is not None and not is_parchment_diagram and not w.get("allow_bright_still"):
+            try:
+                from PIL import ImageStat
+                with Image.open(eval_still_p) as sim:
+                    g_im = sim.convert("L").resize((320, 180))
+                    st_mean = float(ImageStat.Stat(g_im).mean[0])
+                    hist = g_im.histogram()
+                    tot_px = max(1, sum(hist))
+                    acc_px = 0
+                    st_p05 = 0
+                    for lum_v, cnt_v in enumerate(hist):
+                        acc_px += cnt_v
+                        if acc_px >= tot_px * 0.05:
+                            st_p05 = lum_v
+                            break
+                # Compare against immediately preceding or following real V1 video cut
+                adj_vid_means: list[float] = []
+                w_pos = next((ix for ix, cw in enumerate(cuts_windows) if int(cw["cut_num"]) == cnum_st), -1)
+                for adj_ix in (w_pos - 1, w_pos + 1):
+                    if 0 <= adj_ix < len(cuts_windows):
+                        aw = cuts_windows[adj_ix]
+                        asrc = str(aw.get("source") or "")
+                        if not aw.get("is_still") and not asrc.lower().startswith(("bookend_", "dualcam_")):
+                            avp = raw_dir / asrc
+                            if not avp.exists():
+                                avp = proj_dir / asrc
+                            if avp.exists():
+                                sample_ts = float(aw.get("src_in", 0.0)) + (
+                                    max(0.1, float(aw.get("dur", 1.0)) - 0.3) if adj_ix < w_pos else 0.3
+                                )
+                                raw_rgb = subprocess.run(
+                                    [
+                                        "ffmpeg", "-v", "error", "-ss", f"{max(0.0, sample_ts):.2f}",
+                                        "-i", str(avp), "-vf", "scale=160:90", "-frames:v", "1",
+                                        "-f", "image2pipe", "-vcodec", "png", "-",
+                                    ],
+                                    capture_output=True,
+                                    timeout=8,
+                                )
+                                if raw_rgb.returncode == 0 and raw_rgb.stdout:
+                                    import io
+                                    with Image.open(io.BytesIO(raw_rgb.stdout)) as vim:
+                                        adj_vid_means.append(float(ImageStat.Stat(vim.convert("L")).mean[0]))
+                washed_blacks = (st_p05 >= 72 and st_mean >= 132.0)
+                luma_jump = (st_mean - min(adj_vid_means)) if adj_vid_means else 0.0
+                if washed_blacks or luma_jump >= 40.0:
+                    defects.append(QADefect(
+                        severity="P1",
+                        start_s=float(w["start_s"]),
+                        end_s=float(w["end_s"]),
+                        defect_type="still_washed_out_or_exposure_jump",
+                        description=(
+                            f"Still Cut {cnum_st} ('{src_rel}') looks washed-out or overly bright next to surrounding -0.3 EV video "
+                            f"(Y_mean={st_mean:.1f}, shadow_floor_p05={st_p05}, delta_vs_adjacent_video={luma_jump:+.1f} luma). "
+                            "RED-FLAG FOR HUMAN / LIGHTROOM FIX OR CULL: lower Exposure/Blacks in Lightroom and re-export to lr_curated/, or drop this still."
+                        ),
+                        recommended_spec_patch=QASpecPatch(
+                            action="none",
+                            cut_num=cnum_st,
+                            reason="Red-flag washed-out/overbright still for human Lightroom grade or culling rather than passing silently",
+                        ),
+                    ))
+            except Exception:
+                pass
+
     # e8c. Severed chin/head OR V2 badge occluding a foreground face on still cuts (`severed_or_occluded_face_on_still`, `P0`)
     vision_cache_p = overlays_dir / ".vision_saliency_cache.json"
     fcproj_cands = [

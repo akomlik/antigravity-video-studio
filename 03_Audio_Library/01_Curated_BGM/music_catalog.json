@@ -2252,6 +2252,215 @@
         "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/125bpm_Dynamic_BeforeIDoIDonT_ES_GloveBox/bass.mp3",
         "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/125bpm_Dynamic_BeforeIDoIDonT_ES_GloveBox/instruments.mp3"
       }
+    },
+    {
+      "filename": "132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 132,
+      "beat_interval_s": 0.455,
+      "mood": "Dynamic",
+      "title": "Trophy Wife (Instrumental Version)",
+      "artist": "Jack Elphick",
+      "epidemic_id": "d8a2d0fe-3e4f-4c87-a060-966040ca32c5",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 192.8,
+      "notes": "Epidemic Sound (192.8s)",
+      "saved_at": "2026-12-25T00:39:41.114780+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick.mp3",
+      "relpath": "03_Punchy_Climbs/132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/132bpm_Dynamic_TrophyWifeInstrumentalVers_ES_JackElphick/instruments.mp3"
+      }
+    },
+    {
+      "filename": "120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 120,
+      "beat_interval_s": 0.5,
+      "mood": "Dynamic",
+      "title": "The Spirit of the West",
+      "artist": "Roy Williams",
+      "epidemic_id": "3b8ac0da-a50c-4624-ba4e-a851f47cd271",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 207.3,
+      "notes": "Epidemic Sound (207.3s)",
+      "saved_at": "2026-12-25T00:39:59.394183+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams.mp3",
+      "relpath": "01_Rolling_Cadence/120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/120bpm_Dynamic_TheSpiritOfTheWest_ES_RoyWilliams/instruments.mp3"
+      }
+    },
+    {
+      "filename": "113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 113,
+      "beat_interval_s": 0.531,
+      "mood": "Dynamic",
+      "title": "Be Free with Me (Acoustic Version) (Instrumental Version)",
+      "artist": "Siine",
+      "epidemic_id": "c5f8b898-d479-30f1-90cc-c866c99969c3",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 187.1,
+      "notes": "Epidemic Sound (187.1s)",
+      "saved_at": "2026-12-25T00:40:15.901581+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine.mp3",
+      "relpath": "04_Warm_Social_And_Retro/113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/113bpm_Dynamic_BeFreeWithMeAcousticVersio_ES_Siine/instruments.mp3"
+      }
+    },
+    {
+      "filename": "114bpm_Dynamic_TravelingTune_ES_BrettGregory.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 114,
+      "beat_interval_s": 0.526,
+      "mood": "Dynamic",
+      "title": "Traveling Tune",
+      "artist": "Brett Gregory",
+      "epidemic_id": "71c415b7-5bbb-35f3-b7ba-b430bccd21f0",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 139.2,
+      "notes": "Epidemic Sound (139.2s)",
+      "saved_at": "2026-12-27T02:33:49.329069+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/114bpm_Dynamic_TravelingTune_ES_BrettGregory.mp3",
+      "relpath": "01_Rolling_Cadence/114bpm_Dynamic_TravelingTune_ES_BrettGregory.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/114bpm_Dynamic_TravelingTune_ES_BrettGregory/drums.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/114bpm_Dynamic_TravelingTune_ES_BrettGregory/instruments.mp3"
+      }
+    },
+    {
+      "filename": "123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 123,
+      "beat_interval_s": 0.488,
+      "mood": "Dynamic",
+      "title": "Burn the Boats",
+      "artist": "William Harrison",
+      "epidemic_id": "7475d05d-9aec-48ba-9c3a-59c5caa639e1",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 180.7,
+      "notes": "Epidemic Sound (180.7s)",
+      "saved_at": "2026-12-27T02:34:17.240385+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison.mp3",
+      "relpath": "03_Punchy_Climbs/123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/123bpm_Dynamic_BurnTheBoats_ES_WilliamHarrison/instruments.mp3"
+      }
+    },
+    {
+      "filename": "115bpm_Dynamic_Nectar_ES_TommyLjungberg.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 115,
+      "beat_interval_s": 0.522,
+      "mood": "Dynamic",
+      "title": "Nectar",
+      "artist": "Tommy Ljungberg",
+      "epidemic_id": "0f4be441-39d5-4279-b91f-3db5582d5db0",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 254.4,
+      "notes": "Epidemic Sound (254.4s)",
+      "saved_at": "2026-12-27T02:34:35.550541+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/115bpm_Dynamic_Nectar_ES_TommyLjungberg.mp3",
+      "relpath": "04_Warm_Social_And_Retro/115bpm_Dynamic_Nectar_ES_TommyLjungberg.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/115bpm_Dynamic_Nectar_ES_TommyLjungberg/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/115bpm_Dynamic_Nectar_ES_TommyLjungberg/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/115bpm_Dynamic_Nectar_ES_TommyLjungberg/instruments.mp3"
+      }
+    },
+    {
+      "filename": "130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 130,
+      "beat_interval_s": 0.462,
+      "mood": "Dynamic",
+      "title": "Seeing Is Believing",
+      "artist": "Rockin' For Decades",
+      "epidemic_id": "8436468f-9d09-3b94-86c9-0c596ec5275a",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 133.0,
+      "notes": "Epidemic Sound (133.0s)",
+      "saved_at": "2026-12-27T02:34:48.522436+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades.mp3",
+      "relpath": "03_Punchy_Climbs/130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/130bpm_Dynamic_SeeingIsBelieving_ES_RockinForDecades/instruments.mp3"
+      }
+    },
+    {
+      "filename": "100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 100,
+      "beat_interval_s": 0.6,
+      "mood": "Dynamic",
+      "title": "Sun Sun Sun (Instrumental Version)",
+      "artist": "Pastis",
+      "epidemic_id": "a845e616-407f-3325-9052-e38def93d5aa",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 224.6,
+      "notes": "Epidemic Sound (224.6s)",
+      "saved_at": "2026-12-27T05:56:11.001062+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis.mp3",
+      "relpath": "04_Warm_Social_And_Retro/100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/100bpm_Dynamic_SunSunSunInstrumentalVersi_ES_Pastis/instruments.mp3"
+      }
+    },
+    {
+      "filename": "098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 98,
+      "beat_interval_s": 0.612,
+      "mood": "Dynamic",
+      "title": "You Shine So Bright (Instrumental Version)",
+      "artist": "Ten Towers",
+      "epidemic_id": "63220dd5-cd8f-36bb-a324-b89fb6a5f65d",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 190.1,
+      "notes": "Epidemic Sound (190.1s)",
+      "saved_at": "2026-12-27T05:56:26.015211+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers.mp3",
+      "relpath": "04_Warm_Social_And_Retro/098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/098bpm_Dynamic_YouShineSoBrightInstrument_ES_TenTowers/instruments.mp3"
+      }
+    },
+    {
+      "filename": "117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 117,
+      "beat_interval_s": 0.513,
+      "mood": "Dynamic",
+      "title": "Flee the Night (Instrumental Version)",
+      "artist": "Daniel Gunnarsson",
+      "epidemic_id": "78204b3f-88b9-3376-becd-142ac1d5e235",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 200.4,
+      "notes": "Epidemic Sound (200.4s)",
+      "saved_at": "2026-12-27T05:56:41.193248+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson.mp3",
+      "relpath": "01_Rolling_Cadence/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson/instruments.mp3"
+      }
     }
   ]
 }

@@ -150,17 +150,43 @@ def pace_and_normalize_vo_cue(
     """
     ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
     is_dry = has_studio_dry_marker(raw_wav) if already_studio_dry is None else bool(already_studio_dry)
-    applied_filter = TRIM_ONLY_VO_FILTER if is_dry else STUDIO_DRY_VO_FILTER
+    is_human = is_human_vo_stem(raw_wav)
+    if is_dry and is_human:
+        # Gentle full-bandwidth 48kHz human VO broadcast presence leveling (-16.2 LUFS target, -1.5 dBTP ceiling, zero 9.2kHz TTS lowpass)
+        human_pre = f"{TRIM_ONLY_VO_FILTER},acompressor=threshold=-21dB:ratio=1.8:attack=16:release=240:makeup=1.2dB"
+        p1 = subprocess.run(
+            [
+                ffmpeg_bin, "-hide_banner", "-i", str(raw_wav),
+                "-af", f"{human_pre},loudnorm=I=-16.2:TP=-1.5:LRA=11.0:print_format=json",
+                "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        gain_db = 2.0
+        m_ln = re.search(r"\{\s*\"input_i\"\s*:[\s\S]*?\}", p1.stderr or "")
+        if m_ln:
+            try:
+                st_ln = json.loads(m_ln.group(0))
+                in_i = float(st_ln["input_i"])
+                if math.isfinite(in_i) and in_i > -65.0:
+                    gain_db = max(-10.0, min(10.0, -16.2 - in_i))
+            except Exception:
+                gain_db = 2.0
+        applied_filter = f"{human_pre},volume={gain_db:.2f}dB,alimiter=limit=0.841:attack=5:release=65:level=false"
+    else:
+        applied_filter = TRIM_ONLY_VO_FILTER if is_dry else STUDIO_DRY_VO_FILTER
 
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     tmp_wav = out_wav.with_name(f"{out_wav.stem}.tmp_vo.wav")
+    meta_comment = "comment=agvs_studio_dry=1;agvs_human_vo=1" if is_human else "comment=agvs_studio_dry=1"
     subprocess.run(
         [
             ffmpeg_bin, "-y",
             "-i", str(raw_wav),
             "-filter:a", applied_filter,
             "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-            "-metadata", "comment=agvs_studio_dry=1",
+            "-metadata", meta_comment,
             str(tmp_wav),
         ],
         check=True,
@@ -2207,7 +2233,7 @@ def build_broadcast_audio_mixes(
                 f"{hpf_stage},volume={gain_val:.1f}dB,"
                 f"afade=t=in:d={fade_d:.2f}:curve=qsin,afade=t=out:d={fade_d:.2f}:st={fout_st:.3f}:curve=qsin,"
                 f"adelay={int(round(adj_timeline_start * 1000))}|{int(round(adj_timeline_start * 1000))},"
-                f"apad=whole_dur={eff_total_dur:.6f}s[c{cut_num}]"
+                f"aresample=async=1:first_pts=0,apad=whole_dur={eff_total_dur:.6f}s[c{cut_num}]"
             )
             cam_labels.append(f"[c{cut_num}]")
             input_idx += 1
@@ -2219,7 +2245,7 @@ def build_broadcast_audio_mixes(
         cam_mix_inputs = "".join(cam_labels)
         cam_fc = (
             ";".join(cam_filter_parts)
-            + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=first:dropout_transition=0:normalize=0,"
+            + f";{cam_mix_inputs}amix=inputs={input_idx}:duration=longest:dropout_transition=0:normalize=0,"
             f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[cam_master]"
         )
         subprocess.run(
@@ -2256,12 +2282,12 @@ def build_broadcast_audio_mixes(
             rem_sfx = max(0.02, eff_total_dur - st_s)
             sfx_parts.append(
                 f"[{idx}:a]atrim=0:{rem_sfx:.6f},volume={sgain:.1f}dB,asetpts=PTS-STARTPTS,"
-                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},apad=whole_dur={dur_arg}s[sfx{idx}]"
+                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},aresample=async=1:first_pts=0,apad=whole_dur={dur_arg}s[sfx{idx}]"
             )
         sfx_mix = "".join(f"[sfx{i}]" for i in range(len(valid_sfx)))
         sfx_fc = (
             ";".join(sfx_parts)
-            + f";{sfx_mix}amix=inputs={len(valid_sfx)}:duration=first:dropout_transition=0:normalize=0,"
+            + f";{sfx_mix}amix=inputs={len(valid_sfx)}:duration=longest:dropout_transition=0:normalize=0,"
             f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[sfx_master]"
         )
         subprocess.run(
@@ -2342,12 +2368,12 @@ def build_broadcast_audio_mixes(
                 f"[{b_idx}:a]{trim_prefix}atrim=0:{bdur:.6f},asetpts=PTS-STARTPTS,{beq}volume={bg_gain:.1f}dB,{lift_filter}"
                 f"afade=t=in:st=0:d={fin:.2f}:curve=hsin,"
                 f"afade=t=out:st={max(0.0, bdur - fout):.2f}:d={fout:.2f}:curve=hsin,"
-                f"adelay={int(round(bst * 1000))}|{int(round(bst * 1000))},apad=whole_dur={dur_arg}s[bgm{b_idx}]"
+                f"adelay={int(round(bst * 1000))}|{int(round(bst * 1000))},aresample=async=1:first_pts=0,apad=whole_dur={dur_arg}s[bgm{b_idx}]"
             )
         bmix = "".join(f"[bgm{i}]" for i in range(len(clamped_bgm_specs)))
         bfc = (
             ";".join(b_parts)
-            + f";{bmix}amix=inputs={len(clamped_bgm_specs)}:duration=first:dropout_transition=0:normalize=0,"
+            + f";{bmix}amix=inputs={len(clamped_bgm_specs)}:duration=longest:dropout_transition=0:normalize=0,"
             f"atrim=0:{dur_arg},asetpts=PTS-STARTPTS[bgm_bed]"
         )
         subprocess.run(
@@ -2458,7 +2484,7 @@ def build_broadcast_audio_mixes(
             vo_inputs.extend(["-i", str(p)])
             vo_parts.append(
                 f"[{vo_base_idx + vidx}:a]atrim=0:{vo_dur:.6f},volume=0.0dB,asetpts=PTS-STARTPTS,"
-                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},apad=whole_dur={dur_arg}s[vo{vidx}]"
+                f"adelay={int(round(st_s * 1000))}|{int(round(st_s * 1000))},aresample=async=1:first_pts=0,apad=whole_dur={dur_arg}s[vo{vidx}]"
             )
 
         if has_inst_bed:
@@ -2468,23 +2494,23 @@ def build_broadcast_audio_mixes(
             bgm_duck_chain = (
                 f"[0:a]volume='{full_w}':eval=frame[bgm_full_w];"
                 f"[3:a]volume='{inst_w}':eval=frame[bgm_inst_w];"
-                f"[bgm_full_w][bgm_inst_w]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"[bgm_full_w][bgm_inst_w]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
                 f"volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
             )
         else:
             bgm_duck_chain = f"[0:a]volume='{vol_expr}':eval=frame{rock_vo_eq_suffix}[bgm_ducked]"
         if avail_vo:
             vo_mix = "".join(f"[vo{i}]" for i in range(len(avail_vo)))
-            vo_fc = ";".join(vo_parts) + f";{vo_mix}amix=inputs={len(avail_vo)}:duration=first:dropout_transition=0:normalize=0[vo_master]"
+            vo_fc = ";".join(vo_parts) + f";{vo_mix}amix=inputs={len(avail_vo)}:duration=longest:dropout_transition=0:normalize=0[vo_master]"
             mix_fc = (
                 f"{vo_fc};{bgm_duck_chain};"
-                f"[1:a][2:a][bgm_ducked][vo_master]amix=inputs=4:duration=first:dropout_transition=0:normalize=0[out_master];"
+                f"[1:a][2:a][bgm_ducked][vo_master]amix=inputs=4:duration=longest:dropout_transition=0:normalize=0[out_master];"
                 f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
         else:
             mix_fc = (
                 f"{bgm_duck_chain};"
-                f"[1:a][2:a][bgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[out_master];"
+                f"[1:a][2:a][bgm_ducked]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0[out_master];"
                 f"[out_master]alimiter=limit=0.78:level=false:attack=2,atrim=0:{dur_arg},asetpts=PTS-STARTPTS[norm_master]"
             )
 

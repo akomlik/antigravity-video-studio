@@ -738,6 +738,8 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
     if tspec_path.exists():
         try:
             tspec = json.loads(tspec_path.read_text(encoding="utf-8"))
+            if tspec.get("primary_language") and "lang" not in spec:
+                spec["lang"] = str(tspec["primary_language"]).lower()
             bcfg = tspec.get("bookends", {})
             for k, v in bcfg.items():
                 if v is not None:
@@ -1447,9 +1449,19 @@ def render_course_outro_canvas_4k(spec: dict[str, Any], out_png: Path, project_d
 
         f_cb_h = load_apple_font("section_header", 40, text="SMARTPHONE FILMMAKING")
         f_cb_b = load_apple_font("body_bold", 36, text="patreon.com/SilentEye")
-        c_title = "КУРС: SMARTPHONE FILMMAKING (9 ДНЕЙ)" if is_ru else "SMARTPHONE FILMMAKING — 9-DAY COURSE"
-        c_line1 = "Автор курса: Саймон Хоррокс (Video Creator Pro)" if is_ru else "Instructor: Simon Horrocks (Video Creator Pro)"
-        c_line2 = "Урок 1: patreon.com/SilentEye" if is_ru else "Course Reference: patreon.com/SilentEye"
+        is_ua = spec.get("lang") == "ua"
+        if is_ua:
+            c_title = "КУРС: SMARTPHONE FILMMAKING (9 ДНІВ)"
+            c_line1 = "Автор курсу: Саймон Хоррокс (Video Creator Pro)"
+            c_line2 = "Курс: patreon.com/SilentEye"
+        elif is_ru:
+            c_title = "КУРС: SMARTPHONE FILMMAKING (9 ДНЕЙ)"
+            c_line1 = "Автор курса: Саймон Хоррокс (Video Creator Pro)"
+            c_line2 = "Курс: patreon.com/SilentEye"
+        else:
+            c_title = "SMARTPHONE FILMMAKING — 9-DAY COURSE"
+            c_line1 = "Instructor: Simon Horrocks (Video Creator Pro)"
+            c_line2 = "Course Reference: patreon.com/SilentEye"
         draw.text((bx0 + 356, by0 + 48), c_title, font=f_cb_h, fill=cinema_yellow)
         draw.text((bx0 + 356, by0 + 118), c_line1, font=f_cb_b, fill=crisp_white)
         draw.text((bx0 + 356, by0 + 178), c_line2, font=f_cb_b, fill=vcp_sky)
@@ -1459,15 +1471,32 @@ def render_course_outro_canvas_4k(spec: dict[str, Any], out_png: Path, project_d
     rx1, ry1 = rx0 + rw, ry0 + rh
     draw.rounded_rectangle([rx0, ry0, rx1, ry1], radius=20, fill=slate_panel, outline=(110, 200, 227, 160), width=3)
 
-    h1_text = "СЪЁМКА И МОНТАЖ: АЛЕКСАНДР КОМЛИК" if is_ru else "FILMED & EDITED BY ALEXANDER KOMLIK"
-    h2_text = str(
-        spec.get("course_subheader_ru" if (is_ru and spec.get("course_subheader_ru")) else "course_subheader")
-        or ("ЭТЮД КИНОКАМЕРЫ · ПАЛМ-СПРИНГС, КАЛИФОРНИЯ" if is_ru else "CINEMATOGRAPHY STUDY · PALM SPRINGS, CALIFORNIA")
-    ).upper()
-    f_h1 = load_apple_font("hero_title", 54, text=h1_text)
-    f_h2 = load_apple_font("section_header", 34, text=h2_text)
-    draw.text((rx0 + 56, ry0 + 44), h1_text, font=f_h1, fill=crisp_white)
-    draw.text((rx0 + 58, ry0 + 118), h2_text, font=f_h2, fill=cinema_yellow)
+    is_ua = spec.get("lang") == "ua"
+    if is_ua:
+        h1_text = "ЗЙОМКА ТА МОНТАЖ: ОЛЕКСАНДР КОМЛІК"
+        raw_sub = spec.get("course_subheader_ua") or spec.get("course_subheader_ru") or spec.get("course_subheader") or "ЕТЮД КІНОКАМЕРИ · ПАЛМ-СПРІНГС, КАЛІФОРНІЯ"
+    elif is_ru:
+        h1_text = "СЪЁМКА И МОНТАЖ: АЛЕКСАНДР КОМЛИК"
+        raw_sub = spec.get("course_subheader_ru") or spec.get("course_subheader") or "ЭТЮД КИНОКАМЕРЫ · ПАЛМ-СПРИНГС, КАЛИФОРНИЯ"
+    else:
+        h1_text = "FILMED & EDITED BY ALEXANDER KOMLIK"
+        raw_sub = spec.get("course_subheader") or "CINEMATOGRAPHY STUDY · PALM SPRINGS, CALIFORNIA"
+    h2_text = str(raw_sub).upper()
+    max_inner_w = rw - 116
+    f_h1_sz = 54
+    f_h1 = load_apple_font("hero_title", f_h1_sz, text=h1_text)
+    while (draw.textbbox((0, 0), h1_text, font=f_h1)[2] - draw.textbbox((0, 0), h1_text, font=f_h1)[0]) > max_inner_w and f_h1_sz > 32:
+        f_h1_sz -= 2
+        f_h1 = load_apple_font("hero_title", f_h1_sz, text=h1_text)
+
+    f_h2_sz = 34
+    f_h2 = load_apple_font("section_header", f_h2_sz, text=h2_text)
+    while (draw.textbbox((0, 0), h2_text, font=f_h2)[2] - draw.textbbox((0, 0), h2_text, font=f_h2)[0]) > max_inner_w and f_h2_sz > 20:
+        f_h2_sz -= 1
+        f_h2 = load_apple_font("section_header", f_h2_sz, text=h2_text)
+
+    draw.text((rx0 + 56, ry0 + 44 + (54 - f_h1_sz) // 2), h1_text, font=f_h1, fill=crisp_white)
+    draw.text((rx0 + 58, ry0 + 118 + (34 - f_h2_sz) // 2), h2_text, font=f_h2, fill=cinema_yellow)
 
     contact_str = str(spec.get("contact_pill") or "patreon.com/SilentEye   •   @akomlik")
     f_contact = load_apple_font("stamp_mono", 36, text=contact_str)
@@ -1806,19 +1835,33 @@ def render_outro_canvas_4k(
 
     is_ru = spec.get("lang") == "ru"
     is_es = spec.get("lang") == "es"
+    custom_h1 = spec.get(
+        "created_by_ru"
+        if (is_ru and spec.get("created_by_ru"))
+        else ("created_by_es" if (is_es and spec.get("created_by_es")) else "created_by")
+    )
     h1_text = (
-        "СОЗДАТЕЛЬ: АЛЕКСАНДР КОМЛИК"
-        if is_ru
-        else ("CREADO POR ALEXANDER KOMLIK" if is_es else "CREATED BY ALEXANDER KOMLIK")
+        strip_unicode_emojis(str(custom_h1)).upper()
+        if custom_h1
+        else (
+            "СОЗДАТЕЛЬ: АЛЕКСАНДР КОМЛИК"
+            if is_ru
+            else ("CREADO POR ALEXANDER KOMLIK" if is_es else "CREATED BY ALEXANDER KOMLIK")
+        )
     )
     h2_text = (
         "ПРОИЗВОДСТВО ANTIGRAVITY VIDEO STUDIO"
         if is_ru
         else ("UNA PRODUCCIÓN DE ANTIGRAVITY VIDEO STUDIO" if is_es else "AN ANTIGRAVITY VIDEO STUDIO PRODUCTION")
     )
-    f_h1 = load_apple_font("hero_title", 62, text=h1_text)
+    f_h1_sz = 62
+    f_h1 = load_apple_font("hero_title", f_h1_sz, text=h1_text)
+    max_h1_w = rw - 116
+    while (draw.textbbox((0, 0), h1_text, font=f_h1)[2] - draw.textbbox((0, 0), h1_text, font=f_h1)[0]) > max_h1_w and f_h1_sz > 34:
+        f_h1_sz -= 2
+        f_h1 = load_apple_font("hero_title", f_h1_sz, text=h1_text)
     f_h2 = load_apple_font("section_header", 36, text=h2_text)
-    draw.text((rx0 + 56, ry0 + 44), h1_text, font=f_h1, fill=COLOR_ESPRESSO_INK)
+    draw.text((rx0 + 56, ry0 + 44 + (62 - f_h1_sz) // 2), h1_text, font=f_h1, fill=COLOR_ESPRESSO_INK)
     draw.text((rx0 + 58, ry0 + 124), h2_text, font=f_h2, fill=COLOR_POSTMARK_CRIMSON)
 
     f_contact = load_apple_font("stamp_mono", 38)
@@ -1837,9 +1880,12 @@ def render_outro_canvas_4k(
     dcx = (rx0 + rx1) // 2
     draw.polygon([(dcx, div_y - 8), (dcx + 8, div_y), (dcx, div_y + 8), (dcx - 8, div_y)], fill=COLOR_POSTMARK_CRIMSON)
 
-    cast_title = "АКТЕРЫ И ВДОХНОВЕНИЕ" if is_ru else ("PROTAGONISTAS Y FAMILIA" if is_es else "THE PELOTON & CAST")
-    steed_title = "ТЕХНИКА И ТЕЛЕМЕТРИЯ" if is_ru else ("EQUIPO Y MEMORIAS" if is_es else "MACHINERY & TELEMETRY")
-    fuel_title = "ПИТАНИЕ И ЭНЕРГИЯ" if is_ru else ("MESA Y GASTRONOMÍA" if is_es else "FUEL & CATERING")
+    custom_cat1 = spec.get("credits_cat_1_ru" if (is_ru and spec.get("credits_cat_1_ru")) else ("credits_cat_1_es" if (is_es and spec.get("credits_cat_1_es")) else "credits_cat_1"))
+    custom_cat2 = spec.get("credits_cat_2_ru" if (is_ru and spec.get("credits_cat_2_ru")) else ("credits_cat_2_es" if (is_es and spec.get("credits_cat_2_es")) else "credits_cat_2"))
+    custom_cat3 = spec.get("credits_cat_3_ru" if (is_ru and spec.get("credits_cat_3_ru")) else ("credits_cat_3_es" if (is_es and spec.get("credits_cat_3_es")) else "credits_cat_3"))
+    cast_title = strip_unicode_emojis(str(custom_cat1)).upper() if custom_cat1 else ("АКТЕРЫ И ВДОХНОВЕНИЕ" if is_ru else ("PROTAGONISTAS Y FAMILIA" if is_es else "THE PELOTON & CAST"))
+    steed_title = strip_unicode_emojis(str(custom_cat2)).upper() if custom_cat2 else ("ТЕХНИКА И ТЕЛЕМЕТРИЯ" if is_ru else ("EQUIPO Y MEMORIAS" if is_es else "MACHINERY & TELEMETRY"))
+    fuel_title = strip_unicode_emojis(str(custom_cat3)).upper() if custom_cat3 else ("ПИТАНИЕ И ЭНЕРГИЯ" if is_ru else ("MESA Y GASTRONOMÍA" if is_es else "FUEL & CATERING"))
 
     f_cat = load_apple_font("section_header", 50, text=cast_title + steed_title + fuel_title)
     cred = sanitize_and_cap_outro_credits(
@@ -2239,6 +2285,8 @@ def composite_intro_bookend_mp4(
     is_course = str(s.get("style", "")).lower() == "course"
     default_en = "Old Las Palmas · Palm Springs, CA" if is_course else '"Wish you were here! — AGVS"'
     default_ru = "Old Las Palmas · Палм-Спрингс" if is_course else "«Жаль, что вас здесь нет! — AGVS»"
+    s_is_ru = str(s.get("lang", "")).lower() == "ru"
+    eff_intro_en = str(s.get("intro_caption_ru") or s.get("intro_caption") or default_ru) if s_is_ru else str(s.get("intro_caption") or default_en)
     return _composite_bookend_mp4(
         canvas_png=canvas_png,
         clip_path=first_clip_path,
@@ -2250,7 +2298,7 @@ def composite_intro_bookend_mp4(
         center_xy=(2670, 1025),
         tilt_deg=-2.0,
         border_stem="polaroid_intro_border",
-        script_en=str(s.get("intro_caption") or default_en),
+        script_en=eff_intro_en,
         script_ru=str(s.get("intro_caption_ru") or default_ru),
         postmark_line1=pm1,
         postmark_line2=pm2,
@@ -2271,6 +2319,8 @@ def composite_outro_bookend_mp4(
     is_course = str(s.get("style", "")).lower() == "course"
     default_en = "Day 1 of 9 — Tilt · Push-In · Parallax" if is_course else '"Another day in paradise — AGVS"'
     default_ru = "День 1 из 9 — Tilt · Push-In · Parallax" if is_course else "«Еще один день в раю — AGVS»"
+    s_is_ru = str(s.get("lang", "")).lower() == "ru"
+    eff_outro_en = str(s.get("outro_caption_ru") or s.get("outro_caption") or default_ru) if s_is_ru else str(s.get("outro_caption") or default_en)
     return _composite_bookend_mp4(
         canvas_png=canvas_png,
         clip_path=last_clip_path,
@@ -2282,7 +2332,7 @@ def composite_outro_bookend_mp4(
         center_xy=(1075, 920) if is_course else (1075, 1030),
         tilt_deg=1.5,
         border_stem="polaroid_outro_border",
-        script_en=str(s.get("outro_caption") or default_en),
+        script_en=eff_outro_en,
         script_ru=str(s.get("outro_caption_ru") or default_ru),
         postmark_line1=pm1,
         postmark_line2=pm2,
