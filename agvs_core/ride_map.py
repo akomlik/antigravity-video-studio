@@ -42,6 +42,8 @@ def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> l
             continue
         lat0, lon0 = float(pts[i0]["lat"]), float(pts[i0]["lon"])
         lat1, lon1 = float(pts[i1]["lat"]), float(pts[i1]["lon"])
+        ele0 = float(pts[i0].get("ele") if pts[i0].get("ele") is not None else (float(pts[i0].get("ele_ft", 0.0)) * 0.3048))
+        ele1 = float(pts[i1].get("ele") if pts[i1].get("ele") is not None else (float(pts[i1].get("ele_ft", 0.0)) * 0.3048))
         cos_lat = math.cos(math.radians(0.5 * (lat0 + lat1)))
         dx = (lon1 - lon0) * cos_lat * 111_320.0
         dy = (lat1 - lat0) * 110_540.0
@@ -52,11 +54,15 @@ def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> l
         for k in range(i0 + 1, i1):
             px = (float(pts[k]["lon"]) - lon0) * cos_lat * 111_320.0
             py = (float(pts[k]["lat"]) - lat0) * 110_540.0
+            ele_k = float(pts[k].get("ele") if pts[k].get("ele") is not None else (float(pts[k].get("ele_ft", 0.0)) * 0.3048))
             if seg_len2 < 1e-6:
-                d = math.hypot(px, py)
+                t = 0.0
+                d_horiz = math.hypot(px, py)
             else:
                 t = max(0.0, min(1.0, (px * dx + py * dy) / seg_len2))
-                d = math.hypot(px - t * dx, py - t * dy)
+                d_horiz = math.hypot(px - t * dx, py - t * dy)
+            dz_weighted = abs(ele_k - (ele0 + t * (ele1 - ele0))) * 3.0
+            d = math.hypot(d_horiz, dz_weighted)
             if d > max_d:
                 max_d = d
                 split_idx = k
