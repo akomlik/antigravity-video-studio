@@ -586,46 +586,6 @@ def sync_project_titles(
         except Exception:
             pass
 
-    # 1b. Optional RideWithGPS title sync when RWGPS Keychain credentials exist
-    rwgps_synced_name = str(meta.get("rwgps_synced_title") or "")
-    if sync_strava and release_tier != "lab_exercise" and str(meta.get("rwgps_publishing", "")).lower() != "skip":
-        try:
-            from agvs_core.ridewithgps_intel import (
-                clean_rwgps_title_from_video_title,
-                has_rwgps_write_credentials,
-                prepend_youtube_link_to_rwgps,
-                resolve_project_rwgps_trip,
-            )
-
-            r_tid = meta.get("rwgps_trip_id")
-            if not r_tid:
-                r_res = resolve_project_rwgps_trip(cat_dir)
-                if r_res:
-                    r_tid = r_res["trip_id"]
-                    meta["rwgps_trip_id"] = r_tid
-                    meta["rwgps_url"] = r_res["rwgps_url"]
-            if r_tid and not bool(meta.get("rwgps_leave_title_as_is") or meta.get("strava_leave_title_as_is")):
-                explicit_wry = str(meta.get("strava_custom_title") or "").strip()
-                target_rwgps = explicit_wry or clean_rwgps_title_from_video_title(live_title)
-                if target_rwgps and target_rwgps != rwgps_synced_name:
-                    if not dry_run and has_rwgps_write_credentials():
-                        r_upd = prepend_youtube_link_to_rwgps(
-                            video_id_or_url=yt_url or None,
-                            trip_id=int(r_tid),
-                            project_dir=cat_dir,
-                            new_title=target_rwgps,
-                            story_teaser=str(meta.get("strava_story_teaser") or "").strip() or None,
-                        )
-                        rwgps_synced_name = r_upd.get("trip_name", target_rwgps)
-                        meta["rwgps_synced_title"] = rwgps_synced_name
-                        (cat_dir / "youtube_metadata.json").write_text(
-                            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-                        )
-                    elif dry_run:
-                        rwgps_synced_name = target_rwgps
-        except Exception:
-            pass
-
     # 2. Finder `.webloc` + Spotlight comment
     weblocs = sync_project_finder_webloc_and_spotlight(
         project_name,

@@ -1350,32 +1350,21 @@ def generate_project_youtube_metadata(
         ride_stats.append(f"🧭 Street-by-Street Corridors (For Street View): {worded_street_route}")
 
     try:
-        from agvs_core.ride_map import build_project_ride_map_url
+        from agvs_core.ride_map import DEFAULT_AGVS_RIDE_MAP_BASE_URL, build_project_ride_map_url
 
-        custom_map_base = os.environ.get("AGVS_RIDE_MAP_BASE_URL", "").strip()
-        if custom_map_base:
-            bk_meta = spec_data.get("bookends") or {}
-            agvs_map_url = build_project_ride_map_url(
-                proj_dir,
-                title=title_primary,
-                distance_mi=bk_meta.get("distance_mi"),
-                elevation_ft=bk_meta.get("elevation_ft"),
-                base_url=custom_map_base,
-            )
-            if agvs_map_url:
-                ride_stats.append(f"🌐 Interactive GPS Map & Street View (No Login): {agvs_map_url}")
+        map_base = os.environ.get("AGVS_RIDE_MAP_BASE_URL", "").strip() or DEFAULT_AGVS_RIDE_MAP_BASE_URL
+        bk_meta = spec_data.get("bookends") or {}
+        agvs_map_url = build_project_ride_map_url(
+            proj_dir,
+            title=title_primary,
+            distance_mi=bk_meta.get("distance_mi"),
+            elevation_ft=bk_meta.get("elevation_ft"),
+            base_url=map_base,
+        )
+        if agvs_map_url:
+            ride_stats.append(f"🌐 Interactive GPS Map & Street View (No Login): {agvs_map_url}")
     except Exception:
         pass
-
-    rwgps_info = None
-    try:
-        from agvs_core.ridewithgps_intel import resolve_project_rwgps_trip
-
-        rwgps_info = resolve_project_rwgps_trip(proj_dir)
-    except Exception:
-        pass
-    if rwgps_info and rwgps_info.get("is_public") and rwgps_info.get("rwgps_url") and os.environ.get("AGVS_INCLUDE_RWGPS_LINK", "").strip() == "1":
-        ride_stats.append(f"🗺️ RideWithGPS Route & Telemetry (No Login): {rwgps_info['rwgps_url']}")
 
     strava_info = None
     try:
@@ -2723,53 +2712,6 @@ def output_facebook_promo_after_publish(
                 )
         except Exception as strava_exc:
             print(f"[warn] Strava description/title auto-sync skipped: {strava_exc}", file=sys.stderr)
-
-        # Optional RideWithGPS trip title + YouTube link auto-sync when RWGPS Keychain credentials exist
-        try:
-            from agvs_core.ridewithgps_intel import (
-                clean_rwgps_title_from_video_title,
-                has_rwgps_write_credentials,
-                prepend_youtube_link_to_rwgps,
-                resolve_project_rwgps_trip,
-            )
-
-            is_lab_skip = release_tier == "lab_exercise" and not sync_strava
-            skip_rwgps = (
-                str(meta.get("rwgps_publishing", "")).strip().lower() == "skip"
-                or str(meta.get("strava_publishing", "")).strip().lower() == "skip"
-                or is_lab_skip
-            )
-            r_tid = None if skip_rwgps else meta.get("rwgps_trip_id")
-            if not r_tid and not skip_rwgps:
-                r_res = resolve_project_rwgps_trip(meta_path.parent)
-                if r_res:
-                    r_tid = r_res["trip_id"]
-                    meta["rwgps_trip_id"] = r_tid
-                    meta["rwgps_url"] = r_res["rwgps_url"]
-                    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-            if r_tid and live_url and "YOUR_VIDEO" not in live_url and has_rwgps_write_credentials():
-                leave_rwgps_as_is = bool(meta.get("rwgps_leave_title_as_is") or meta.get("strava_leave_title_as_is"))
-                explicit_title = str(meta.get("strava_custom_title") or "").strip()
-                target_rwgps_title = (
-                    None
-                    if leave_rwgps_as_is
-                    else (explicit_title or clean_rwgps_title_from_video_title(str(meta.get("title") or "")))
-                )
-                rw_res = prepend_youtube_link_to_rwgps(
-                    video_id_or_url=live_url,
-                    trip_id=int(r_tid),
-                    project_dir=meta_path.parent,
-                    new_title=target_rwgps_title,
-                    story_teaser=str(meta.get("strava_story_teaser") or "").strip() or None,
-                )
-                meta["rwgps_synced_title"] = rw_res["trip_name"]
-                meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-                print(
-                    f"✅ RideWithGPS Synced ({rw_res['status']}): {rw_res['rwgps_url']}\n"
-                    f"   Title  -> {rw_res['trip_name']}"
-                )
-        except Exception as rwgps_exc:
-            print(f"[warn] RideWithGPS description/title auto-sync skipped: {rwgps_exc}", file=sys.stderr)
 
         promo = build_facebook_promo(meta_path.parent, meta, live_url=live_url, edition_urls=edition_urls)
         print_promo_box(promo)
