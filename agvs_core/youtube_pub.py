@@ -1349,6 +1349,21 @@ def generate_project_youtube_metadata(
     if worded_street_route:
         ride_stats.append(f"🧭 Street-by-Street Corridors (For Street View): {worded_street_route}")
 
+    try:
+        from agvs_core.ride_map import build_project_ride_map_url
+
+        bk_meta = spec_data.get("bookends") or {}
+        agvs_map_url = build_project_ride_map_url(
+            proj_dir,
+            title=title_primary,
+            distance_mi=bk_meta.get("distance_mi"),
+            elevation_ft=bk_meta.get("elevation_ft"),
+        )
+        if agvs_map_url:
+            ride_stats.append(f"🌐 Interactive GPS Map & Street View (No Login): {agvs_map_url}")
+    except Exception:
+        pass
+
     strava_info = None
     try:
         from agvs_core.strava_intel import resolve_project_strava_activity

@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AGVS Interactive Ride & Street View Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+<style>
+  :root {
+    --parchment: #F4EFE6;
+    --parchment-card: #FAF7F1;
+    --espresso: #231F1D;
+    --umber: #5C5043;
+    --sand: #D8CFC0;
+    --crimson: #B83A2A;
+    --forest: #2D6A4F;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", "Segoe UI", Roboto, sans-serif;
+    background: var(--parchment);
+    color: var(--espresso);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--parchment-card);
+    border-bottom: 2px solid var(--sand);
+    flex-wrap: wrap;
+    z-index: 1000;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .stamp {
+    background: var(--crimson);
+    color: #fff;
+    font-weight: 800;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    padding: 4px 8px;
+    border-radius: 5px;
+    white-space: nowrap;
+  }
+  h1 {
+    font-size: 16px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stats-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .stat-pill {
+    background: var(--parchment);
+    border: 1px solid var(--sand);
+    border-radius: 7px;
+    padding: 4px 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--espresso);
+  }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  button.btn {
+    background: var(--parchment);
+    color: var(--espresso);
+    border: 1px solid var(--umber);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  button.btn:hover { background: #EAE2D3; }
+  button.btn.active {
+    background: var(--espresso);
+    color: var(--parchment-card);
+    border-color: var(--espresso);
+  }
+  a.sv-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--crimson);
+    color: #fff;
+    text-decoration: none;
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 700;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.16);
+  }
+  a.sv-btn:hover { filter: brightness(1.08); }
+  #map { flex: 1; width: 100%; min-height: 240px; }
+  .hint-banner {
+    background: rgba(250, 247, 241, 0.95);
+    border-top: 1px solid var(--sand);
+    padding: 5px 16px;
+    font-size: 12px;
+    color: var(--umber);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .elev-panel {
+    height: 128px;
+    background: var(--parchment-card);
+    border-top: 2px solid var(--sand);
+    padding: 6px 14px 8px;
+    display: flex;
+    flex-direction: column;
+  }
+  .elev-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--umber);
+    margin-bottom: 3px;
+  }
+  canvas#elevCanvas {
+    width: 100%;
+    flex: 1;
+    cursor: crosshair;
+    display: block;
+  }
+  .sv-popup {
+    font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", sans-serif;
+    line-height: 1.45;
+  }
+  .sv-popup a.pop-link {
+    display: inline-block;
+    margin-top: 6px;
+    background: #B83A2A;
+    color: #fff !important;
+    text-decoration: none;
+    font-weight: 700;
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="stamp">AGVS GPS</span>
+      <h1 id="rideTitle">Interactive Ride & Street View Map</h1>
+    </div>
+    <div class="stats-row">
+      <span class="stat-pill" id="statDist">--</span>
+      <span class="stat-pill" id="statElev">--</span>
+      <a class="sv-btn" id="topSvLink" href="#" target="_blank" rel="noopener">Open Google Street View at Cursor</a>
+    </div>
+    <div class="controls">
+      <button class="btn active" id="lyrCycle" type="button">Bike Trails (CV Link)</button>
+      <button class="btn" id="lyrOsm" type="button">Streets</button>
+      <button class="btn" id="lyrSat" type="button">Satellite</button>
+      <button class="btn" id="unitBtn" type="button">Imperial (mi/ft)</button>
+    </div>
+  </header>
+
+  <div id="map"></div>
+
+  <div class="hint-banner">
+    <span><strong>Tip for Google Street View followers:</strong> Click anywhere on the red GPS route (or scrub the elevation profile below) to jump straight into Google Street View facing the rider's exact compass heading.</span>
+    <span id="privacyNote">Start/finish privacy zone trimmed</span>
+  </div>
+
+  <div class="elev-panel">
+    <div class="elev-meta">
+      <span id="cursorReadout">Hover or click route / elevation chart to inspect</span>
+      <span id="rangeReadout"></span>
+    </div>
+    <canvas id="elevCanvas"></canvas>
+  </div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+window.__AGVS_INLINE_PAYLOAD__ = window.__AGVS_INLINE_PAYLOAD__ || null;
+
+function b64urlToBytes(str) {
+  let s = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function decodePayload() {
+  if (window.__AGVS_INLINE_PAYLOAD__) return window.__AGVS_INLINE_PAYLOAD__;
+  const rawHash = (location.hash || '').replace(/^#/, '').trim();
+  if (!rawHash) return null;
+  const token = rawHash.startsWith('v1.') ? rawHash.slice(3) : rawHash;
+  const compressed = b64urlToBytes(token);
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  writer.write(compressed);
+  writer.close();
+  const buf = await new Response(ds.readable).arrayBuffer();
+  const jsonStr = new TextDecoder().decode(buf);
+  return JSON.parse(jsonStr);
+}
+
+function haversineM(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function bearingDeg(lat1, lon1, lat2, lon2) {
+  const toRad = d => d * Math.PI / 180;
+  const y = Math.sin(toRad(lon2 - lon1)) * Math.cos(toRad(lat2));
+  const x = Math.cos(toRad(lat1))*Math.sin(toRad(lat2)) -
+            Math.sin(toRad(lat1))*Math.cos(toRad(lat2))*Math.cos(toRad(lon2 - lon1));
+  return ((Math.atan2(y, x) * 180 / Math.PI) + 360) % 360;
+}
+
+function streetViewUrl(lat, lon, heading) {
+  return `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat.toFixed(6)},${lon.toFixed(6)}&heading=${Math.round(heading)}&pitch=0&fov=90`;
+}
+
+function compassLabel(deg) {
+  const dirs = ['N','NE','E','SE','S','SW','W','NW'];
+  return dirs[Math.round(deg / 45) % 8];
+}
+
+(async function init() {
+  let data = null;
+  try {
+    data = await decodePayload();
+  } catch (err) {
+    document.getElementById('rideTitle').textContent = 'Invalid or missing route hash in URL';
+    console.error(err);
+    return;
+  }
+  if (!data || !Array.isArray(data.d) || data.d.length < 2) {
+    document.getElementById('rideTitle').textContent = 'AGVS Ride Map — Append #v1.<route> hash to view';
+    return;
+  }
+
+  // Unpack delta-encoded [dLat_e5, dLon_e5, dEle_dm]
+  const pts = [];
+  let la = 0, lo = 0, el = 0, cumM = 0;
+  for (let i = 0; i < data.d.length; i++) {
+    la += data.d[i][0];
+    lo += data.d[i][1];
+    el += data.d[i][2];
+    const lat = la / 1e5;
+    const lon = lo / 1e5;
+    const eleM = el / 10.0;
+    if (i > 0) cumM += haversineM(pts[i-1].lat, pts[i-1].lon, lat, lon);
+    pts.push({ lat, lon, eleM, cumM, heading: 0, gradePct: 0 });
+  }
+  for (let i = 0; i < pts.length; i++) {
+    const j = Math.min(pts.length - 1, i + 1);
+    const k = Math.max(0, i - 1);
+    pts[i].heading = bearingDeg(pts[k].lat, pts[k].lon, pts[j].lat, pts[j].lon);
+    const dm = pts[j].cumM - pts[k].cumM;
+    pts[i].gradePct = dm > 8 ? ((pts[j].eleM - pts[k].eleM) / dm) * 100 : 0;
+  }
+
+  let imperial = true;
+  const totalMi = data.mi || (pts[pts.length - 1].cumM / 1609.344);
+  const totalFt = data.ft || 0;
+  document.getElementById('rideTitle').textContent = data.t || 'AGVS Cycling Route';
+
+  const map = L.map('map', { zoomControl: true });
+  const tilesCycle = L.tileLayer('https://{s}.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap &amp; CyclOSM'
+  });
+  const tilesOsm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap contributors'
+  });
+  const tilesSat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 19,
+    attribution: 'Tiles &copy; Esri'
+  });
+  tilesCycle.addTo(map);
+
+  function setLayer(which) {
+    [tilesCycle, tilesOsm, tilesSat].forEach(t => map.removeLayer(t));
+    ['lyrCycle','lyrOsm','lyrSat'].forEach(id => document.getElementById(id).classList.remove('active'));
+    if (which === 'cycle') { tilesCycle.addTo(map); document.getElementById('lyrCycle').classList.add('active'); }
+    if (which === 'osm') { tilesOsm.addTo(map); document.getElementById('lyrOsm').classList.add('active'); }
+    if (which === 'sat') { tilesSat.addTo(map); document.getElementById('lyrSat').classList.add('active'); }
+  }
+  document.getElementById('lyrCycle').onclick = () => setLayer('cycle');
+  document.getElementById('lyrOsm').onclick = () => setLayer('osm');
+  document.getElementById('lyrSat').onclick = () => setLayer('sat');
+
+  const latlngs = pts.map(p => [p.lat, p.lon]);
+  L.polyline(latlngs, { color: '#FAF7F1', weight: 9, opacity: 0.92 }).addTo(map);
+  const routeLine = L.polyline(latlngs, { color: '#B83A2A', weight: 5, opacity: 0.96 }).addTo(map);
+  map.fitBounds(routeLine.getBounds(), { padding: [26, 26] });
+
+  // Start & Finish markers (privacy-trimmed boundaries)
+  L.circleMarker([pts[0].lat, pts[0].lon], {
+    radius: 7, color: '#fff', weight: 2.5, fillColor: '#2D6A4F', fillOpacity: 1
+  }).addTo(map).bindTooltip('Trimmed Start (Privacy Zone Active)');
+
+  L.circleMarker([pts[pts.length - 1].lat, pts[pts.length - 1].lon], {
+    radius: 7, color: '#fff', weight: 2.5, fillColor: '#231F1D', fillOpacity: 1
+  }).addTo(map).bindTooltip('Trimmed Finish (Privacy Zone Active)');
+
+  // Directional arrows along track
+  for (let idx = Math.floor(pts.length * 0.12); idx < pts.length - 4; idx += Math.max(6, Math.floor(pts.length / 8))) {
+    const p = pts[idx];
+    L.circleMarker([p.lat, p.lon], {
+      radius: 3.5, color: '#B83A2A', weight: 1.5, fillColor: '#FAF7F1', fillOpacity: 1
+    }).addTo(map);
+  }
+
+  const cursorMarker = L.circleMarker([pts[0].lat, pts[0].lon], {
+    radius: 8, color: '#231F1D', weight: 2.5, fillColor: '#FFB703', fillOpacity: 1
+  }).addTo(map);
+
+  let activeIdx = 0;
+  function updateHeaderStats() {
+    if (imperial) {
+      document.getElementById('statDist').textContent = `${totalMi.toFixed(2)} mi`;
+      document.getElementById('statElev').textContent = totalFt ? `+${Math.round(totalFt)} ft` : '';
+      document.getElementById('unitBtn').textContent = 'Imperial (mi/ft)';
+    } else {
+      document.getElementById('statDist').textContent = `${(totalMi * 1.60934).toFixed(1)} km`;
+      document.getElementById('statElev').textContent = totalFt ? `+${Math.round(totalFt * 0.3048)} m` : '';
+      document.getElementById('unitBtn').textContent = 'Metric (km/m)';
+    }
+    if (!totalFt) document.getElementById('statElev').style.display = 'none';
+  }
+
+  function selectIdx(idx, openPopup) {
+    activeIdx = Math.max(0, Math.min(pts.length - 1, idx));
+    const p = pts[activeIdx];
+    cursorMarker.setLatLng([p.lat, p.lon]);
+    const sv = streetViewUrl(p.lat, p.lon, p.heading);
+    document.getElementById('topSvLink').href = sv;
+    const dStr = imperial ? `${(p.cumM / 1609.344).toFixed(2)} mi` : `${(p.cumM / 1000).toFixed(2)} km`;
+    const eStr = imperial ? `${Math.round(p.eleM * 3.28084)} ft` : `${Math.round(p.eleM)} m`;
+    const gStr = `${p.gradePct >= 0 ? '+' : ''}${p.gradePct.toFixed(1)}%`;
+    const hStr = `${Math.round(p.heading)}° (${compassLabel(p.heading)})`;
+    document.getElementById('cursorReadout').textContent =
+      `Cursor: ${dStr} · Elev ${eStr} · Grade ${gStr} · Heading ${hStr}`;
+    drawElevation();
+    if (openPopup) {
+      L.popup()
+        .setLatLng([p.lat, p.lon])
+        .setContent(
+          `<div class="sv-popup"><strong>${dStr} · Elev ${eStr} (${gStr})</strong><br/>` +
+          `Riding Heading: ${hStr}<br/>` +
+          `<a class="pop-link" href="${sv}" target="_blank" rel="noopener">Open Google Street View Here &rarr;</a></div>`
+        )
+        .openOn(map);
+    }
+  }
+
+  map.on('click', function(ev) {
+    let bestI = 0, bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = haversineM(ev.latlng.lat, ev.latlng.lng, pts[i].lat, pts[i].lon);
+      if (d < bestD) { bestD = d; bestI = i; }
+    }
+    if (bestD < 1200) selectIdx(bestI, true);
+  });
+
+  const canvas = document.getElementById('elevCanvas');
+  function drawElevation() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 20) return;
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const W = rect.width, H = rect.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const eles = pts.map(p => p.eleM);
+    const minE = Math.min(...eles), maxE = Math.max(...eles);
+    const spanE = Math.max(15, maxE - minE);
+    const totM = Math.max(1, pts[pts.length - 1].cumM);
+
+    const minStr = imperial ? `${Math.round(minE * 3.28084)} ft` : `${Math.round(minE)} m`;
+    const maxStr = imperial ? `${Math.round(maxE * 3.28084)} ft` : `${Math.round(maxE)} m`;
+    document.getElementById('rangeReadout').textContent = `Elev range: ${minStr} – ${maxStr}`;
+
+    const padL = 6, padR = 6, padT = 8, padB = 10;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const xOf = p => padL + (p.cumM / totM) * plotW;
+    const yOf = p => padT + plotH - ((p.eleM - minE) / spanE) * plotH;
+
+    ctx.beginPath();
+    ctx.moveTo(xOf(pts[0]), padT + plotH);
+    for (const p of pts) ctx.lineTo(xOf(p), yOf(p));
+    ctx.lineTo(xOf(pts[pts.length - 1]), padT + plotH);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(184, 58, 42, 0.18)';
+    ctx.fill();
+
+    ctx.beginPath();
+    pts.forEach((p, idx) => idx === 0 ? ctx.moveTo(xOf(p), yOf(p)) : ctx.lineTo(xOf(p), yOf(p)));
+    ctx.strokeStyle = '#B83A2A';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    const ap = pts[activeIdx];
+    const ax = xOf(ap), ay = yOf(ap);
+    ctx.beginPath();
+    ctx.moveTo(ax, padT);
+    ctx.lineTo(ax, padT + plotH);
+    ctx.strokeStyle = '#231F1D';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(ax, ay, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFB703';
+    ctx.fill();
+    ctx.strokeStyle = '#231F1D';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  function scrubCanvas(clientX, openPop) {
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    const targetM = frac * pts[pts.length - 1].cumM;
+    let bestI = 0, bestDiff = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const df = Math.abs(pts[i].cumM - targetM);
+      if (df < bestDiff) { bestDiff = df; bestI = i; }
+    }
+    selectIdx(bestI, openPop);
+  }
+  canvas.addEventListener('mousemove', e => scrubCanvas(e.clientX, false));
+  canvas.addEventListener('click', e => scrubCanvas(e.clientX, true));
+  window.addEventListener('resize', drawElevation);
+
+  document.getElementById('unitBtn').onclick = () => {
+    imperial = !imperial;
+    updateHeaderStats();
+    selectIdx(activeIdx, false);
+  };
+
+  updateHeaderStats();
+  selectIdx(0, false);
+})();
+</script>
+</body>
+</html>
