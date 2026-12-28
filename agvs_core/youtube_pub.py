@@ -1064,6 +1064,40 @@ def _extract_backdrop_fallback(
     return None
 
 
+def resolve_privacy_safe_worded_street_route(
+    proj_dir: Path,
+    storyboard_text: str,
+    spec_data: dict[str, Any],
+) -> str | None:
+    """
+    Resolve a privacy-safe, human-readable street-by-street corridor summary (`Street A → Trail B → Bridge C`)
+    for YouTube viewers and Google Street View followers without exposing private residential start/finish blocks.
+    """
+    candidate = ""
+    if isinstance(spec_data.get("street_route"), str) and spec_data["street_route"].strip():
+        candidate = spec_data["street_route"].strip()
+    elif isinstance((spec_data.get("bookends") or {}).get("street_route"), str):
+        candidate = str(spec_data["bookends"]["street_route"]).strip()
+    if not candidate and storyboard_text:
+        m_sr = re.search(r"\*\s*\*\*Street Route:\*\*\s*`?([^`\n]+)`?", storyboard_text)
+        if m_sr:
+            candidate = m_sr.group(1).strip()
+    if not candidate and isinstance(spec_data.get("overlays"), list):
+        corridor_labels: list[str] = []
+        for ov in spec_data["overlays"]:
+            if isinstance(ov, dict) and ov.get("kind") == "animated_course_map" and ov.get("scene_label"):
+                lbl = str(ov["scene_label"]).strip()
+                if lbl and (not corridor_labels or corridor_labels[-1] != lbl):
+                    corridor_labels.append(lbl)
+        if len(corridor_labels) >= 2:
+            candidate = " → ".join(corridor_labels)
+
+    cleaned = redact_private_residence_pii(candidate).strip()
+    if not cleaned or find_private_residence_pii_leaks(cleaned):
+        return None
+    return cleaned
+
+
 def generate_project_youtube_metadata(
     proj_dir: Path,
     mp4_path: Path,
@@ -1139,13 +1173,25 @@ def generate_project_youtube_metadata(
     chapters_en = list(chapters)
     localizations: dict[str, dict[str, str]] = {}
 
-    m_pri = re.search(r"\*\s*\*\*Primary.*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
+    m_pri = re.search(r"\*\s*\*\*Primary(?!\s*\(`?(?:RU|UA|ES|TR)\b).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_alt1 = re.search(r"\*\s*\*\*Alt 1.*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
     m_arch = re.search(r"\*\s*\*\*Archival.*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
-    m_title_ua = re.search(r"\*\s*\*\*(?:Ukrainian|Title UA|UA).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
-    m_title_ru = re.search(r"\*\s*\*\*(?:Russian|Title RU|RU).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
-    m_title_es = re.search(r"\*\s*\*\*(?:Spanish|Title ES|ES).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
-    m_title_tr = re.search(r"\*\s*\*\*(?:Turkish|Title TR|TR).*?\*\*:?\s*`?([^`\n]+)`?", storyboard_text)
+    m_title_ua = re.search(
+        r"\*\s*\*\*(?:Ukrainian|Title UA|UA|Primary\s*\(`?UA\b[^*]*)\*\*:?\s*`?([^`\n]+)`?",
+        storyboard_text,
+    )
+    m_title_ru = re.search(
+        r"\*\s*\*\*(?:Russian|Title RU|RU|Primary\s*\(`?RU\b[^*]*)\*\*:?\s*`?([^`\n]+)`?",
+        storyboard_text,
+    )
+    m_title_es = re.search(
+        r"\*\s*\*\*(?:Spanish|Title ES|ES|Primary\s*\(`?ES\b[^*]*)\*\*:?\s*`?([^`\n]+)`?",
+        storyboard_text,
+    )
+    m_title_tr = re.search(
+        r"\*\s*\*\*(?:Turkish|Title TR|TR|Primary\s*\(`?TR\b[^*]*)\*\*:?\s*`?([^`\n]+)`?",
+        storyboard_text,
+    )
     if m_pri:
         title_primary = m_pri.group(1).strip()
     if m_alt1:
@@ -1168,6 +1214,7 @@ def generate_project_youtube_metadata(
             p_clean = re.sub(r"\s*\(Cut\s*\d+[^)]*\)", "", p_clean)
             summary_lines.append(p_clean)
 
+    spec_data: dict[str, Any] = {}
     spec_file = proj_dir / "timeline_spec.json"
     if spec_file.exists():
         try:
@@ -1184,9 +1231,9 @@ def generate_project_youtube_metadata(
             if bk.get("steed_credit"):
                 ride_stats.append(f"🚲 Bike: {bk['steed_credit']}")
         except Exception:
-            pass
+            spec_data = {}
 
-    for line in storyboard_text.splitlines()[:25]:
+    for line in storyboard_text.splitlines()[:30]:
         l_strip = line.strip()
         if l_strip.startswith("**Date:**"):
             ride_stats.append(f"📅 Date: {l_strip.replace('**Date:**', '').strip()}")
@@ -1197,18 +1244,28 @@ def generate_project_youtube_metadata(
         elif l_strip.startswith("**GPX Track:**"):
             ride_stats.append(f"🚴‍♂️ Telemetry: {l_strip.replace('**GPX Track:**', '').strip()}")
 
-    scene_chapters: list[tuple[float, str]] = []
-    for sm in re.finditer(r"^###\s*Scene\s*\d+:\s*([^\n]+?)\s*\(`(\d+):(\d+(?:\.\d+)?)`", storyboard_text, re.MULTILINE):
-        sc_title = sm.group(1).strip()
-        sc_sec = int(sm.group(2)) * 60 + float(sm.group(3))
-        if not scene_chapters:
-            sc_sec = 0.0
-        scene_chapters.append((sc_sec, sc_title))
-    if len(scene_chapters) >= 3:
-        chapters_en = scene_chapters
-    elif not chapters_en:
-        for row in re.finditer(r"\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*`?([0-9.]+)\s*[–-]\s*([0-9.]+)`?\*\*\s*\|\s*`?[0-9.]+s?`?\s*\|\s*([^\|]+)\|\s*([^\|]+)\|", storyboard_text):
-            chapters_en.append((float(row.group(2)), f"Scene {row.group(1)}: {row.group(5).strip()[:40]}"))
+    # Explicit declarative `chapters` in `timeline_spec.json` take highest priority (synced to exact cut timestamps)
+    spec_chapters: list[tuple[float, str]] = []
+    if isinstance(spec_data.get("chapters"), list):
+        for ch_it in spec_data["chapters"]:
+            if isinstance(ch_it, dict) and ch_it.get("label"):
+                spec_chapters.append((float(ch_it.get("start_s", 0.0) or 0.0), str(ch_it["label"]).strip()))
+    if len(spec_chapters) >= 3:
+        spec_chapters[0] = (0.0, spec_chapters[0][1])
+        chapters_en = spec_chapters
+    else:
+        scene_chapters: list[tuple[float, str]] = []
+        for sm in re.finditer(r"^###\s*Scene\s*\d+:\s*([^\n]+?)\s*\(`(\d+):(\d+(?:\.\d+)?)`", storyboard_text, re.MULTILINE):
+            sc_title = sm.group(1).strip()
+            sc_sec = int(sm.group(2)) * 60 + float(sm.group(3))
+            if not scene_chapters:
+                sc_sec = 0.0
+            scene_chapters.append((sc_sec, sc_title))
+        if len(scene_chapters) >= 3:
+            chapters_en = scene_chapters
+        elif not chapters_en:
+            for row in re.finditer(r"\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*`?([0-9.]+)\s*[–-]\s*([0-9.]+)`?\*\*\s*\|\s*`?[0-9.]+s?`?\s*\|\s*([^\|]+)\|\s*([^\|]+)\|", storyboard_text):
+                chapters_en.append((float(row.group(2)), f"Scene {row.group(1)}: {row.group(5).strip()[:40]}"))
 
     def parse_vo_parts_and_srt(text: str, header_regex: str) -> tuple[dict[str, str], list[tuple[float, float, str]]]:
         m_sec = re.search(header_regex + r".*?\n(.*?)(?=\n###|\n##|\Z)", text, re.DOTALL)
@@ -1287,6 +1344,10 @@ def generate_project_youtube_metadata(
             "title": title_tr_parsed[:100],
             "description": "\n\n".join(tr_parts.values()) + "\n\n#PalmSprings #Mimari #Tasarim #Modernizm",
         }
+
+    worded_street_route = resolve_privacy_safe_worded_street_route(proj_dir, storyboard_text, spec_data)
+    if worded_street_route:
+        ride_stats.append(f"🧭 Street-by-Street Corridors (For Street View): {worded_street_route}")
 
     strava_info = None
     try:
