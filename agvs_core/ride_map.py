@@ -175,6 +175,25 @@ def encode_payload_to_hash_token(payload: dict[str, Any]) -> str:
     return f"v1.{b64}"
 
 
+def _is_non_route_social_or_indoor_project(proj_dir: Path) -> bool:
+    """Guard against emitting a cycling GPS route map on party/dinner/indoor folders that share a day's raw GPX."""
+    import re
+
+    name_low = proj_dir.name.lower()
+    if any(tok in name_low for tok in ("_zumba", "_dinner", "_circus", "_x3_bar")) and "ride" not in name_low:
+        return True
+    man_p = proj_dir / "project_manifest.json"
+    if man_p.exists():
+        try:
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            genre = str(man.get("detected_genre") or "").strip().lower()
+            if genre in ("party_event", "social_event", "indoor_workout", "archival_slideshow"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def export_project_ride_map_route_json(
     proj_dir: Path,
     *,
@@ -189,6 +208,8 @@ def export_project_ride_map_route_json(
     so the public URL stays ultra-short (`.../ride-map/#<slug>`, ~85 chars instead of 940 chars)
     while preserving higher 3D GPS & elevation fidelity.
     """
+    if _is_non_route_social_or_indoor_project(proj_dir):
+        return None
     raw_dir = resolve_project_raw_media_dir(proj_dir)
     gpx_pick = select_primary_ride_gpx(raw_dir) if (raw_dir and raw_dir.exists()) else None
     gpx_path = gpx_pick[0] if isinstance(gpx_pick, tuple) else gpx_pick
