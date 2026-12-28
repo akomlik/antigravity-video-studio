@@ -2461,6 +2461,108 @@
         "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson/bass.mp3",
         "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/117bpm_Dynamic_FleeTheNightInstrumentalVe_ES_DanielGunnarsson/instruments.mp3"
       }
+    },
+    {
+      "filename": "115bpm_Dynamic_HandInHand_ES_MicaEmory.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 115,
+      "beat_interval_s": 0.522,
+      "mood": "Dynamic",
+      "title": "Hand in Hand",
+      "artist": "Mica Emory",
+      "epidemic_id": "adb28d0b-fb06-39b9-b20c-de913acf3654",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 118.3,
+      "notes": "Epidemic Sound (118.3s)",
+      "saved_at": "2026-12-28T00:37:44.161443+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/115bpm_Dynamic_HandInHand_ES_MicaEmory.mp3",
+      "relpath": "01_Rolling_Cadence/115bpm_Dynamic_HandInHand_ES_MicaEmory.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/115bpm_Dynamic_HandInHand_ES_MicaEmory/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/115bpm_Dynamic_HandInHand_ES_MicaEmory/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/115bpm_Dynamic_HandInHand_ES_MicaEmory/instruments.mp3"
+      }
+    },
+    {
+      "filename": "123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 123,
+      "beat_interval_s": 0.488,
+      "mood": "Dynamic",
+      "title": "Faster Car (Acoustic Version) (Instrumental Version)",
+      "artist": "Anders Lystell",
+      "epidemic_id": "dc54bdf0-ac95-343e-9136-9a7220807899",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 227.1,
+      "notes": "Epidemic Sound (227.1s)",
+      "saved_at": "2026-12-28T00:38:01.026335+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell.mp3",
+      "relpath": "01_Rolling_Cadence/123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/123bpm_Dynamic_FasterCarAcousticVersionIn_ES_AndersLystell/instruments.mp3"
+      }
+    },
+    {
+      "filename": "122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale.mp3",
+      "category": "04_Warm_Social_And_Retro",
+      "bpm": 122,
+      "beat_interval_s": 0.492,
+      "mood": "Dynamic",
+      "title": "Palm Tree Serenade",
+      "artist": "Rune Dale",
+      "epidemic_id": "57444e21-50dc-3474-a407-aade81bd7543",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 113.2,
+      "notes": "Epidemic Sound (113.2s)",
+      "saved_at": "2026-12-28T00:38:13.964480+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale.mp3",
+      "relpath": "04_Warm_Social_And_Retro/122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/04_Warm_Social_And_Retro/stems/122bpm_Dynamic_PalmTreeSerenade_ES_RuneDale/instruments.mp3"
+      }
+    },
+    {
+      "filename": "105bpm_Dynamic_WanderingNomad_ES_CodyButler.mp3",
+      "category": "02_Scenic_Wonder",
+      "bpm": 105,
+      "beat_interval_s": 0.571,
+      "mood": "Dynamic",
+      "title": "Wandering Nomad",
+      "artist": "Cody Butler",
+      "epidemic_id": "14976266-2082-35c4-b67e-78aa9d2f6733",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 173.2,
+      "notes": "Epidemic Sound (173.2s)",
+      "saved_at": "2026-12-28T00:38:26.279680+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/105bpm_Dynamic_WanderingNomad_ES_CodyButler.mp3",
+      "relpath": "02_Scenic_Wonder/105bpm_Dynamic_WanderingNomad_ES_CodyButler.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/105bpm_Dynamic_WanderingNomad_ES_CodyButler/drums.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/02_Scenic_Wonder/stems/105bpm_Dynamic_WanderingNomad_ES_CodyButler/instruments.mp3"
+      }
+    },
+    {
+      "filename": "114bpm_Dynamic_DrunkenNightsToSundayMorni_ES_AndersLystell.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 114,
+      "beat_interval_s": 0.526,
+      "mood": "Dynamic",
+      "title": "Drunken Nights to Sunday Mornings (Instrumental Version)",
+      "artist": "Anders Lystell",
+      "epidemic_id": "e0cdfd4a-d7d8-4383-baf1-92d1450ba360",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 189.7,
+      "notes": "Epidemic Sound (189.7s)",
+      "saved_at": "2026-12-28T00:39:21.512832+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/114bpm_Dynamic_DrunkenNightsToSundayMorni_ES_AndersLystell.mp3",
+      "relpath": "01_Rolling_Cadence/114bpm_Dynamic_DrunkenNightsToSundayMorni_ES_AndersLystell.mp3",
+      "stems": {
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/114bpm_Dynamic_DrunkenNightsToSundayMorni_ES_AndersLystell/instruments.mp3"
+      }
     }
   ]
 }

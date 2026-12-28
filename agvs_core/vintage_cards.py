@@ -2985,6 +2985,126 @@ def render_polaroid_popin_card(
     return out_p
 
 
+def render_pointer_callout_badge(
+    title: str,
+    subtitle: str,
+    out_png: Path,
+    *,
+    target_xy: tuple[float, float] | list[float] = (0.55, 0.45),
+    position: str = "top_left",
+    accent_color: tuple[int, int, int, int] = COLOR_CRIMSON,
+    target_ring: bool = True,
+    target_radius_px: int = 56,
+    kicker: str = "",
+    canvas_size: tuple[int, int] = (3840, 2160),
+) -> Path:
+    """
+    Render a 4K transparent Warm Vintage Parchment callout card connected by a high-contrast
+    double-stroked vector pointer arrow (and optional target ring) to normalized `target_xy` (`0..1`).
+    Solves "riding past an unremarkable-looking landmark/sign/wildlife without viewers knowing where to look".
+    """
+    out_p = Path(out_png)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+    sc = cw / 3840.0
+
+    clean_kicker = strip_unicode_emojis(kicker)
+    clean_title = strip_unicode_emojis(title)
+    clean_sub = strip_unicode_emojis(subtitle)
+
+    f_kick = load_apple_font("section_header", max(18, int(round(34 * sc))), text=clean_kicker) if clean_kicker else None
+    f_title = _load_font(max(22, int(round(48 * sc))), bold=True, text=clean_title)
+    f_sub = _load_font(max(18, int(round(38 * sc))), bold=False, text=clean_sub) if clean_sub else None
+
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    d = ImageDraw.Draw(canvas)
+
+    pad_x = int(round(44 * sc))
+    stripe_w = max(8, int(round(16 * sc)))
+    widths = [d.textlength(clean_title, font=f_title)]
+    if f_kick and clean_kicker:
+        widths.append(d.textlength(clean_kicker, font=f_kick))
+    if f_sub and clean_sub:
+        widths.append(d.textlength(clean_sub, font=f_sub))
+
+    bw = int(round(max(widths) + pad_x * 2 + stripe_w + 18 * sc))
+    bh = int(round((224 if (f_kick and f_sub) else (176 if (f_kick or f_sub) else 126)) * sc))
+
+    pos_norm = (position or "top_left").strip().lower()
+    margin_x = int(round(108 * sc))
+    margin_y = int(round(96 * sc))
+    bx = (cw - bw - margin_x) if "right" in pos_norm else margin_x
+    by = (ch - bh - int(round(260 * sc))) if "bottom" in pos_norm else margin_y
+
+    tx = max(int(round(40 * sc)), min(cw - int(round(40 * sc)), int(round(float(target_xy[0]) * cw))))
+    ty = max(int(round(40 * sc)), min(ch - int(round(40 * sc)), int(round(float(target_xy[1]) * ch))))
+
+    # Anchor arrow start on nearest edge of callout box toward target `(tx, ty)`
+    cx_box, cy_box = bx + bw * 0.5, by + bh * 0.5
+    dx, dy = tx - cx_box, ty - cy_box
+    if abs(dy) * bw >= abs(dx) * bh:
+        ax0 = int(round(max(bx + 36 * sc, min(bx + bw - 36 * sc, cx_box + dx * 0.35))))
+        ay0 = (by + bh + int(round(6 * sc))) if dy >= 0 else (by - int(round(6 * sc)))
+    else:
+        ax0 = (bx + bw + int(round(6 * sc))) if dx >= 0 else (bx - int(round(6 * sc)))
+        ay0 = int(round(max(by + 28 * sc, min(by + bh - 28 * sc, cy_box + dy * 0.35))))
+
+    ring_r = int(round(target_radius_px * sc)) if target_ring else 0
+    dist = math.hypot(tx - ax0, ty - ay0)
+    if dist > max(24.0 * sc, ring_r + 16.0 * sc):
+        ux, uy = (tx - ax0) / dist, (ty - ay0) / dist
+        stop_off = (ring_r + 10.0 * sc) if target_ring else (6.0 * sc)
+        ax1 = tx - ux * stop_off
+        ay1 = ty - uy * stop_off
+
+        # Parchment halo under-stroke + accent arrow shaft
+        d.line([(ax0, ay0), (ax1, ay1)], fill=(244, 239, 230, 235), width=max(6, int(round(14 * sc))))
+        d.line([(ax0, ay0), (ax1, ay1)], fill=accent_color, width=max(4, int(round(8 * sc))))
+
+        # Filled arrowhead triangle
+        head_len = 34.0 * sc
+        head_half_w = 18.0 * sc
+        px_n, py_n = -uy, ux
+        bx_h = ax1 - ux * head_len
+        by_h = ay1 - uy * head_len
+        tri_outer = [
+            (ax1 + ux * 4 * sc, ay1 + uy * 4 * sc),
+            (bx_h + px_n * (head_half_w + 4 * sc), by_h + py_n * (head_half_w + 4 * sc)),
+            (bx_h - px_n * (head_half_w + 4 * sc), by_h - py_n * (head_half_w + 4 * sc)),
+        ]
+        tri_inner = [
+            (ax1, ay1),
+            (bx_h + px_n * head_half_w, by_h + py_n * head_half_w),
+            (bx_h - px_n * head_half_w, by_h - py_n * head_half_w),
+        ]
+        d.polygon(tri_outer, fill=(244, 239, 230, 235))
+        d.polygon(tri_inner, fill=accent_color)
+
+    if target_ring and ring_r >= 12:
+        d.ellipse([tx - ring_r - 3, ty - ring_r - 3, tx + ring_r + 3, ty + ring_r + 3], outline=(244, 239, 230, 230), width=max(3, int(round(10 * sc))))
+        d.ellipse([tx - ring_r, ty - ring_r, tx + ring_r, ty + ring_r], outline=accent_color, width=max(2, int(round(6 * sc))))
+
+    # Drop shadow + Warm Vintage Parchment card
+    rad = max(10, int(round(22 * sc)))
+    sh_off = max(4, int(round(9 * sc)))
+    d.rounded_rectangle([bx + sh_off, by + sh_off, bx + bw + sh_off, by + bh + sh_off], radius=rad, fill=(28, 22, 18, 112))
+    d.rounded_rectangle([bx, by, bx + bw, by + bh], radius=rad, fill=COLOR_PARCHMENT_FILL, outline=accent_color, width=max(2, int(round(4 * sc))))
+    d.rounded_rectangle([bx, by, bx + stripe_w, by + bh], radius=max(6, rad // 2), fill=accent_color)
+
+    tx_text = bx + stripe_w + pad_x - int(round(6 * sc))
+    cy_text = by + int(round(24 * sc))
+    if f_kick and clean_kicker:
+        d.text((tx_text, cy_text), clean_kicker, font=f_kick, fill=accent_color)
+        cy_text += int(round(52 * sc))
+    d.text((tx_text, cy_text), clean_title, font=f_title, fill=COLOR_ESPRESSO_INK)
+    cy_text += int(round(64 * sc))
+    if f_sub and clean_sub:
+        d.text((tx_text, cy_text), clean_sub, font=f_sub, fill=COLOR_UMBER_INK)
+
+    canvas.save(out_p, "PNG")
+    return out_p
+
+
 def render_declarative_overlays(
     overlays_spec: list[dict],
     overlays_dir: Path,
@@ -3622,6 +3742,47 @@ def render_declarative_overlays(
             elif kind == "x3_split_dashboard":
                 render_x3_split_dashboard_overlay(ov, out_png_en, lang="en", canvas_size=canvas_size)
                 render_x3_split_dashboard_overlay(ov, out_png_ru, lang="ru", canvas_size=canvas_size)
+            elif kind == "pointer_callout":
+                txy = ov.get("target_xy") or (0.55, 0.45)
+                t_ring = bool(ov.get("target_ring", True))
+                t_rad = int(ov.get("target_radius_px", 56))
+                render_pointer_callout_badge(
+                    ov["title"],
+                    ov.get("subtitle", ""),
+                    out_png_en,
+                    target_xy=txy,
+                    position=pos,
+                    accent_color=accent_col,
+                    target_ring=t_ring,
+                    target_radius_px=t_rad,
+                    kicker=str(ov.get("kicker") or ""),
+                    canvas_size=canvas_size,
+                )
+                render_pointer_callout_badge(
+                    ov.get("title_ru") or ov["title"],
+                    ov.get("subtitle_ru") if "subtitle_ru" in ov else ov.get("subtitle", ""),
+                    out_png_ru,
+                    target_xy=txy,
+                    position=pos,
+                    accent_color=accent_col,
+                    target_ring=t_ring,
+                    target_radius_px=t_rad,
+                    kicker=str(ov.get("kicker_ru") if "kicker_ru" in ov else (ov.get("kicker") or "")),
+                    canvas_size=canvas_size,
+                )
+                if has_es_text:
+                    render_pointer_callout_badge(
+                        ov.get("title_es") or ov["title"],
+                        ov.get("subtitle_es") if "subtitle_es" in ov else ov.get("subtitle", ""),
+                        out_png_es,
+                        target_xy=txy,
+                        position=pos,
+                        accent_color=accent_col,
+                        target_ring=t_ring,
+                        target_radius_px=t_rad,
+                        kicker=str(ov.get("kicker_es") if "kicker_es" in ov else (ov.get("kicker") or "")),
+                        canvas_size=canvas_size,
+                    )
             elif kind in ("character_badge", "landmark_badge", "context_card", "stat_callout"):
                 render_character_callout_badge(
                     ov["title"],

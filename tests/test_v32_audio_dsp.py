@@ -119,7 +119,7 @@ def test_bgm_speech_merge_gap_25s_eliminates_breathing_pause_pumping() -> None:
 # 2. Tame Outdoor Wind-Roar Walls: 4th-Order 240Hz HPF + -10dB Expansion + 0.35s Fades (QA #06)
 # ---------------------------------------------------------------------------
 def test_outdoor_wind_speed_resolution_filter_sanitization_and_inter_word_dsp(tmp_path: Path) -> None:
-    assert OUTDOOR_WIND_SPEED_MPH_THRESHOLD == 12.0
+    assert OUTDOOR_WIND_SPEED_MPH_THRESHOLD == 8.5
     assert OUTDOOR_WIND_HPF_FILTER == "highpass=f=240:poles=2,highpass=f=240:poles=2"
     assert A1_BOUNDARY_FADE_S == 0.35
 
@@ -533,4 +533,85 @@ def test_whisper_punctuation_and_noise_tokens_stripped_for_inter_word_wind_atten
     detected = detect_stem_word_windows(dummy_wav, 0.0, 5.0, proj_dir=proj_dir, run_whisper=False)
     assert not stale_v1.exists(), "Stale v1 .whisper_stem_words_cache.json must be unlinked automatically"
     assert len(detected) == 1 and 0.9 <= detected[0][0] <= 1.15 and 1.5 <= detected[0][1] <= 1.75
+
+
+def test_dual_mic_pan_pointer_callout_monotonic_subclips_and_fine_rotate_heal(tmp_path: Path) -> None:
+    import struct
+    import wave
+
+    from agvs_core.audio_dsp import detect_dual_mic_channel_pan_filter
+    from agvs_core.qa_critic import QADefect, QASpecPatch, apply_qa_patches_to_timeline_spec
+    from agvs_core.timeline_builder import RouteContinuityError, check_landmark_synchronization_preflight
+    from agvs_core.vintage_cards import render_pointer_callout_badge
+
+    # 1. Synthetic stereo WAV: active speech on Left (c0), quiet noise on Right (c1) -> pan=stereo|c0=c0|c1=c0
+    solo_stereo = tmp_path / "DJI_solo.wav"
+    sr = 16000
+    n = sr * 2
+    with wave.open(str(solo_stereo), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for i in range(n):
+            t = i / float(sr)
+            l_val = int(12000 * math.sin(2.0 * math.pi * 620.0 * t))
+            r_val = int(350 * math.sin(2.0 * math.pi * 410.0 * t))
+            frames.extend(struct.pack("<hh", l_val, r_val))
+        wf.writeframes(bytes(frames))
+    assert detect_dual_mic_channel_pan_filter(solo_stereo, start_s=0.0, dur_s=2.0) == "pan=stereo|c0=c0|c1=c0"
+
+    # 2. Declarative pointer_callout PNG render
+    arrow_png = render_pointer_callout_badge(
+        "1 BLOCK EAST · HISTORIC RACQUET CLUB SITE",
+        "1934 Resort Demolished After 2014 Fire",
+        tmp_path / "arrow_test.png",
+        target_xy=(0.72, 0.42),
+        kicker="ON-RIDE FACT CHECK",
+        canvas_size=(1920, 1080),
+    )
+    assert arrow_png.exists() and arrow_png.stat().st_size > 4000
+
+    # 3. Same-camera backward subclip jump blocked even when allow_out_of_order=True
+    (tmp_path / "project_manifest.json").write_text(json.dumps({"media_inventory": []}), encoding="utf-8")
+    with pytest.raises(RouteContinuityError):
+        check_landmark_synchronization_preflight(
+            tmp_path,
+            [
+                {"cut_num": 2, "source": "DJI_0002_D.MP4", "src_in": 285.0, "dur": 10.0, "is_still": False},
+                {"cut_num": 3, "source": "DJI_0002_D.MP4", "src_in": 120.0, "dur": 10.0, "is_still": False, "allow_out_of_order": True},
+            ],
+        )
+
+    # 4. Fractional rear flex-mount rotate_cut (-2.8 deg) preserved and propagated across sibling cuts
+    spec_file = tmp_path / "timeline_spec.json"
+    spec_file.write_text(
+        json.dumps({
+            "cuts": [
+                {"cut_num": 2, "source": "DJI_0002_D.MP4", "src_in": 25.0, "dur": 10.0, "is_still": False},
+                {"cut_num": 3, "source": "DJI_0002_D.MP4", "src_in": 95.0, "dur": 10.0, "is_still": False},
+            ],
+            "overlays": [],
+            "vo_cues": [],
+            "boosted_dialogs": [],
+        }),
+        encoding="utf-8",
+    )
+    apply_qa_patches_to_timeline_spec(
+        spec_file,
+        [
+            QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=10.0,
+                defect_type="tilted_horizon_or_leaning_verticals",
+                description="Rear flex-mount static roll",
+                recommended_spec_patch=QASpecPatch(action="rotate_cut", cut_num=2, rotation_deg=-2.8),
+            )
+        ],
+    )
+    patched = json.loads(spec_file.read_text(encoding="utf-8"))
+    assert patched["cuts"][0]["rotation_deg"] == pytest.approx(-2.8)
+    assert patched["cuts"][1]["rotation_deg"] == pytest.approx(-2.8)
+
 

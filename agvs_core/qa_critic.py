@@ -121,7 +121,13 @@ class QASpecPatch(BaseModel):
     new_src_in: Optional[float] = Field(default=None, description="New source in-point in seconds")
     new_dur: Optional[float] = Field(default=None, description="New duration in seconds")
     new_start_s: Optional[float] = Field(default=None, description="New timeline start_s in seconds")
-    rotation_deg: Optional[float] = Field(default=None, description="Target rotation degrees (0, 90, 180, 270)")
+    rotation_deg: Optional[float] = Field(
+        default=None,
+        description=(
+            "Target clockwise rotation degrees: 0/90/180/270 for sideways/inverted cameras, OR fine horizon-leveling "
+            "angle (e.g. -2.8 or +2.5) to level persistent ~2-5 deg rear flex-mount strap roll."
+        ),
+    )
     spoken_lang: Optional[str] = Field(default=None, description="Spoken language code (e.g. 'ru', 'en')")
     spoken_text: Optional[str] = Field(default=None, description="Original spoken phrase for Line 1 of V3 card")
     translated_text: Optional[str] = Field(default=None, description="Edition-language translation for Line 2 of V3 card")
@@ -610,6 +616,7 @@ def render_qa_review_proxy(
                     cmd.extend(["-ss", f"{coarse_ss:.3f}"])
                 cmd.extend(["-i", str(src_path)])
                 rot_filter = ""
+                is_fine_level_rot = False
                 if abs(rot_deg - 180.0) < 1.5:
                     rot_filter = "hflip,vflip,"
                 elif abs(rot_deg - 90.0) < 1.5:
@@ -618,11 +625,25 @@ def render_qa_review_proxy(
                     rot_filter = "transpose=2,"
                 elif abs(rot_deg) > 0.5 and abs(rot_deg - 360.0) > 0.5:
                     rot_filter = f"rotate={rot_deg}*PI/180:fillcolor=black,"
-                base_chain = (
-                    f"[0:v]trim=start={fine_ss:.3f}:duration={exact_dur:.4f},setpts=PTS-STARTPTS,"
-                    f"{rot_filter}scale=1280:720:force_original_aspect_ratio=decrease,"
-                    f"pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
-                )
+                    eff_small_deg = min(abs(rot_deg), abs(360.0 - (rot_deg % 360.0)))
+                    is_fine_level_rot = eff_small_deg <= 25.0
+                if is_fine_level_rot:
+                    from agvs_core.timeline_builder import min_rotation_cover_scale_pct
+
+                    cov_mult = max(1.01, min_rotation_cover_scale_pct(rot_deg, 16.0 / 9.0) / 100.0)
+                    zw = max(1280, int(round(640.0 * cov_mult)) * 2)
+                    zh = max(720, int(round(360.0 * cov_mult)) * 2)
+                    base_chain = (
+                        f"[0:v]trim=start={fine_ss:.3f}:duration={exact_dur:.4f},setpts=PTS-STARTPTS,"
+                        f"{rot_filter}scale={zw}:{zh}:force_original_aspect_ratio=increase,"
+                        f"crop=1280:720,setsar=1,fps=30"
+                    )
+                else:
+                    base_chain = (
+                        f"[0:v]trim=start={fine_ss:.3f}:duration={exact_dur:.4f},setpts=PTS-STARTPTS,"
+                        f"{rot_filter}scale=1280:720:force_original_aspect_ratio=decrease,"
+                        f"pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30"
+                    )
 
             for ev in active_ovs:
                 ev_p: Path = ev["path"]
@@ -1876,7 +1897,7 @@ def run_deterministic_qa_audit(
                     ),
                 ))
 
-        if spd_mph >= 12.0 and flt:
+        if spd_mph >= 8.5 and flt:
             has_legacy_hpf = bool(re.search(r"highpass=f=(?:90|1[0-7]\d)\b", flt))
             has_micro_fade = bool(re.search(r"afade=t=(?:in|out):[^,]*d=0\.0[1-5]\b", flt))
             if has_legacy_hpf or has_micro_fade:
@@ -2408,6 +2429,128 @@ def run_deterministic_qa_audit(
                         reason=f"Replace duplicate subclip range on '{u1['raw_source']}' with unused clean window",
                     ),
                 ))
+
+    # e3b. Same-camera backward subclip reversal (`same_camera_route_reversal`, `P1`)
+    seen_max_src_in: dict[str, tuple[float, int]] = {}
+    for w_chr in cuts_windows:
+        if w_chr.get("is_still"):
+            continue
+        raw_s = Path(str(w_chr.get("source") or "")).name
+        raw_low = raw_s.lower()
+        if not raw_low.endswith((".mp4", ".mov", ".m4v")) or raw_low.startswith(("bookend_", "dualcam_", "ai_", "nb3_")):
+            continue
+        if (
+            w_chr.get("is_flashback")
+            or w_chr.get("allow_same_clip_rewind")
+            or "flashback" in str(w_chr.get("desc") or "").lower()
+        ):
+            continue
+        s_in_v = float(w_chr.get("src_in", 0.0) or 0.0)
+        cnum_v = int(w_chr["cut_num"])
+        prev_v = seen_max_src_in.get(raw_low)
+        if prev_v is not None and s_in_v < prev_v[0] - 1.0:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=float(w_chr["start_s"]),
+                end_s=float(w_chr["end_s"]),
+                defect_type="same_camera_route_reversal",
+                description=(
+                    f"Same-camera route chronology reversal on Cut {cnum_v}: '{raw_s}' jumps backward to "
+                    f"src_in={s_in_v:.1f}s after earlier Cut {prev_v[1]} played src_in={prev_v[0]:.1f}s."
+                ),
+                recommended_spec_patch=QASpecPatch(
+                    action="deduplicate_cut",
+                    cut_num=cnum_v,
+                    reason=f"Keep '{raw_s}' subclips in monotonic physical route order",
+                ),
+            ))
+        if prev_v is None or s_in_v > prev_v[0]:
+            seen_max_src_in[raw_low] = (s_in_v, cnum_v)
+
+    # e3c. Ambiguous unscoped "Last Ride Together" bookend title (`ambiguous_unscoped_final_title`, `P1`)
+    if isinstance(bk_cfg, dict) and bk_cfg.get("enabled", True):
+        bk_joined = " | ".join(
+            str(bk_cfg.get(k) or "")
+            for k in ("place_name", "place_name_ru", "short_title", "short_title_ru", "route_subtitle", "route_subtitle_ru")
+        )
+        has_bare_last_together = bool(
+            re.search(
+                r"\b(?:last|final)\s+ride\s+together\b|(?:последн(?:яя|ий))\s+(?:поездк\w+|велопрогулк\w+|райд\w*)\s+вместе",
+                bk_joined,
+                re.IGNORECASE,
+            )
+        )
+        has_trip_scope = bool(
+            re.search(
+                r"\b(?:stay|trip|winter|spring|fall|autumn|summer|season|month|week|block|visit|vacation)\b|"
+                r"(?:зимовк|поездк\w+\s+в|отпуск|сезон|месяц|недел|пребыван)",
+                bk_joined,
+                re.IGNORECASE,
+            )
+        )
+        if has_bare_last_together and not has_trip_scope:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=3.5,
+                defect_type="ambiguous_unscoped_final_title",
+                description=(
+                    "Opening bookend uses bare 'Last/Final Ride Together' phrasing without scoping to the trip/stay/season "
+                    "(e.g. 'Last Ride of Our Palm Springs Stay'), creating ominous lifetime-finality ambiguity."
+                ),
+                recommended_spec_patch=QASpecPatch(
+                    action="none",
+                    reason="Scope 'Last/Final Ride' bookend headline explicitly to the current stay, season, or trip",
+                ),
+            ))
+
+    # e3d. Orphan mid-thought discourse-marker entry on non-contiguous dialogue cuts (`orphan_discourse_continuation_cut_in`, `P2`)
+    _ORPHAN_DISCOURSE_HEAD_RE = re.compile(
+        r"^\s*[—–\-]*\s*(?:и\s+когда\s+(?:он|она|они)\b|потом\s+(?:в\s+этот|он|она|они|туда)\b|"
+        r"а\s+потом\s+(?:он|она)\b|and\s+when\s+(?:he|she|they)\b|then\s+(?:he|she|they)\b)",
+        re.IGNORECASE,
+    )
+    prev_bd_end_by_src: dict[str, float] = {}
+    for bd_chk in spec.get("boosted_dialogs") or []:
+        if not isinstance(bd_chk, dict):
+            continue
+        bd_cn = int(bd_chk.get("cut_num", -1) or -1)
+        bd_src_low = Path(str(bd_chk.get("source") or "")).name.lower()
+        bd_in = float(bd_chk.get("src_in", 0.0) or 0.0)
+        bd_du = float(bd_chk.get("dur", 0.0) or 0.0)
+        prev_end = prev_bd_end_by_src.get(bd_src_low)
+        is_contiguous_story = prev_end is not None and abs(bd_in - prev_end) <= 6.0
+        prev_bd_end_by_src[bd_src_low] = bd_in + bd_du
+        if bd_in > 3.0 and not is_contiguous_story:
+            w_match = next((x for x in cuts_windows if int(x["cut_num"]) == bd_cn), None)
+            if w_match is not None:
+                st0, ed0 = float(w_match["start_s"]), float(w_match["end_s"])
+                first_sub = next(
+                    (
+                        ov for ov in (spec.get("overlays") or [])
+                        if isinstance(ov, dict)
+                        and ov.get("kind") == "translation_subtitle"
+                        and st0 - 0.3 <= float(ov.get("start_s", -99.0)) <= st0 + 1.5
+                    ),
+                    None,
+                )
+                head_txt = str((first_sub or {}).get("spoken") or (first_sub or {}).get("russian") or "")
+                if head_txt and _ORPHAN_DISCOURSE_HEAD_RE.search(head_txt):
+                    defects.append(QADefect(
+                        severity="P2",
+                        start_s=st0,
+                        end_s=min(ed0, st0 + 6.0),
+                        defect_type="orphan_discourse_continuation_cut_in",
+                        description=(
+                            f"Dialogue Cut {bd_cn} enters non-contiguously at src_in={bd_in:.1f}s directly on an unresolved "
+                            f"continuation pronoun/marker ('{head_txt[:42]}') without antecedent context."
+                        ),
+                        recommended_spec_patch=QASpecPatch(
+                            action="none",
+                            cut_num=bd_cn,
+                            reason="Include antecedent setup clause before continuation pronoun/discourse marker",
+                        ),
+                    ))
 
     # e4. Missing split-screen per-panel corner labels (`HB · LOCKED` / `WIDE · LEAN`)
     for dc in spec.get("dual_cam_composites") or []:
@@ -3601,11 +3744,13 @@ def _build_cold_eyes_critic_prompt(
         "   - `P0` (`sideways_or_upside_down_camera`): Any 90-degree sideways or 180-degree upside-down camera footage "
         "(including off-head action/glasses cameras hung sideways on handlebars staring at a bicycle fork/wheel/ground, e.g. around ~216s+).\n"
         "     -> If `[A1_DIALOG]`, recommend `action='cover_cut_video'`; if `[BROLL]`, recommend `rotate_cut`, `trim_cut`, or `drop_cut`.\n"
-        "   - `P1` (`tilted_horizon_or_leaning_verticals`): Any still photo (`is_still`) or off-bike architectural shot where building walls, "
-        "doorframes, window mullions, utility poles, or the horizon lean noticeably (`>= 4°`, 'Leaning Tower of Pisa' effect — e.g. when bogus "
-        "horizon auto-leveling rotated a level iPhone photo onto a receding 2-point perspective roofline so all vertical walls tilt sideways!). "
-        "(DO NOT flag natural road-bike cornering lean while cycling through curves!)\n"
-        "     -> If the cut is a still photo, recommend `action='rebuild_overlay'` with `cut_num`; if off-bike video, recommend `cover_cut_video` or `drop_cut`.\n"
+        "   - `P1` (`tilted_horizon_or_leaning_verticals`): (a) Any still photo (`is_still`) or off-bike architectural shot where building walls, "
+        "doorframes, window mullions, utility poles, or the horizon lean noticeably (`>= 3.2°`, 'Leaning Tower of Pisa' effect — e.g. when bogus "
+        "horizon auto-leveling rotated a level iPhone photo onto a receding 2-point perspective roofline so all vertical walls tilt sideways!), OR "
+        "(b) any straight-road / flat-horizon cycling video clip (such as a rear under-saddle flexible strap mount) with a persistent static mount roll "
+        "`>= 2.0°` where vertical wind turbines, palm trunks, street poles, and flat valley horizons stay tilted at a constant angle across the straightaway. "
+        "(DO NOT flag natural transient road-bike cornering lean while cycling through curves!)\n"
+        "     -> If the cut is a still photo, recommend `action='rebuild_overlay'` with `cut_num`; if persistent mount roll on video, recommend `action='rotate_cut'` or `cover_cut_video`.\n"
         "2. **Fingers / Hands / Rig Lens Occlusion, Gravel-Staring, or Persistent Lens Droplet / Smudge (`P0`/`P1`)**: "
         "Fingers, palms, thighs, or mounts covering the lens, staring straight down at gravel/curb while unclipping/remounting "
         "cameras (e.g. around ~47s), OR a persistent blurry water droplet / sweat smear / smudge sitting fixed on the lens (`persistent_lens_droplet_or_smudge`).\n"
@@ -4613,7 +4758,7 @@ def apply_qa_patches_to_timeline_spec(
             c_utc0 = _parse_iso_utc(cand_it.get("creation_time_utc"))
             c_utc1 = (c_utc0 + dt.timedelta(seconds=cand_dur)) if c_utc0 is not None else None
 
-            corridor_sep_ok = 1
+            prox_bonus = 0.0
             if c_utc0 is not None and c_utc1 is not None and excl_utc0 is not None and excl_utc1 is not None:
                 if c_utc1 < excl_utc0:
                     gap_s = (excl_utc0 - c_utc1).total_seconds()
@@ -4621,7 +4766,9 @@ def apply_qa_patches_to_timeline_spec(
                     gap_s = (c_utc0 - excl_utc1).total_seconds()
                 else:
                     gap_s = 0.0
-                corridor_sep_ok = 1 if gap_s >= 180.0 else 0
+                # Prefer chronologically nearby unused corridor clips (`<= 240s` away) rather than teleporting
+                # 15+ minutes down the physical route and breaking viewer / Google-Street-View route continuity!
+                prox_bonus = round(-min(gap_s, 3600.0), 1)
 
             no_v1_simul_overlap = 1
             if c_utc0 is not None and c_utc1 is not None:
@@ -4635,10 +4782,10 @@ def apply_qa_patches_to_timeline_spec(
             same_cam = 1 if (cand_low.startswith("dji_") == prefer_dji) else 0
             spd = float(ed_meta.get("avg_speed_mph") or ed_meta.get("speed_mph") or ed_meta.get("max_speed_mph") or 0.0)
             chronology_ok = 1
-            if min_utc is not None and c_utc0 is not None and c_utc0 < min_utc - dt.timedelta(seconds=300):
+            if min_utc is not None and c_utc0 is not None and c_utc0 < min_utc - dt.timedelta(seconds=120):
                 chronology_ok = 0
 
-            score_key = (chronology_ok, corridor_sep_ok, no_v1_simul_overlap, in_gpx, same_cam, round(spd, 1), round(cand_dur, 1))
+            score_key = (chronology_ok, no_v1_simul_overlap, in_gpx, same_cam, prox_bonus, round(spd, 1), round(cand_dur, 1))
             ranked.append((score_key, cand_fname, cand_it))
 
         ranked.sort(key=lambda x: x[0], reverse=True)
@@ -4842,8 +4989,22 @@ def apply_qa_patches_to_timeline_spec(
 
         # 3. `rotate_cut`
         elif act == "rotate_cut" and target_cut is not None:
-            new_rot = float(patch.rotation_deg if patch.rotation_deg is not None else 180.0) % 360.0
+            raw_rot = float(patch.rotation_deg if patch.rotation_deg is not None else 180.0)
+            new_rot = round(raw_rot, 2) if abs(raw_rot) <= 25.0 else round(raw_rot % 360.0, 1)
             target_cut["rotation_deg"] = new_rot
+            # When leveling fine static mount/strap roll (`1.5°..12°`), propagate across sibling cuts on the same source clip
+            if 1.5 <= abs(new_rot) <= 12.0:
+                t_src_low = Path(str(target_cut.get("source") or "")).name.lower()
+                t_bucket = int(float(target_cut.get("src_in", 0.0) or 0.0) // 240.0)
+                for sib in spec.get("cuts") or []:
+                    if (
+                        isinstance(sib, dict)
+                        and not sib.get("is_still")
+                        and Path(str(sib.get("source") or "")).name.lower() == t_src_low
+                        and not sib.get("rotation_deg")
+                        and abs(int(float(sib.get("src_in", 0.0) or 0.0) // 240.0) - t_bucket) <= 1
+                    ):
+                        sib["rotation_deg"] = new_rot
             applied_actions.append(f"rotate_cut(cut_num={target_cnum}, rotation_deg={new_rot})")
 
         # 4. `cover_cut_video` (non-destructive V1 visual cover preserving A1 `boosted_dialogs`)

@@ -24,7 +24,9 @@ BGM_DUCK_RAMP_S = 0.35
 BGM_SPEECH_MERGE_GAP_S = 2.5
 
 A1_BOUNDARY_FADE_S = 0.35
-OUTDOOR_WIND_SPEED_MPH_THRESHOLD = 12.0
+OUTDOOR_WIND_SPEED_MPH_THRESHOLD = 8.5
+DUAL_MIC_SOLO_ASYMMETRY_DB = 7.5
+DUAL_MIC_SPLIT_STEREO_ASYMMETRY_DB = 1.4
 OUTDOOR_WIND_HPF_FILTER = "highpass=f=240:poles=2,highpass=f=240:poles=2"
 OUTDOOR_WIND_CORE_CLEANUP = "equalizer=f=340:t=q:w=1.0:g=-3.0,lowpass=f=6200,afftdn=nr=20:nf=-30:tn=1"
 OUTDOOR_WIND_INTER_WORD_ATTEN_DB = 12.0
@@ -1305,6 +1307,102 @@ def resolve_cut_speed_mph(
     return 0.0
 
 
+def detect_dual_mic_channel_pan_filter(
+    media_path: Path | str,
+    *,
+    start_s: float = 0.0,
+    dur_s: float = 12.0,
+    ffmpeg_bin: str = "ffmpeg",
+) -> str | None:
+    """
+    Inspect Left (`c0`) vs Right (`c1`) speech-band (`>= 240 Hz`) RMS on DJI OsmoAudio Dual Mic Mini clips.
+
+    DJI Action 5 Pro + 2 wireless Mic Mini transmitters records `TX1` onto Left (`c0`) and `TX2` onto Right (`c1`).
+    Without channel routing:
+      1. During a solo monologue by one rider (e.g. drafting rider speaking on `c0` while the silent front rider's
+         `c1` mic catches raw `12–20 MPH` headwind), summing or leaving raw stereo injects front-mic wind roar AND
+         hard-pans the speaker into a single ear.
+      2. During 2-person spousal dialogue (`TX1` + `TX2`), raw split stereo hard-pans Rider A to Left and Rider B to Right.
+
+    Returns:
+      - `"pan=stereo|c0=c0|c1=c0"` (or `c1`) when one channel dominates by `>= DUAL_MIC_SOLO_ASYMMETRY_DB` (`7.5 dB`),
+        isolating the active speaker and muting the silent rider's wind-exposed transmitter.
+      - `"pan=stereo|c0=w0*c0+w1*c1|c1=w0*c0+w1*c1"` when split-track dual-mic (`|rms_L - rms_R| >= 1.4 dB` or peak
+        delta `>= 1.8 dB`) has speech on both transmitters, centering both voices comfortably across Left and Right.
+      - `None` for standard dual-mono single-transmitter clips (`|rms_L - rms_R| < 1.4 dB` and `|pk_L - pk_R| < 1.8 dB`).
+    """
+    mp = Path(media_path)
+    if not mp.exists():
+        return None
+    probe_dur = max(1.0, min(float(dur_s), 20.0))
+    trim_args: list[str] = []
+    if start_s > 0.01:
+        trim_args.extend(["-ss", f"{float(start_s):.3f}"])
+    trim_args.extend(["-t", f"{probe_dur:.3f}"])
+    try:
+        out = subprocess.check_output(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                *trim_args,
+                "-i",
+                str(mp),
+                "-vn",
+                "-af",
+                "highpass=f=240:poles=2,highpass=f=240:poles=2,lowpass=f=4500,astats=metadata=1:reset=0",
+                "-f",
+                "null",
+                "-",
+            ],
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        ).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+    ch_rms: dict[int, float] = {}
+    ch_peak: dict[int, float] = {}
+    cur_ch: int | None = None
+    for line in out.splitlines():
+        m_ch = re.search(r"Channel:\s*(\d+)", line)
+        if m_ch:
+            cur_ch = int(m_ch.group(1))
+            continue
+        if "Overall" in line:
+            cur_ch = None
+            continue
+        if cur_ch in (1, 2):
+            m_pk = re.search(r"Peak level dB:\s*(-?\d+(?:\.\d+)?)", line)
+            if m_pk and cur_ch not in ch_peak:
+                ch_peak[cur_ch] = float(m_pk.group(1))
+            m_rm = re.search(r"RMS level dB:\s*(-?\d+(?:\.\d+)?)", line)
+            if m_rm and cur_ch not in ch_rms:
+                ch_rms[cur_ch] = float(m_rm.group(1))
+
+    if 1 not in ch_rms or 2 not in ch_rms:
+        return None
+    rms_l, rms_r = ch_rms[1], ch_rms[2]
+    pk_l, pk_r = ch_peak.get(1, rms_l + 10.0), ch_peak.get(2, rms_r + 10.0)
+    rms_diff = rms_l - rms_r
+    pk_diff = abs(pk_l - pk_r)
+
+    if abs(rms_diff) < DUAL_MIC_SPLIT_STEREO_ASYMMETRY_DB and pk_diff < 1.8:
+        return None
+
+    # Solo speaker on Dual Mic Mini: mute unused wind-exposed channel & center active channel
+    if rms_diff >= DUAL_MIC_SOLO_ASYMMETRY_DB and rms_l >= -29.0:
+        return "pan=stereo|c0=c0|c1=c0"
+    if (-rms_diff) >= DUAL_MIC_SOLO_ASYMMETRY_DB and rms_r >= -29.0:
+        return "pan=stereo|c0=c1|c1=c1"
+
+    # Two-person split-track dialogue: center both transmitters in stereo (gently taming a wind-hotter channel)
+    if rms_diff >= 3.5:
+        return "pan=stereo|c0=0.60*c0+0.78*c1|c1=0.60*c0+0.78*c1"
+    if (-rms_diff) >= 3.5:
+        return "pan=stereo|c0=0.78*c0+0.60*c1|c1=0.78*c0+0.60*c1"
+    return "pan=stereo|c0=0.707*c0+0.707*c1|c1=0.707*c0+0.707*c1"
+
+
 def sanitize_outdoor_dialog_filter(raw_af: str, *, is_outdoor_wind: bool) -> str:
     """
     Sanitize `boosted_dialogs` custom/default FFmpeg audio filter chains:
@@ -1998,6 +2096,16 @@ def prepare_boosted_dialog_stems(
         bd["_outdoor_wind_dsp"] = is_outdoor_wind
 
         raw_af = str(bd.get("filter") or default_af)
+        if "pan=" not in raw_af.lower() and Path(str(src)).name.upper().startswith("DJI_"):
+            auto_pan = detect_dual_mic_channel_pan_filter(
+                Path(src),
+                start_s=src_in,
+                dur_s=dur,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if auto_pan:
+                raw_af = f"{raw_af},{auto_pan}" if raw_af else auto_pan
+                bd["_auto_dual_mic_pan"] = auto_pan
         clean_af = sanitize_outdoor_dialog_filter(raw_af, is_outdoor_wind=is_outdoor_wind)
         fade_d = round(min(A1_BOUNDARY_FADE_S, max(0.05, dur * 0.35)), 2)
         fout_st = max(0.0, dur - fade_d)

@@ -351,6 +351,122 @@ def detect_still_horizon_tilt_deg(img_rgb: Image.Image, *, max_abs_deg: float = 
     return round(est_h, 2)
 
 
+_VIDEO_STATIC_ROLL_MEM_CACHE: dict[str, float] = {}
+
+
+def detect_video_static_horizon_roll_deg(
+    video_path: Path | str,
+    *,
+    start_s: float = 0.0,
+    dur_s: float = 10.0,
+    min_abs_deg: float = 1.75,
+    max_abs_deg: float = 6.5,
+    cache_dir: Path | None = None,
+) -> float:
+    """
+    Auto-detect persistent static camera mount/strap roll (such as `-2.5°` to `-3.2°` on a rear-facing
+    under-saddle DJI Osmo Flexible Mount) by sampling 3 frames across `[start_s, start_s + dur_s]`.
+
+    Returns the FilmCraft / FFmpeg clockwise `rotation_deg` needed to level the frame (e.g. `-2.8` when
+    the horizon drops downward to the right by `+2.8°`), or `0.0` when the frame is already level or
+    exhibits transient cornering lean rather than consistent static mount roll.
+
+    Caches per `(resolved_path, mtime_ns, 120s_bucket)` so multi-clip timelines probe once per 2-minute
+    corridor while still adapting when a camera is swapped mid-clip from rear flex-mount to front mount.
+    """
+    vp = Path(video_path)
+    if not vp.exists():
+        return 0.0
+    try:
+        st = vp.stat()
+    except OSError:
+        return 0.0
+
+    bucket = int(max(0.0, float(start_s)) // 120.0)
+    cache_key = f"{vp.resolve()}:{st.st_mtime_ns}:b{bucket}"
+    if cache_key in _VIDEO_STATIC_ROLL_MEM_CACHE:
+        return _VIDEO_STATIC_ROLL_MEM_CACHE[cache_key]
+
+    disk_cache_path = (Path(cache_dir) if cache_dir else get_cache_dir()) / ".video_static_roll_cache.json"
+    disk_map: dict[str, float] = {}
+    if disk_cache_path.exists():
+        try:
+            loaded = json.loads(disk_cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                disk_map = {str(k): float(v) for k, v in loaded.items() if isinstance(v, (int, float))}
+                if cache_key in disk_map:
+                    val = float(disk_map[cache_key])
+                    _VIDEO_STATIC_ROLL_MEM_CACHE[cache_key] = val
+                    return val
+        except Exception:
+            disk_map = {}
+
+    eff_dur = max(1.0, float(dur_s))
+    sample_ts = [
+        round(max(0.0, float(start_s) + frac * eff_dur), 2)
+        for frac in (0.18, 0.50, 0.82)
+    ]
+    estimates: list[float] = []
+    import io
+
+    for ts in sample_ts:
+        try:
+            res = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    f"{ts:.2f}",
+                    "-i",
+                    str(vp),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=1280:-1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=8,
+            )
+            if res.returncode == 0 and len(res.stdout) > 512:
+                with Image.open(io.BytesIO(res.stdout)) as fim:
+                    rgb_f = fim.convert("RGB")
+                    # Use gravity-anchored vertical plumb lines (poles, wind-turbine masts, walls) at 720p
+                    # rather than road-trapezoid / mountain-slope horizontals so level clips never false-tilt!
+                    plumb_cw = detect_vertical_plumb_lean_deg(rgb_f, max_abs_deg=max_abs_deg)
+                if abs(plumb_cw) >= 1.2:
+                    estimates.append(float(plumb_cw))
+        except Exception:
+            continue
+
+    result_rot_deg = 0.0
+    if len(estimates) == 3:
+        signs_pos = sum(1 for e in estimates if e > 0)
+        signs_neg = sum(1 for e in estimates if e < 0)
+        if signs_pos == 3 or signs_neg == 3:
+            spread = max(estimates) - min(estimates)
+            med = sorted(estimates)[1]
+            if spread <= 0.95 and min_abs_deg <= abs(med) <= max_abs_deg:
+                # `med > 0` means plumb lines lean clockwise (+CW), requiring `-med` CCW FilmCraft/FFmpeg rotation.
+                result_rot_deg = round(-med, 2)
+
+    _VIDEO_STATIC_ROLL_MEM_CACHE[cache_key] = result_rot_deg
+    try:
+        disk_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        disk_map[cache_key] = result_rot_deg
+        disk_cache_path.write_text(json.dumps(disk_map, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    return result_rot_deg
+
+
 def detect_vertical_plumb_lean_deg(img_rgb: Image.Image, *, max_abs_deg: float = 14.0) -> float:
     """
     Measure architectural vertical plumb-line lean in degrees (`[-max_abs_deg, +max_abs_deg]`).

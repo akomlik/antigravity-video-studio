@@ -2119,9 +2119,36 @@ def check_landmark_synchronization_preflight(proj_dir: Path, cuts: list[dict[str
     last_ride_src = ""
     last_gpx_km = -1.0
     last_gpx_src = ""
+    max_src_in_by_video: dict[str, tuple[float, int]] = {}
 
     for c in cuts:
         src = str(c.get("source", ""))
+        src_low = Path(src).name.lower()
+        is_explicit_flashback = bool(
+            c.get("is_flashback")
+            or "flashback" in str(c.get("desc", "")).lower()
+            or str(c.get("archival_treatment") or "none") != "none"
+            or bool(c.get("conceptual_illustration"))
+            or src_low.startswith(("ai_", "bookend_", "dualcam_", "nb3_"))
+        )
+        # Same-file monotonic subclip law: `allow_out_of_order` only excuses multi-camera clock jitter across
+        # DIFFERENT cameras — never jumping backward in `src_in` on the exact same camera clip!
+        if (
+            not bool(c.get("is_still"))
+            and not is_explicit_flashback
+            and not bool(c.get("allow_same_clip_rewind"))
+            and src_low.endswith((".mp4", ".mov", ".m4v"))
+        ):
+            cur_in = float(c.get("src_in", 0.0) or 0.0)
+            prev_pair = max_src_in_by_video.get(src_low)
+            if prev_pair is not None and cur_in < prev_pair[0] - 1.0:
+                raise RouteContinuityError(
+                    f"Same-camera chronological reversal on Cut {c.get('cut_num')} ('{src}' @ {cur_in:.2f}s < "
+                    f"earlier Cut {prev_pair[1]} @ {prev_pair[0]:.2f}s). Keep physical route subclips monotonic."
+                )
+            if prev_pair is None or cur_in > prev_pair[0]:
+                max_src_in_by_video[src_low] = (cur_in, int(c.get("cut_num", 0) or 0))
+
         item = items_by_name.get(src.lower())
         if item and (item.get("exclude_from_timeline") or item.get("calibration_clock_only")):
             raise CalibrationMediaInTimelineError(
@@ -2995,7 +3022,25 @@ def build_fcproj_document(
             clip_effects = [kb_eff]
             clip_scale_to_frame = False
         else:
-            rot_deg = float(cut.get("rotation_deg", 0.0) or 0.0)
+            if "rotation_deg" in cut and cut.get("rotation_deg") is not None:
+                rot_deg = float(cut.get("rotation_deg") or 0.0)
+            elif (
+                not cut.get("disable_auto_horizon_level")
+                and Path(src).name.upper().startswith("DJI_")
+                and cuts_resolved_paths.get(cnum) is not None
+            ):
+                from agvs_core.still_choreography import detect_video_static_horizon_roll_deg
+
+                rot_deg = detect_video_static_horizon_roll_deg(
+                    cuts_resolved_paths[cnum],
+                    start_s=src_in,
+                    dur_s=dur,
+                    cache_dir=overlays_dir,
+                )
+                if abs(rot_deg) >= 1.5:
+                    cut["_auto_leveled_rotation_deg"] = rot_deg
+            else:
+                rot_deg = 0.0
             auto_scale = max(
                 float(cut.get("scale_pct", 100.0) or 100.0),
                 min_rotation_cover_scale_pct(rot_deg, seq_w / max(1, seq_h)),
