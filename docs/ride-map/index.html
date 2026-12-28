@@ -207,8 +207,14 @@ function b64urlToBytes(str) {
 
 async function decodePayload() {
   if (window.__AGVS_INLINE_PAYLOAD__) return window.__AGVS_INLINE_PAYLOAD__;
-  const rawHash = (location.hash || '').replace(/^#/, '').trim();
+  const params = new URLSearchParams(location.search || '');
+  const rawHash = (params.get('r') || (location.hash || '').replace(/^#/, '')).trim();
   if (!rawHash) return null;
+  if (!rawHash.startsWith('v1.') && rawHash.length <= 120) {
+    const resp = await fetch(`./routes/${encodeURIComponent(rawHash)}.json`, { cache: 'no-cache' });
+    if (!resp.ok) throw new Error(`Route '${rawHash}' not found (${resp.status})`);
+    return await resp.json();
+  }
   const token = rawHash.startsWith('v1.') ? rawHash.slice(3) : rawHash;
   const compressed = b64urlToBytes(token);
   const ds = new DecompressionStream('deflate-raw');

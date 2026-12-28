@@ -1333,10 +1333,13 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function activeMovieDurationSec() {
+      if (STAGE === "publish" && (PACKAGING.timeline_duration_s || SPEC.timeline_duration_s || 0) > 0) {
+        return PACKAGING.timeline_duration_s || SPEC.timeline_duration_s;
+      }
       if (SCENES.length > 0) {
         return SCENES.reduce((acc, sc, i) => acc + (sceneState[i].enabled ? sc[sceneState[i].tier].s : 0), 0);
       }
-      return PACKAGING.timeline_duration_s || 0;
+      return PACKAGING.timeline_duration_s || SPEC.timeline_duration_s || 0;
     }
 
     function estimateFileSizeMb(durSec, resKey) {
@@ -2788,13 +2791,43 @@ def build_director_cockpit_html(
     if isinstance(spec_or_path, CockpitSpec):
         spec = spec_or_path
         spec_dir = Path.cwd()
+        raw_spec_dict: dict[str, Any] = {}
     else:
         spec_file = Path(spec_or_path).expanduser().resolve()
-        spec = CockpitSpec.model_validate_json(spec_file.read_text(encoding="utf-8"))
+        spec_raw_text = spec_file.read_text(encoding="utf-8")
+        raw_spec_dict = json.loads(spec_raw_text)
+        spec = CockpitSpec.model_validate_json(spec_raw_text)
         spec_dir = spec_file.parent
 
     if stage_override:
         spec = spec.model_copy(update={"stage": stage_override})
+
+    # Always synchronize `packaging.timeline_duration_s` from the actual built `.fcproj` on disk when available
+    # (or top-level `timeline_duration_s` fallback) so Cockpit Part 2 runtime & file-size caps match FilmCraft 1:1.
+    fcproj_candidates = sorted(spec_dir.glob(f"{spec.project_name}.fcproj")) or sorted(spec_dir.glob("*.fcproj"))
+    live_fcproj_dur_s = 0.0
+    if fcproj_candidates:
+        try:
+            fc_data = json.loads(fcproj_candidates[0].read_text(encoding="utf-8"))
+            ticks_per_sec = 254_016_000_000.0
+            max_ticks = 0
+            for seq in fc_data.get("sequences") or []:
+                for trk in (seq.get("video_tracks") or []) + (seq.get("audio_tracks") or []):
+                    for it in trk.get("items") or []:
+                        end_t = int(it.get("start") or 0) + int(it.get("duration") or 0)
+                        if end_t > max_ticks:
+                            max_ticks = end_t
+            if max_ticks > 0:
+                live_fcproj_dur_s = round(max_ticks / ticks_per_sec, 2)
+        except Exception:
+            live_fcproj_dur_s = 0.0
+
+    if live_fcproj_dur_s > 0:
+        spec.packaging.timeline_duration_s = live_fcproj_dur_s
+    elif spec.packaging.timeline_duration_s <= 0 and float(raw_spec_dict.get("timeline_duration_s") or 0.0) > 0:
+        spec.packaging.timeline_duration_s = float(raw_spec_dict["timeline_duration_s"])
+    if not spec.packaging.qa_summary and raw_spec_dict.get("qa_summary"):
+        spec.packaging.qa_summary = str(raw_spec_dict["qa_summary"])
 
     raw_dir: Optional[Path] = None
     if spec.raw_dir:
