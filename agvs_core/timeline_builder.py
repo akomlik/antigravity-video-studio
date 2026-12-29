@@ -4511,25 +4511,42 @@ def execute_edition_exports(
     cache_dir = get_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    is_localized_mode = edition_visual_mode in ("localized_4k_render", "localized_flickr_1080p")
+    res_by_edition: dict[str, tuple[int, int]] = {
+        str(r["edition"]).lower(): tuple(r["resolution"]) for r in plan["filmcraft_renders"]
+    }
+
     if not mux_audio_only:
         from agvs_core.concurrency import acquire_resource
+        from agvs_core.export_qa import ExportVerificationError, verify_fcproj_before_render
+
+        # Pre-flight audit EVERY `.fcproj` (< 30 ms) BEFORE acquiring `gpu_render` or spending 90m rendering!
+        render_targets: list[tuple[dict[str, Any], Path, Path]] = []
+        for render_step in plan["filmcraft_renders"]:
+            ed = render_step["edition"]
+            if render_en_only and ed != "en":
+                continue
+            if render_ru_only and ed != "ru":
+                continue
+            if render_es_only and ed != "es":
+                continue
+            ed_suffix = f"_{ed.upper()}" if ed != "en" else ""
+            fcproj = proj_dir / f"{proj_dir.name}{ed_suffix}.fcproj"
+            out_mp4 = exports_dir / f"{proj_dir.name}{ed_suffix}.mp4"
+            if not fcproj.exists():
+                if ed != "en" and is_localized_mode:
+                    raise ExportVerificationError(
+                        f"Missing localized FilmCraft project '{fcproj.name}' required for '{ed}' render "
+                        f"in mode '{edition_visual_mode}' (refusing to fall back to English '{proj_dir.name}.fcproj')!"
+                    )
+                fcproj = proj_dir / f"{proj_dir.name}.fcproj"
+            verify_fcproj_before_render(fcproj, ed, spec_data=spec_data)
+            render_targets.append((render_step, fcproj, out_mp4))
 
         with acquire_resource("gpu_render", project=proj_dir.name, operation="filmcraft-4k-export"):
             env_status = verify_filmcraft_environment(auto_sync_cli=True, check_remote=False)
             cli_bin = env_status.get("cli_binary") or find_binary("filmcraft-cli") or "filmcraft-cli"
-            for render_step in plan["filmcraft_renders"]:
-                ed = render_step["edition"]
-                if render_en_only and ed != "en":
-                    continue
-                if render_ru_only and ed != "ru":
-                    continue
-                if render_es_only and ed != "es":
-                    continue
-                ed_suffix = f"_{ed.upper()}" if ed != "en" else ""
-                fcproj = proj_dir / f"{proj_dir.name}{ed_suffix}.fcproj"
-                out_mp4 = exports_dir / f"{proj_dir.name}{ed_suffix}.mp4"
-                if not fcproj.exists():
-                    fcproj = proj_dir / f"{proj_dir.name}.fcproj"
+            for render_step, fcproj, out_mp4 in render_targets:
                 subprocess.run(
                     [
                         cli_bin,
@@ -4542,20 +4559,45 @@ def execute_edition_exports(
                     cwd=str(cache_dir),
                 )
 
+    from agvs_core.export_qa import (
+        verify_exported_edition_mp4,
+        verify_localized_pair_visual_divergence,
+    )
+
     produced: list[Path] = []
+    produced_by_edition: dict[str, Path] = {}
     for remux in plan["ffmpeg_remuxes"]:
-        if render_en_only and remux["edition"] != "en":
+        ed_remux = str(remux["edition"]).lower()
+        if render_en_only and ed_remux != "en":
             continue
-        if render_ru_only and remux["edition"] != "ru":
+        if render_ru_only and ed_remux != "ru":
             continue
-        if render_es_only and remux["edition"] != "es":
+        if render_es_only and ed_remux != "es":
             continue
         if not remux["video_source"].exists() or not remux["audio_source"].exists():
             continue
         subprocess.run(remux["cmd"], check=True, capture_output=True)
         if remux["temp_output"] != remux["final_output"]:
             remux["temp_output"].replace(remux["final_output"])
+        exp_res = res_by_edition.get(ed_remux) or res_by_edition.get("en")
+        req_loc_vis = is_localized_mode and ed_remux in ("ru", "es")
+        verify_exported_edition_mp4(
+            remux["final_output"],
+            ed_remux,
+            expected_resolution=exp_res,
+            require_localized_visuals=req_loc_vis,
+        )
         produced.append(remux["final_output"])
+        produced_by_edition[ed_remux] = remux["final_output"]
+
+    if is_localized_mode and "en" in produced_by_edition:
+        for loc_ed in ("ru", "es"):
+            if loc_ed in produced_by_edition:
+                verify_localized_pair_visual_divergence(
+                    produced_by_edition["en"],
+                    produced_by_edition[loc_ed],
+                )
+
     en_srt = proj_dir / "captions.en.srt"
     if en_srt.exists() and exports_dir.exists():
         shutil.copy2(en_srt, exports_dir / f"{proj_dir.name}.en_US.srt")
