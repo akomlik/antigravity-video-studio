@@ -1,20 +1,27 @@
-"""Self-hosted zero-login AGVS Ride & Street View Map encoder (`#v1.<deflate_raw_base64url>`).
+"""Self-hosted zero-login AGVS Ride & Street View Map encoder (`#<slug>` & `#v1.<deflate_raw_base64url>`).
 
 Eliminates third-party login walls (Strava) and outdated road-snapping routing graphs (Google Maps / Garmin
 missing newly opened trails like CV Link) while enforcing a strict off-center start/finish & home privacy zone
-BEFORE any coordinate ever leaves the local machine.
+BEFORE any coordinate ever leaves the local machine — plus two-way Video Timestamp <-> GPS Map synchronization,
+clickable chapter pins, and docked YouTube split-view playback.
 """
 
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import json
 import math
+import re
 import zlib
 from pathlib import Path
 from typing import Any
 
-from agvs_core.config import redact_private_residence_pii, resolve_project_raw_media_dir
+from agvs_core.config import (
+    get_studio_root,
+    redact_private_residence_pii,
+    resolve_project_raw_media_dir,
+)
 from agvs_core.telemetry_gpx import haversine_m, load_gpx_track, select_primary_ride_gpx
 
 DEFAULT_AGVS_RIDE_MAP_BASE_URL = "https://akomlik.github.io/antigravity-video-studio/ride-map/"
@@ -25,6 +32,60 @@ RIDE_MAP_ROUTES_DIR = Path(__file__).resolve().parent.parent / "docs" / "ride-ma
 _PERMANENT_HOME_PRIVACY_CENTERS: tuple[tuple[float, float, float], ...] = (
     (37.3072, -121.9938, 620.0),
 )
+
+_YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})")
+_RAW_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_DESC_CHAPTER_RE = re.compile(r"(?m)^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:[—–·•|-]\s*|\s+)(.+?)\s*$")
+
+
+def _extract_yt_id(val: Any) -> str | None:
+    s = str(val or "").strip()
+    if not s or "YOUR_VIDEO" in s.upper():
+        return None
+    m = _YT_ID_RE.search(s)
+    if m:
+        return m.group(1)
+    if _RAW_YT_ID_RE.match(s):
+        return s
+    return None
+
+
+def _parse_iso_utc(val: Any) -> dt.datetime | None:
+    if isinstance(val, dt.datetime):
+        return val.astimezone(dt.timezone.utc) if val.tzinfo else val.replace(tzinfo=dt.timezone.utc)
+    s = str(val or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_mmss_to_sec(tc: str) -> float:
+    parts = [int(p) for p in tc.strip().split(":")]
+    if len(parts) == 3:
+        return float(parts[0] * 3600 + parts[1] * 60 + parts[2])
+    if len(parts) == 2:
+        return float(parts[0] * 60 + parts[1])
+    return 0.0
+
+
+def _smart_truncate_chapter_label(lbl: str, max_chars: int = 68) -> str:
+    """Clean and word-boundary-truncate chapter labels (never chopping mid-word like 'U-turn. A')."""
+    s = re.sub(r"\s+", " ", lbl).strip()
+    if len(s) <= max_chars:
+        return s
+    first_sent = re.split(r"(?<=[.!?])\s+", s, maxsplit=1)[0].strip()
+    if 14 <= len(first_sent) <= max_chars:
+        return first_sent.rstrip(".")
+    cut = s[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:-—–.")
+    return f"{cut}…" if cut else s[:max_chars]
 
 
 def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> list[dict[str, Any]]:
@@ -54,7 +115,7 @@ def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> l
         split_idx = i0
         for k in range(i0 + 1, i1):
             px = (float(pts[k]["lon"]) - lon0) * cos_lat * 111_320.0
-            py = (float(pts[k]["lat"]) - lat0) * 110_540.0
+            py = (float(pts[k]["lat"]) - lat0) * cos_lat * 110_540.0
             ele_k = float(pts[k].get("ele") if pts[k].get("ele") is not None else (float(pts[k].get("ele_ft", 0.0)) * 0.3048))
             if seg_len2 < 1e-6:
                 t = 0.0
@@ -122,6 +183,277 @@ def trim_gpx_for_public_privacy(
     return trimmed if len(trimmed) >= 6 else []
 
 
+def _interpolate_route_pos(keyframes: list[list[float]], sec: float, max_idx: int) -> float:
+    """Piecewise-linearly interpolate fractional simplified-route index `[0 .. max_idx]` at video time `sec`."""
+    if not keyframes or max_idx <= 0:
+        return 0.0
+    if sec <= keyframes[0][0]:
+        return float(keyframes[0][1])
+    if sec >= keyframes[-1][0]:
+        return float(keyframes[-1][1])
+    for i in range(len(keyframes) - 1):
+        t0, idx0 = keyframes[i][0], keyframes[i][1]
+        t1, idx1 = keyframes[i + 1][0], keyframes[i + 1][1]
+        if t0 <= sec <= t1:
+            span = t1 - t0
+            frac = ((sec - t0) / span) if span > 1e-3 else 0.0
+            return round(max(0.0, min(float(max_idx), idx0 + frac * (idx1 - idx0))), 2)
+    return float(keyframes[-1][1])
+
+
+def _compact_keyframes(raw_kf: list[tuple[float, float]]) -> list[list[float]]:
+    """Deduplicate identical timestamps and drop strictly collinear intermediate `[sec, idx]` points."""
+    if not raw_kf:
+        return []
+    dedup: list[tuple[float, float]] = []
+    for t_s, idx_v in raw_kf:
+        t_r = round(float(t_s), 1)
+        i_r = round(float(idx_v), 2)
+        if dedup and abs(dedup[-1][0] - t_r) < 0.05:
+            dedup[-1] = (t_r, max(dedup[-1][1], i_r))
+        else:
+            dedup.append((t_r, i_r))
+    if len(dedup) <= 2:
+        return [[t, idx] for t, idx in dedup]
+
+    out: list[tuple[float, float]] = [dedup[0]]
+    for k in range(1, len(dedup) - 1):
+        t_prev, i_prev = out[-1]
+        t_curr, i_curr = dedup[k]
+        t_next, i_next = dedup[k + 1]
+        # Collapse flat plateau middle points and near-collinear ramps
+        if i_prev == i_curr == i_next:
+            continue
+        dt_tot = t_next - t_prev
+        if dt_tot > 0.1:
+            pred = i_prev + ((t_curr - t_prev) / dt_tot) * (i_next - i_prev)
+            if abs(pred - i_curr) < 0.35:
+                continue
+        out.append((t_curr, i_curr))
+    out.append(dedup[-1])
+    return [[t, idx if idx != int(idx) else int(idx)] for t, idx in out]
+
+
+def extract_project_video_sync_metadata(
+    proj_dir: Path,
+    simp_pts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Build privacy-safe two-way Video <-> GPS synchronization metadata `{yt, yt_ru, dur, k, c}`
+    mapping timeline seconds directly onto the already privacy-trimmed `simp_pts[0 .. N-1]`.
+    Never introduces new coordinates — only indexes into `simp_pts`!
+    """
+    out: dict[str, Any] = {}
+    if not proj_dir or not proj_dir.exists() or len(simp_pts) < 2:
+        return out
+
+    max_idx = len(simp_pts) - 1
+    yt_meta: dict[str, Any] = {}
+    ym_path = proj_dir / "youtube_metadata.json"
+    if ym_path.exists():
+        try:
+            yt_meta = json.loads(ym_path.read_text(encoding="utf-8"))
+        except Exception:
+            yt_meta = {}
+
+    spec: dict[str, Any] = {}
+    spec_path = proj_dir / "timeline_spec.json"
+    if spec_path.exists():
+        try:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        except Exception:
+            spec = {}
+
+    manifest: dict[str, Any] = {}
+    man_path = proj_dir / "project_manifest.json"
+    if man_path.exists():
+        try:
+            manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+
+    yt_id = _extract_yt_id(
+        yt_meta.get("published_video_id")
+        or yt_meta.get("youtube_video_id")
+        or yt_meta.get("published_youtube_url")
+    )
+    if yt_id:
+        out["yt"] = yt_id
+    ed_urls = yt_meta.get("edition_urls") if isinstance(yt_meta.get("edition_urls"), dict) else {}
+    yt_ru = _extract_yt_id((ed_urls or {}).get("ru"))
+    if yt_ru and yt_ru != yt_id:
+        out["yt_ru"] = yt_ru
+
+    # Prepare lookup structures over `simp_pts`
+    pt_epochs: list[float | None] = []
+    valid_epochs: list[tuple[float, int]] = []
+    for idx, p in enumerate(simp_pts):
+        t_dt = _parse_iso_utc(p.get("time"))
+        ep = t_dt.timestamp() if t_dt is not None else None
+        pt_epochs.append(ep)
+        if ep is not None:
+            valid_epochs.append((ep, idx))
+
+    gpx_min_ep = valid_epochs[0][0] if valid_epochs else None
+    gpx_max_ep = valid_epochs[-1][0] if valid_epochs else None
+
+    def _idx_for_epoch(ep: float) -> float:
+        if not valid_epochs:
+            return 0.0
+        if ep <= valid_epochs[0][0]:
+            return float(valid_epochs[0][1])
+        if ep >= valid_epochs[-1][0]:
+            return float(valid_epochs[-1][1])
+        for j in range(len(valid_epochs) - 1):
+            e0, i0 = valid_epochs[j]
+            e1, i1 = valid_epochs[j + 1]
+            if e0 <= ep <= e1:
+                span = e1 - e0
+                frac = ((ep - e0) / span) if span > 1e-3 else 0.0
+                return round(i0 + frac * (i1 - i0), 2)
+        return float(valid_epochs[-1][1])
+
+    def _idx_for_dist_km(dkm: float) -> float:
+        best_i = 0
+        best_d = float("inf")
+        for idx, p in enumerate(simp_pts):
+            p_km = p.get("dist_km")
+            if p_km is not None:
+                df = abs(float(p_km) - dkm)
+                if df < best_d:
+                    best_d = df
+                    best_i = idx
+        return float(best_i)
+
+    def _idx_for_latlon(lat: float, lon: float) -> float | None:
+        best_i = 0
+        best_m = float("inf")
+        for idx, p in enumerate(simp_pts):
+            dm = haversine_m(lat, lon, float(p["lat"]), float(p["lon"]))
+            if dm < best_m:
+                best_m = dm
+                best_i = idx
+        return float(best_i) if best_m <= 650.0 else None
+
+    inv_by_name: dict[str, dict[str, Any]] = {}
+    for it in manifest.get("media_inventory") or []:
+        if isinstance(it, dict) and it.get("filename"):
+            inv_by_name[Path(str(it["filename"])).name] = it
+
+    cuts = spec.get("cuts") if isinstance(spec.get("cuts"), list) else []
+    raw_kf: list[tuple[float, float]] = []
+    t_cursor = 0.0
+    max_seen_idx = 0.0
+
+    for c in cuts:
+        if not isinstance(c, dict):
+            continue
+        dur = max(0.0, float(c.get("dur", 0.0) or 0.0))
+        if dur <= 0.0:
+            continue
+        src = str(c.get("source") or "").strip()
+        src_low = src.lower()
+        desc_low = str(c.get("desc") or "").lower()
+        is_exempt = (
+            bool(c.get("is_flashback"))
+            or "archival/" in src_low
+            or src.startswith("../")
+            or "flashback" in desc_low
+            or src_low.startswith(("ai_", "bookend_", "dualcam_", "nb3_"))
+            or str(c.get("archival_treatment") or "none").lower() != "none"
+            or bool(c.get("conceptual_illustration"))
+        )
+        if not is_exempt and src:
+            item = inv_by_name.get(Path(src).name)
+            ed = (item or {}).get("editorial") if isinstance((item or {}).get("editorial"), dict) else {}
+            allow_ooo = bool(c.get("allow_out_of_order"))
+            mapped_pair: tuple[float, float] | None = None
+
+            if item and item.get("media_type") == "video" and valid_epochs:
+                base_dt = _parse_iso_utc(item.get("creation_time_utc"))
+                if base_dt is not None:
+                    src_in = max(0.0, float(c.get("src_in", 0.0) or 0.0))
+                    ep0 = base_dt.timestamp() + src_in
+                    ep1 = ep0 + dur
+                    # Ignore pre-ride or post-ride indoor clips far outside the GPX recording window
+                    if gpx_min_ep is not None and gpx_max_ep is not None:
+                        if (gpx_min_ep - 600.0) <= ep0 <= (gpx_max_ep + 600.0):
+                            mapped_pair = (_idx_for_epoch(ep0), _idx_for_epoch(ep1))
+            if mapped_pair is None and ed and ed.get("in_gpx_ride_window") and ed.get("distance_km") is not None:
+                i_d = _idx_for_dist_km(float(ed["distance_km"]))
+                mapped_pair = (i_d, i_d)
+            if mapped_pair is None and item and item.get("qt_lat") is not None and item.get("qt_lon") is not None:
+                i_ll = _idx_for_latlon(float(item["qt_lat"]), float(item["qt_lon"]))
+                if i_ll is not None:
+                    mapped_pair = (i_ll, i_ll)
+
+            if mapped_pair is not None:
+                i0, i1 = mapped_pair
+                if not allow_ooo:
+                    i0 = max(max_seen_idx, i0)
+                    i1 = max(i0, i1)
+                    max_seen_idx = max(max_seen_idx, i1)
+                raw_kf.append((t_cursor, i0))
+                raw_kf.append((t_cursor + dur, i1))
+
+        t_cursor += dur
+
+    total_dur = round(t_cursor, 1)
+
+    # Extract chapters (1: declarative timeline_spec.chapters, 2: youtube_metadata description MM:SS lines)
+    raw_chapters: list[tuple[float, str]] = []
+    if isinstance(spec.get("chapters"), list) and len(spec["chapters"]) >= 2:
+        for ch in spec["chapters"]:
+            if isinstance(ch, dict) and ch.get("label"):
+                raw_chapters.append((max(0.0, float(ch.get("start_s", 0.0) or 0.0)), str(ch["label"]).strip()))
+    if not raw_chapters:
+        # Prefer English localization chapters when available, else primary description chapters
+        en_desc = ((yt_meta.get("localizations") or {}).get("en") or {}).get("description") or ""
+        pri_desc = str(yt_meta.get("description") or "")
+        for cand_desc in (pri_desc, en_desc):
+            matches = _DESC_CHAPTER_RE.findall(cand_desc)
+            if len(matches) >= 2:
+                for tc_s, lbl_s in matches:
+                    sec_v = _parse_mmss_to_sec(tc_s)
+                    raw_chapters.append((sec_v, lbl_s.strip()))
+                break
+
+    if total_dur <= 0.0 and raw_chapters:
+        total_dur = round(max(ch[0] for ch in raw_chapters) + 30.0, 1)
+
+    if total_dur > 0.0:
+        out["dur"] = total_dur
+        if raw_kf:
+            first_i = raw_kf[0][1]
+            last_i = max(raw_kf[-1][1], max_seen_idx)
+            anchored = [(0.0, first_i), *raw_kf, (total_dur, last_i)]
+            keyframes = _compact_keyframes(anchored)
+        else:
+            keyframes = [[0.0, 0], [total_dur, max_idx]]
+        out["k"] = keyframes
+
+        if raw_chapters:
+            clean_chapters: list[list[Any]] = []
+            seen_secs: set[int] = set()
+            for ch_sec, ch_lbl in sorted(raw_chapters, key=lambda x: x[0]):
+                if ch_sec > total_dur + 5.0:
+                    continue
+                sec_key = int(round(ch_sec))
+                if sec_key in seen_secs:
+                    continue
+                seen_secs.add(sec_key)
+                safe_lbl = redact_private_residence_pii(ch_lbl).strip()
+                safe_lbl = _smart_truncate_chapter_label(safe_lbl, max_chars=68)
+                if not safe_lbl:
+                    continue
+                c_pos = _interpolate_route_pos(keyframes, ch_sec, max_idx)
+                clean_chapters.append([round(ch_sec, 1), c_pos, safe_lbl])
+            if clean_chapters:
+                out["c"] = clean_chapters
+
+    return out
+
+
 def build_ride_map_payload_dict(
     gpx_path: Path,
     *,
@@ -130,8 +462,10 @@ def build_ride_map_payload_dict(
     elevation_ft: float | None = None,
     tolerance_m: float = 14.0,
     max_url_chars: int = 900,
+    proj_dir: Path | None = None,
+    include_video_sync: bool = False,
 ) -> dict[str, Any] | None:
-    """Build privacy-trimmed delta-encoded payload dict `{t, mi, ft, d}` ready for JSON + deflate-raw."""
+    """Build privacy-trimmed delta-encoded payload dict `{t, mi, ft, d, [yt, yt_ru, dur, k, c]}`."""
     if not gpx_path.exists():
         return None
     pts = load_gpx_track(gpx_path)
@@ -159,6 +493,10 @@ def build_ride_map_payload_dict(
         if elevation_ft is not None:
             payload["ft"] = int(round(float(elevation_ft)))
 
+        if include_video_sync and proj_dir is not None:
+            sync_meta = extract_project_video_sync_metadata(proj_dir, simp)
+            payload.update(sync_meta)
+
         token = encode_payload_to_hash_token(payload)
         if len(token) <= max_url_chars or eff_tol >= 36.0:
             return payload
@@ -177,8 +515,6 @@ def encode_payload_to_hash_token(payload: dict[str, Any]) -> str:
 
 def _is_non_route_social_or_indoor_project(proj_dir: Path) -> bool:
     """Guard against emitting a cycling GPS route map on party/dinner/indoor folders that share a day's raw GPX."""
-    import re
-
     name_low = proj_dir.name.lower()
     if any(tok in name_low for tok in ("_zumba", "_dinner", "_circus", "_x3_bar")) and "ride" not in name_low:
         return True
@@ -194,6 +530,36 @@ def _is_non_route_social_or_indoor_project(proj_dir: Path) -> bool:
     return False
 
 
+def _resolve_project_title_and_stats(
+    proj_dir: Path,
+    title: str = "",
+    distance_mi: float | None = None,
+    elevation_ft: float | None = None,
+) -> tuple[str, float | None, float | None]:
+    eff_title = title.strip()
+    eff_mi = distance_mi
+    eff_ft = elevation_ft
+    if not eff_title and (proj_dir / "youtube_metadata.json").exists():
+        try:
+            ym = json.loads((proj_dir / "youtube_metadata.json").read_text(encoding="utf-8"))
+            eff_title = str(ym.get("title") or "").strip()
+        except Exception:
+            pass
+    if (eff_mi is None or eff_ft is None or not eff_title) and (proj_dir / "timeline_spec.json").exists():
+        try:
+            sp = json.loads((proj_dir / "timeline_spec.json").read_text(encoding="utf-8"))
+            bk = sp.get("bookends") or {}
+            if eff_mi is None and bk.get("distance_mi") is not None:
+                eff_mi = float(bk["distance_mi"])
+            if eff_ft is None and bk.get("elevation_ft") is not None:
+                eff_ft = float(bk["elevation_ft"])
+            if not eff_title and bk.get("short_title"):
+                eff_title = str(bk["short_title"]).strip()
+        except Exception:
+            pass
+    return eff_title, eff_mi, eff_ft
+
+
 def export_project_ride_map_route_json(
     proj_dir: Path,
     *,
@@ -204,9 +570,9 @@ def export_project_ride_map_route_json(
     routes_dir: Path = RIDE_MAP_ROUTES_DIR,
 ) -> tuple[str, Path] | None:
     """
-    Writes privacy-trimmed `{t, mi, ft, d}` JSON to `docs/ride-map/routes/<slug>.json`
+    Writes privacy-trimmed `{t, mi, ft, d, [yt, yt_ru, dur, k, c]}` JSON to `docs/ride-map/routes/<slug>.json`
     so the public URL stays ultra-short (`.../ride-map/#<slug>`, ~85 chars instead of 940 chars)
-    while preserving higher 3D GPS & elevation fidelity.
+    while preserving 3D GPS fidelity, chapter pins, and real-time YouTube video sync.
     """
     if _is_non_route_social_or_indoor_project(proj_dir):
         return None
@@ -219,13 +585,16 @@ def export_project_ride_map_route_json(
     if gpx_path is None:
         return None
 
+    eff_title, eff_mi, eff_ft = _resolve_project_title_and_stats(proj_dir, title, distance_mi, elevation_ft)
     payload = build_ride_map_payload_dict(
         Path(gpx_path),
-        title=title,
-        distance_mi=distance_mi,
-        elevation_ft=elevation_ft,
+        title=eff_title,
+        distance_mi=eff_mi,
+        elevation_ft=eff_ft,
         tolerance_m=tolerance_m,
-        max_url_chars=8000,
+        max_url_chars=250_000,
+        proj_dir=proj_dir,
+        include_video_sync=True,
     )
     if not payload:
         return None
@@ -267,11 +636,12 @@ def build_project_ride_map_url(
     if gpx_path is None:
         return None
 
+    eff_title, eff_mi, eff_ft = _resolve_project_title_and_stats(proj_dir, title, distance_mi, elevation_ft)
     payload = build_ride_map_payload_dict(
         Path(gpx_path),
-        title=title,
-        distance_mi=distance_mi,
-        elevation_ft=elevation_ft,
+        title=eff_title,
+        distance_mi=eff_mi,
+        elevation_ft=eff_ft,
         max_url_chars=max_url_chars,
     )
     if not payload:
@@ -291,8 +661,6 @@ _RIDE_MAP_LINE_LABELS: dict[str, str] = {
 
 def _compact_separator_bars_if_near_yt_limit(text: str, max_utf8_bytes: int = 4840) -> str:
     """Replace 60-byte UTF-8 `━━━━━━━━━━━━━━━━━━━━` bars with `───` before YouTube's 5,000-byte ceiling is reached."""
-    import re
-
     if len(text.encode("utf-8")) <= max_utf8_bytes:
         return text
     compacted = re.sub(r"[━─—]{5,}", "───", text)
@@ -303,11 +671,8 @@ def _compact_separator_bars_if_near_yt_limit(text: str, max_utf8_bytes: int = 48
 
 def inject_ride_map_into_description(desc: str, map_url: str, lang: str = "en") -> str:
     """Idempotently inserts or refreshes the self-hosted `#<slug>` GPS & Street View Map line inside a YouTube description."""
-    import re
-
     if not map_url:
         return desc
-    # Also replace any legacy Russian state flag emoji with neutral globe per studio policy
     base_desc = (desc or "").replace("🇷🇺", "🌐")
     url_pat = re.compile(r"https://akomlik\.github\.io/antigravity-video-studio/ride-map/#[A-Za-z0-9_,.-]+")
     if url_pat.search(base_desc):
@@ -317,13 +682,11 @@ def inject_ride_map_into_description(desc: str, map_url: str, lang: str = "en") 
     new_line = f"{label} {map_url}"
     lines = base_desc.splitlines()
 
-    # 1. Preferred slot: immediately above `🧡 Strava`
     for idx, ln in enumerate(lines):
         if "strava.com/activities/" in ln or ln.strip().startswith("🧡"):
             lines.insert(idx, new_line)
             return _compact_separator_bars_if_near_yt_limit("\n".join(lines))
 
-    # 2. Next best: inside `📊` Ride & Trip Notes block (before blank separator / chapters)
     for idx, ln in enumerate(lines):
         if ln.strip().startswith("📊"):
             ins = idx + 1
@@ -332,7 +695,6 @@ def inject_ride_map_into_description(desc: str, map_url: str, lang: str = "en") 
             lines.insert(ins, new_line)
             return _compact_separator_bars_if_near_yt_limit("\n".join(lines))
 
-    # 3. Fallback: before `⏱️` chapters or trailing `#` hashtags
     for idx, ln in enumerate(lines):
         if ln.strip().startswith(("⏱️", "━")) and idx > 0:
             lines.insert(idx, f"{new_line}\n")
@@ -352,14 +714,18 @@ def render_standalone_ride_map_html(
 ) -> Path | None:
     """Render a self-contained local preview HTML of `docs/ride-map/index.html` pre-seeded with the ride's payload."""
     raw_dir = resolve_project_raw_media_dir(proj_dir)
-    cands = sorted(raw_dir.glob("*.gpx")) if raw_dir.exists() else []
+    cands = sorted(list(raw_dir.glob("*.gpx")) + list(raw_dir.glob("*.GPX"))) if (raw_dir and raw_dir.exists()) else []
     if not cands:
         return None
+    eff_title, eff_mi, eff_ft = _resolve_project_title_and_stats(proj_dir, title, distance_mi, elevation_ft)
     payload = build_ride_map_payload_dict(
         cands[0],
-        title=title,
-        distance_mi=distance_mi,
-        elevation_ft=elevation_ft,
+        title=eff_title,
+        distance_mi=eff_mi,
+        elevation_ft=eff_ft,
+        max_url_chars=250_000,
+        proj_dir=proj_dir,
+        include_video_sync=True,
     )
     if not payload:
         return None
@@ -370,3 +736,29 @@ def render_standalone_ride_map_html(
     out_html.parent.mkdir(parents=True, exist_ok=True)
     out_html.write_text(html, encoding="utf-8")
     return out_html
+
+
+def backfill_existing_ride_map_routes(
+    catalog_root: Path | None = None,
+    routes_dir: Path = RIDE_MAP_ROUTES_DIR,
+) -> list[str]:
+    """Re-export all existing `docs/ride-map/routes/<slug>.json` files with `yt`, `k`, and `c` video-sync metadata."""
+    cat_root = (catalog_root or (get_studio_root() / "04_Project_Catalog")).resolve()
+    updated: list[str] = []
+    if not routes_dir.exists():
+        return updated
+    slug_to_proj: dict[str, Path] = {}
+    for year_d in sorted(cat_root.iterdir()):
+        if not year_d.is_dir():
+            continue
+        for p_dir in sorted(year_d.iterdir()):
+            if p_dir.is_dir():
+                slug_to_proj[p_dir.name.replace(",", "_")] = p_dir
+
+    for r_file in sorted(routes_dir.glob("*.json")):
+        proj_p = slug_to_proj.get(r_file.stem)
+        if proj_p is not None:
+            res = export_project_ride_map_route_json(proj_p, routes_dir=routes_dir)
+            if res is not None:
+                updated.append(res[0])
+    return updated

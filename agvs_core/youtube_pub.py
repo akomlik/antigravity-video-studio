@@ -2638,6 +2638,11 @@ def upload_option_b_multilingual(
     meta["published_video_id"] = en_id
     meta["edition_urls"] = edition_urls
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        from agvs_core.ride_map import export_project_ride_map_route_json
+        export_project_ride_map_route_json(meta_path.parent, title=str(meta.get("title") or ""))
+    except Exception:
+        pass
     output_facebook_promo_after_publish(meta_path, en_url, edition_urls, sync_strava=sync_strava)
     try:
         from agvs_core.export_cleanup import cleanup_verified_project_exports
@@ -3178,6 +3183,11 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         )
         print(f"📅 Queued {vid_id} in project-wide FIFO #{q_entry.get('fifo_seq')} [{q_entry.get('priority')}]: {q_entry['publish_after_local']} ({q_entry['publish_after_utc']})")
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        from agvs_core.ride_map import export_project_ride_map_route_json
+        export_project_ride_map_route_json(meta_path.parent, title=str(meta.get("title") or ""))
+    except Exception:
+        pass
     register_in_archive_index(meta, yt_url)
     output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
     try:

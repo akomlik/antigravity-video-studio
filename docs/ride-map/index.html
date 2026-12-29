@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AGVS Interactive Ride & Street View Map</title>
+<title>AGVS Interactive Ride &amp; Street View Map</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
 <style>
   :root {
@@ -14,6 +14,7 @@
     --sand: #D8CFC0;
     --crimson: #B83A2A;
     --forest: #2D6A4F;
+    --gold: #FFB703;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -29,8 +30,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 10px 16px;
+    gap: 10px;
+    padding: 9px 14px;
     background: var(--parchment-card);
     border-bottom: 2px solid var(--sand);
     flex-wrap: wrap;
@@ -48,7 +49,7 @@
     white-space: nowrap;
   }
   h1 {
-    font-size: 16px;
+    font-size: 15.5px;
     font-weight: 700;
     white-space: nowrap;
     overflow: hidden;
@@ -57,15 +58,15 @@
   .stats-row {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
   .stat-pill {
     background: var(--parchment);
     border: 1px solid var(--sand);
     border-radius: 7px;
-    padding: 4px 10px;
-    font-size: 12.5px;
+    padding: 4px 9px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--espresso);
   }
@@ -87,6 +88,22 @@
     color: var(--parchment-card);
     border-color: var(--espresso);
   }
+  button.watch-btn {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    background: var(--forest);
+    color: #fff;
+    border: none;
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.16);
+  }
+  button.watch-btn:hover { filter: brightness(1.08); }
+  button.watch-btn.open { background: var(--espresso); }
   a.sv-btn {
     display: inline-flex;
     align-items: center;
@@ -101,12 +118,158 @@
     box-shadow: 0 1px 3px rgba(0,0,0,0.16);
   }
   a.sv-btn:hover { filter: brightness(1.08); }
+
+  #workspace {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    width: 100%;
+  }
+  #videoPane {
+    display: none;
+    flex: 0 0 43%;
+    max-width: 620px;
+    min-width: 320px;
+    min-height: 0;
+    background: var(--parchment-card);
+    border-right: 2px solid var(--sand);
+    flex-direction: column;
+  }
+  #videoPane.open { display: flex; }
+  .yt-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0e0d0c;
+    flex: 0 0 auto;
+  }
+  .yt-wrap iframe, #ytPlayerHost {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    display: block;
+  }
+  .video-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    background: var(--parchment);
+    border-bottom: 1px solid var(--sand);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--umber);
+    flex-wrap: wrap;
+  }
+  .video-toolbar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    color: var(--espresso);
+  }
+  .chapter-list {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px 8px;
+  }
+  .ch-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 12.5px;
+    border-bottom: 1px solid rgba(216, 207, 192, 0.45);
+    transition: background 0.12s ease;
+  }
+  .ch-row:hover { background: #EAE2D3; }
+  .ch-row.active {
+    background: rgba(184, 58, 42, 0.13);
+    font-weight: 700;
+  }
+  .ch-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--crimson);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 800;
+    flex: 0 0 auto;
+  }
+  .ch-tc {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--forest);
+    flex: 0 0 auto;
+  }
+  .ch-lbl {
+    flex: 1 1 auto;
+    color: var(--espresso);
+    line-height: 1.35;
+  }
+
+  #mapCol {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
   #map { flex: 1 1 0; width: 100%; min-height: 0; }
+
+  .chapter-bar {
+    display: none;
+    flex: 0 0 auto;
+    gap: 6px;
+    overflow-x: auto;
+    padding: 5px 12px;
+    background: var(--parchment-card);
+    border-top: 1px solid var(--sand);
+    white-space: nowrap;
+  }
+  .chapter-bar.visible { display: flex; }
+  .ch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--parchment);
+    border: 1px solid var(--sand);
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--espresso);
+    cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .ch-pill:hover { background: #EAE2D3; border-color: var(--umber); }
+  .ch-pill.active {
+    background: var(--crimson);
+    color: #fff;
+    border-color: var(--crimson);
+  }
+  .ch-pill .p-tc {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px;
+    opacity: 0.85;
+  }
+
   .hint-banner {
     flex: 0 0 auto;
     background: rgba(250, 247, 241, 0.95);
     border-top: 1px solid var(--sand);
-    padding: 5px 16px;
+    padding: 5px 14px;
     font-size: 12px;
     color: var(--umber);
     display: flex;
@@ -133,6 +296,7 @@
     font-weight: 600;
     color: var(--umber);
     margin-bottom: 3px;
+    gap: 8px;
   }
   canvas#elevCanvas {
     width: 100%;
@@ -141,20 +305,55 @@
     cursor: crosshair;
     display: block;
   }
+
+  .ch-pin-icon {
+    background: var(--parchment-card);
+    color: var(--crimson);
+    border: 2px solid var(--crimson);
+    border-radius: 999px;
+    font-weight: 800;
+    font-size: 11px;
+    line-height: 18px;
+    text-align: center;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.28);
+  }
   .sv-popup {
     font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", sans-serif;
     line-height: 1.45;
   }
-  .sv-popup a.pop-link {
+  .sv-popup .pop-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 7px;
+  }
+  .sv-popup a.pop-link, .sv-popup button.pop-btn {
     display: inline-block;
-    margin-top: 6px;
-    background: #B83A2A;
+    background: var(--crimson);
     color: #fff !important;
     text-decoration: none;
+    border: none;
+    cursor: pointer;
     font-weight: 700;
-    font-size: 12px;
-    padding: 5px 10px;
+    font-size: 11.5px;
+    padding: 5px 9px;
     border-radius: 6px;
+  }
+  .sv-popup a.pop-link.yt, .sv-popup button.pop-btn.yt {
+    background: var(--forest);
+  }
+
+  @media (max-width: 899px) {
+    #workspace { flex-direction: column; }
+    #videoPane {
+      flex: 0 0 auto;
+      max-width: none;
+      min-width: 0;
+      max-height: 46vh;
+      border-right: none;
+      border-bottom: 2px solid var(--sand);
+    }
+    .chapter-list { display: none; }
   }
 </style>
 </head>
@@ -162,11 +361,13 @@
   <header>
     <div class="brand">
       <span class="stamp">AGVS GPS</span>
-      <h1 id="rideTitle">Interactive Ride & Street View Map</h1>
+      <h1 id="rideTitle">Interactive Ride &amp; Street View Map</h1>
     </div>
     <div class="stats-row">
       <span class="stat-pill" id="statDist">--</span>
       <span class="stat-pill" id="statElev">--</span>
+      <button class="watch-btn" id="watchBtn" type="button">&#9654; Watch Video + Live Map</button>
+      <button class="btn" id="langEdBtn" type="button" style="display:none;">RU Video</button>
       <a class="sv-btn" id="topSvLink" href="#" target="_blank" rel="noopener">Open Google Street View at Cursor</a>
     </div>
     <div class="controls">
@@ -177,19 +378,33 @@
     </div>
   </header>
 
-  <div id="map"></div>
+  <div id="workspace">
+    <aside id="videoPane">
+      <div class="yt-wrap">
+        <div id="ytPlayerHost"></div>
+      </div>
+      <div class="video-toolbar">
+        <span id="liveSyncStatus">Synced: click map or chapter to seek video</span>
+        <label><input type="checkbox" id="followRiderChk" checked /> Auto-pan map with video</label>
+      </div>
+      <div class="chapter-list" id="chapterSidebarList"></div>
+    </aside>
 
-  <div class="hint-banner">
-    <span><strong>Tip for Google Street View followers:</strong> Click anywhere on the red GPS route (or scrub the elevation profile below) to jump straight into Google Street View facing the rider's exact compass heading.</span>
-    <span id="privacyNote">Start/finish privacy zone trimmed</span>
-  </div>
-
-  <div class="elev-panel">
-    <div class="elev-meta">
-      <span id="cursorReadout">Hover or click route / elevation chart to inspect</span>
-      <span id="rangeReadout"></span>
+    <div id="mapCol">
+      <div id="map"></div>
+      <div class="chapter-bar" id="chapterBar"></div>
+      <div class="hint-banner">
+        <span id="hintText"><strong>Tip for Google Street View &amp; video followers:</strong> Click anywhere on the red GPS route, numbered chapter pins, or elevation chart to jump into Google Street View (facing the rider's compass heading) or sync to that exact moment in the video.</span>
+        <span id="privacyNote">Start/finish privacy zone trimmed</span>
+      </div>
+      <div class="elev-panel">
+        <div class="elev-meta">
+          <span id="cursorReadout">Hover or click route / elevation chart to inspect</span>
+          <span id="rangeReadout"></span>
+        </div>
+        <canvas id="elevCanvas"></canvas>
+      </div>
     </div>
-    <canvas id="elevCanvas"></canvas>
   </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
@@ -205,17 +420,30 @@ function b64urlToBytes(str) {
   return out;
 }
 
-async function decodePayload() {
-  if (window.__AGVS_INLINE_PAYLOAD__) return window.__AGVS_INLINE_PAYLOAD__;
+function parseHashAndParams() {
   const params = new URLSearchParams(location.search || '');
-  const rawHash = (params.get('r') || (location.hash || '').replace(/^#/, '')).trim();
-  if (!rawHash) return null;
-  if (!rawHash.startsWith('v1.') && rawHash.length <= 120) {
-    const resp = await fetch(`./routes/${encodeURIComponent(rawHash)}.json`, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error(`Route '${rawHash}' not found (${resp.status})`);
+  const rawHashFull = (location.hash || '').replace(/^#/, '').trim();
+  const hashParts = rawHashFull.split('&');
+  const routeKey = (params.get('r') || hashParts[0] || '').trim();
+  let autoPlay = params.get('play') === '1';
+  let startSec = parseFloat(params.get('t') || '0') || 0;
+  for (let i = 1; i < hashParts.length; i++) {
+    const kv = hashParts[i].split('=');
+    if (kv[0] === 'play' && kv[1] === '1') autoPlay = true;
+    if (kv[0] === 't') startSec = parseFloat(kv[1] || '0') || 0;
+  }
+  return { routeKey, autoPlay, startSec };
+}
+
+async function decodePayload(routeKey) {
+  if (window.__AGVS_INLINE_PAYLOAD__) return window.__AGVS_INLINE_PAYLOAD__;
+  if (!routeKey) return null;
+  if (!routeKey.startsWith('v1.') && routeKey.length <= 120) {
+    const resp = await fetch(`./routes/${encodeURIComponent(routeKey)}.json`, { cache: 'no-cache' });
+    if (!resp.ok) throw new Error(`Route '${routeKey}' not found (${resp.status})`);
     return await resp.json();
   }
-  const token = rawHash.startsWith('v1.') ? rawHash.slice(3) : rawHash;
+  const token = routeKey.startsWith('v1.') ? routeKey.slice(3) : routeKey;
   const compressed = b64urlToBytes(token);
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
@@ -247,26 +475,49 @@ function streetViewUrl(lat, lon, heading) {
   return `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${lat.toFixed(6)},${lon.toFixed(6)}&heading=${Math.round(heading)}&pitch=0&fov=90`;
 }
 
+function youtubeWatchUrl(vid, sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}${s > 0 ? '&t=' + s + 's' : ''}`;
+}
+
+function fmtMmSs(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    const rm = m % 60;
+    return `${h}:${String(rm).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
 function compassLabel(deg) {
   const dirs = ['N','NE','E','SE','S','SW','W','NW'];
   return dirs[Math.round(deg / 45) % 8];
 }
 
 (async function init() {
+  const { routeKey, autoPlay, startSec } = parseHashAndParams();
   let data = null;
   try {
-    data = await decodePayload();
+    data = await decodePayload(routeKey);
   } catch (err) {
     document.getElementById('rideTitle').textContent = 'Invalid or missing route hash in URL';
     console.error(err);
     return;
   }
   if (!data || !Array.isArray(data.d) || data.d.length < 2) {
-    document.getElementById('rideTitle').textContent = 'AGVS Ride Map — Append #v1.<route> hash to view';
+    document.getElementById('rideTitle').textContent = 'AGVS Ride Map — Append #<project_slug> hash to view';
     return;
   }
 
-  // Unpack delta-encoded [dLat_e5, dLon_e5, dEle_dm]
   const pts = [];
   let la = 0, lo = 0, el = 0, cumM = 0;
   for (let i = 0; i < data.d.length; i++) {
@@ -285,6 +536,62 @@ function compassLabel(deg) {
     pts[i].heading = bearingDeg(pts[k].lat, pts[k].lon, pts[j].lat, pts[j].lon);
     const dm = pts[j].cumM - pts[k].cumM;
     pts[i].gradePct = dm > 8 ? ((pts[j].eleM - pts[k].eleM) / dm) * 100 : 0;
+  }
+
+  const keyframes = Array.isArray(data.k) && data.k.length >= 2 ? data.k : null;
+  const chapters = Array.isArray(data.c) ? data.c : [];
+  let activeVideoId = data.yt || null;
+  const altRuVideoId = data.yt_ru || null;
+  let usingRuEdition = false;
+  const isFileProtocol = location.protocol === 'file:';
+
+  function samplePointAtPos(pos) {
+    const clamped = Math.max(0, Math.min(pts.length - 1, pos));
+    const i0 = Math.floor(clamped);
+    const i1 = Math.min(pts.length - 1, i0 + 1);
+    const f = clamped - i0;
+    if (i0 === i1 || f < 1e-4) return { ...pts[i0], pos: clamped };
+    const p0 = pts[i0], p1 = pts[i1];
+    return {
+      pos: clamped,
+      lat: p0.lat + f * (p1.lat - p0.lat),
+      lon: p0.lon + f * (p1.lon - p0.lon),
+      eleM: p0.eleM + f * (p1.eleM - p0.eleM),
+      cumM: p0.cumM + f * (p1.cumM - p0.cumM),
+      heading: bearingDeg(p0.lat, p0.lon, p1.lat, p1.lon),
+      gradePct: p0.gradePct + f * (p1.gradePct - p0.gradePct),
+    };
+  }
+
+  function videoSecToPos(sec) {
+    if (!keyframes) return 0;
+    if (sec <= keyframes[0][0]) return keyframes[0][1];
+    if (sec >= keyframes[keyframes.length - 1][0]) return keyframes[keyframes.length - 1][1];
+    for (let i = 0; i < keyframes.length - 1; i++) {
+      const t0 = keyframes[i][0], p0 = keyframes[i][1];
+      const t1 = keyframes[i + 1][0], p1 = keyframes[i + 1][1];
+      if (sec >= t0 && sec <= t1) {
+        const dt = t1 - t0;
+        const f = dt > 1e-3 ? (sec - t0) / dt : 0;
+        return p0 + f * (p1 - p0);
+      }
+    }
+    return keyframes[keyframes.length - 1][1];
+  }
+
+  function posToVideoSec(pos) {
+    if (!keyframes) return null;
+    if (pos <= keyframes[0][1]) return keyframes[0][0];
+    for (let i = 0; i < keyframes.length - 1; i++) {
+      const t0 = keyframes[i][0], p0 = keyframes[i][1];
+      const t1 = keyframes[i + 1][0], p1 = keyframes[i + 1][1];
+      if (p1 >= p0 && pos >= p0 && pos <= p1) {
+        const dp = p1 - p0;
+        const f = dp > 1e-3 ? (pos - p0) / dp : 0;
+        return t0 + f * (t1 - t0);
+      }
+    }
+    return keyframes[keyframes.length - 1][0];
   }
 
   let imperial = true;
@@ -323,7 +630,6 @@ function compassLabel(deg) {
   const routeLine = L.polyline(latlngs, { color: '#B83A2A', weight: 5, opacity: 0.96 }).addTo(map);
   map.fitBounds(routeLine.getBounds(), { padding: [26, 26] });
 
-  // Start & Finish markers (privacy-trimmed boundaries)
   L.circleMarker([pts[0].lat, pts[0].lon], {
     radius: 7, color: '#fff', weight: 2.5, fillColor: '#2D6A4F', fillOpacity: 1
   }).addTo(map).bindTooltip('Trimmed Start (Privacy Zone Active)');
@@ -332,7 +638,6 @@ function compassLabel(deg) {
     radius: 7, color: '#fff', weight: 2.5, fillColor: '#231F1D', fillOpacity: 1
   }).addTo(map).bindTooltip('Trimmed Finish (Privacy Zone Active)');
 
-  // Directional arrows along track
   for (let idx = Math.floor(pts.length * 0.12); idx < pts.length - 4; idx += Math.max(6, Math.floor(pts.length / 8))) {
     const p = pts[idx];
     L.circleMarker([p.lat, p.lon], {
@@ -340,11 +645,72 @@ function compassLabel(deg) {
     }).addTo(map);
   }
 
+  let activePos = 0;
+  let activeVideoSec = 0;
+  let videoPaneOpen = false;
+  let ytPlayer = null;
+  let ytReady = false;
+  let syncTimer = null;
+
+  // Render numbered chapter pins along the GPS route (spacing adjacent markers >= 40m so rollout pins don't overlap)
+  const chapterBar = document.getElementById('chapterBar');
+  const chapterSidebar = document.getElementById('chapterSidebarList');
+  const chapterDomRows = [];
+  const chapterDomPills = [];
+
+  if (chapters.length > 0) {
+    chapterBar.classList.add('visible');
+    let lastPinPt = null;
+    chapters.forEach((ch, cIdx) => {
+      const chSec = Number(ch[0] || 0);
+      const chPos = Number(ch[1] != null ? ch[1] : videoSecToPos(chSec));
+      const chTitle = String(ch[2] || `Scene ${cIdx + 1}`);
+      const sp = samplePointAtPos(chPos);
+
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'ch-pill';
+      pill.innerHTML = `<span>${cIdx + 1}.</span> <span class="p-tc">${fmtMmSs(chSec)}</span> <span>${escapeHtml(chTitle.slice(0, 44))}${chTitle.length > 44 ? '…' : ''}</span>`;
+      pill.onclick = () => jumpToChapter(cIdx, true);
+      chapterBar.appendChild(pill);
+      chapterDomPills.push(pill);
+
+      const row = document.createElement('div');
+      row.className = 'ch-row';
+      row.innerHTML = `<span class="ch-num">${cIdx + 1}</span><span class="ch-tc">${fmtMmSs(chSec)}</span><span class="ch-lbl">${escapeHtml(chTitle)}</span>`;
+      row.onclick = () => jumpToChapter(cIdx, false);
+      chapterSidebar.appendChild(row);
+      chapterDomRows.push(row);
+
+      if (!lastPinPt || haversineM(lastPinPt.lat, lastPinPt.lon, sp.lat, sp.lon) >= 42) {
+        lastPinPt = sp;
+        const icon = L.divIcon({
+          className: 'ch-pin-icon',
+          html: String(cIdx + 1),
+          iconSize: [22, 22],
+          iconAnchor: [11, 11],
+        });
+        const m = L.marker([sp.lat, sp.lon], { icon, zIndexOffset: 250 }).addTo(map);
+        m.bindTooltip(`${cIdx + 1}. [${fmtMmSs(chSec)}] ${chTitle}`);
+        m.on('click', () => jumpToChapter(cIdx, true));
+      }
+    });
+  }
+
   const cursorMarker = L.circleMarker([pts[0].lat, pts[0].lon], {
-    radius: 8, color: '#231F1D', weight: 2.5, fillColor: '#FFB703', fillOpacity: 1
+    radius: 8.5, color: '#231F1D', weight: 2.5, fillColor: '#FFB703', fillOpacity: 1
   }).addTo(map);
 
-  let activeIdx = 0;
+  function highlightActiveChapter(sec) {
+    if (!chapters.length) return;
+    let activeC = 0;
+    for (let i = 0; i < chapters.length; i++) {
+      if (sec + 0.4 >= Number(chapters[i][0] || 0)) activeC = i;
+    }
+    chapterDomRows.forEach((el, idx) => el.classList.toggle('active', idx === activeC));
+    chapterDomPills.forEach((el, idx) => el.classList.toggle('active', idx === activeC));
+  }
+
   function updateHeaderStats() {
     if (imperial) {
       document.getElementById('statDist').textContent = `${totalMi.toFixed(2)} mi`;
@@ -358,30 +724,197 @@ function compassLabel(deg) {
     if (!totalFt) document.getElementById('statElev').style.display = 'none';
   }
 
-  function selectIdx(idx, openPopup) {
-    activeIdx = Math.max(0, Math.min(pts.length - 1, idx));
-    const p = pts[activeIdx];
-    cursorMarker.setLatLng([p.lat, p.lon]);
-    const sv = streetViewUrl(p.lat, p.lon, p.heading);
+  window.__agvsPlayAtSec = function(sec) {
+    if (!activeVideoId) return;
+    if (isFileProtocol) {
+      window.open(youtubeWatchUrl(activeVideoId, sec), '_blank', 'noopener');
+      return;
+    }
+    openVideoPane(sec, true);
+  };
+
+  function buildPopupHtml(sp, secOpt, chapterHeader) {
+    const sv = streetViewUrl(sp.lat, sp.lon, sp.heading);
+    const dStr = imperial ? `${(sp.cumM / 1609.344).toFixed(2)} mi` : `${(sp.cumM / 1000).toFixed(2)} km`;
+    const eStr = imperial ? `${Math.round(sp.eleM * 3.28084)} ft` : `${Math.round(sp.eleM)} m`;
+    const gStr = `${sp.gradePct >= 0 ? '+' : ''}${sp.gradePct.toFixed(1)}%`;
+    const hStr = `${Math.round(sp.heading)}° (${compassLabel(sp.heading)})`;
+    let html = `<div class="sv-popup">`;
+    if (chapterHeader) {
+      html += `<div style="font-weight:800;color:#B83A2A;margin-bottom:2px;">${escapeHtml(chapterHeader)}</div>`;
+    }
+    html += `<strong>${dStr} &middot; Elev ${eStr} (${gStr})</strong><br/>Riding Heading: ${hStr}`;
+    html += `<div class="pop-actions">`;
+    html += `<a class="pop-link" href="${sv}" target="_blank" rel="noopener">Open Google Street View &rarr;</a>`;
+    if (activeVideoId && secOpt != null) {
+      const tc = fmtMmSs(secOpt);
+      if (isFileProtocol) {
+        html += `<a class="pop-link yt" href="${youtubeWatchUrl(activeVideoId, secOpt)}" target="_blank" rel="noopener">&#9654; Watch on YouTube (${tc}) &rarr;</a>`;
+      } else {
+        html += `<button class="pop-btn yt" type="button" onclick="window.__agvsPlayAtSec(${Math.round(secOpt)})">&#9654; Watch Here (${tc})</button>`;
+      }
+    }
+    html += `</div></div>`;
+    return html;
+  }
+
+  function selectPos(pos, openPopup, explicitSec, chapterLabel) {
+    const sp = samplePointAtPos(pos);
+    activePos = sp.pos;
+    const estSec = explicitSec != null ? explicitSec : posToVideoSec(activePos);
+    if (estSec != null) {
+      activeVideoSec = estSec;
+      highlightActiveChapter(estSec);
+    }
+    cursorMarker.setLatLng([sp.lat, sp.lon]);
+    const sv = streetViewUrl(sp.lat, sp.lon, sp.heading);
     document.getElementById('topSvLink').href = sv;
-    const dStr = imperial ? `${(p.cumM / 1609.344).toFixed(2)} mi` : `${(p.cumM / 1000).toFixed(2)} km`;
-    const eStr = imperial ? `${Math.round(p.eleM * 3.28084)} ft` : `${Math.round(p.eleM)} m`;
-    const gStr = `${p.gradePct >= 0 ? '+' : ''}${p.gradePct.toFixed(1)}%`;
-    const hStr = `${Math.round(p.heading)}° (${compassLabel(p.heading)})`;
+
+    const dStr = imperial ? `${(sp.cumM / 1609.344).toFixed(2)} mi` : `${(sp.cumM / 1000).toFixed(2)} km`;
+    const eStr = imperial ? `${Math.round(sp.eleM * 3.28084)} ft` : `${Math.round(sp.eleM)} m`;
+    const gStr = `${sp.gradePct >= 0 ? '+' : ''}${sp.gradePct.toFixed(1)}%`;
+    const hStr = `${Math.round(sp.heading)}° (${compassLabel(sp.heading)})`;
+    const tcPart = (activeVideoId && estSec != null) ? ` · Video ${fmtMmSs(estSec)}` : '';
     document.getElementById('cursorReadout').textContent =
-      `Cursor: ${dStr} · Elev ${eStr} · Grade ${gStr} · Heading ${hStr}`;
+      `Cursor: ${dStr} · Elev ${eStr} · Grade ${gStr} · Heading ${hStr}${tcPart}`;
     drawElevation();
+
     if (openPopup) {
       L.popup()
-        .setLatLng([p.lat, p.lon])
-        .setContent(
-          `<div class="sv-popup"><strong>${dStr} · Elev ${eStr} (${gStr})</strong><br/>` +
-          `Riding Heading: ${hStr}<br/>` +
-          `<a class="pop-link" href="${sv}" target="_blank" rel="noopener">Open Google Street View Here &rarr;</a></div>`
-        )
+        .setLatLng([sp.lat, sp.lon])
+        .setContent(buildPopupHtml(sp, estSec, chapterLabel))
         .openOn(map);
     }
   }
+
+  function jumpToChapter(cIdx, showPopup) {
+    const ch = chapters[cIdx];
+    if (!ch) return;
+    const chSec = Number(ch[0] || 0);
+    const chPos = Number(ch[1] != null ? ch[1] : videoSecToPos(chSec));
+    const chTitle = `${cIdx + 1}. [${fmtMmSs(chSec)}] ${ch[2] || ''}`;
+    selectPos(chPos, showPopup && !videoPaneOpen, chSec, chTitle);
+    const sp = samplePointAtPos(chPos);
+    map.panTo([sp.lat, sp.lon], { animate: true });
+    if (videoPaneOpen && ytReady && ytPlayer && typeof ytPlayer.seekTo === 'function') {
+      ytPlayer.seekTo(chSec, true);
+      if (typeof ytPlayer.playVideo === 'function') ytPlayer.playVideo();
+    }
+  }
+
+  // YouTube IFrame API loader & real-time 200ms video -> map sync
+  const watchBtn = document.getElementById('watchBtn');
+  const langEdBtn = document.getElementById('langEdBtn');
+  const videoPane = document.getElementById('videoPane');
+
+  if (activeVideoId) {
+    watchBtn.style.display = 'inline-flex';
+    if (altRuVideoId) {
+      langEdBtn.style.display = 'inline-block';
+      langEdBtn.onclick = () => {
+        usingRuEdition = !usingRuEdition;
+        activeVideoId = usingRuEdition ? altRuVideoId : data.yt;
+        langEdBtn.textContent = usingRuEdition ? 'EN Video' : 'RU Video';
+        langEdBtn.classList.toggle('active', usingRuEdition);
+        if (ytReady && ytPlayer && typeof ytPlayer.loadVideoById === 'function') {
+          ytPlayer.loadVideoById({ videoId: activeVideoId, startSeconds: Math.floor(activeVideoSec || 0) });
+        }
+      };
+    }
+  }
+
+  function ensureYouTubeApiLoaded(cb) {
+    if (window.YT && window.YT.Player) { cb(); return; }
+    const prev = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = function() {
+      if (typeof prev === 'function') prev();
+      cb();
+    };
+    if (!document.getElementById('agvsYtApiScript')) {
+      const s = document.createElement('script');
+      s.id = 'agvsYtApiScript';
+      s.src = 'https://www.youtube.com/iframe_api';
+      document.head.appendChild(s);
+    }
+  }
+
+  function startSyncLoop() {
+    if (syncTimer) return;
+    syncTimer = setInterval(() => {
+      if (!videoPaneOpen || !ytReady || !ytPlayer || typeof ytPlayer.getPlayerState !== 'function') return;
+      const st = ytPlayer.getPlayerState();
+      if (st !== 1 && st !== 2 && st !== 3) return;
+      const curSec = Number(ytPlayer.getCurrentTime() || 0);
+      if (!Number.isFinite(curSec)) return;
+      if (Math.abs(curSec - activeVideoSec) < 0.15 && st !== 1) return;
+      const pos = videoSecToPos(curSec);
+      selectPos(pos, false, curSec, null);
+      document.getElementById('liveSyncStatus').textContent = `Live GPS @ ${fmtMmSs(curSec)}`;
+      if (st === 1 && document.getElementById('followRiderChk').checked) {
+        const sp = samplePointAtPos(pos);
+        const padded = map.getBounds().pad(-0.18);
+        if (!padded.contains([sp.lat, sp.lon])) {
+          map.panTo([sp.lat, sp.lon], { animate: true });
+        }
+      }
+    }, 220);
+  }
+
+  function openVideoPane(seekSec, autoStart) {
+    if (!activeVideoId) return;
+    if (isFileProtocol) {
+      window.open(youtubeWatchUrl(activeVideoId, seekSec), '_blank', 'noopener');
+      return;
+    }
+    videoPaneOpen = true;
+    videoPane.classList.add('open');
+    watchBtn.classList.add('open');
+    watchBtn.innerHTML = '&#10005; Hide Video';
+    setTimeout(() => map.invalidateSize(), 60);
+
+    const targetStart = Math.max(0, Math.floor(seekSec != null ? seekSec : (activeVideoSec || 0)));
+    ensureYouTubeApiLoaded(() => {
+      if (!ytPlayer) {
+        ytPlayer = new window.YT.Player('ytPlayerHost', {
+          videoId: activeVideoId,
+          playerVars: {
+            autoplay: autoStart ? 1 : 0,
+            start: targetStart,
+            rel: 0,
+            modestbranding: 1,
+            playsinline: 1,
+          },
+          events: {
+            onReady: () => {
+              ytReady = true;
+              if (targetStart > 0) ytPlayer.seekTo(targetStart, true);
+              if (autoStart) ytPlayer.playVideo();
+              startSyncLoop();
+            }
+          }
+        });
+      } else if (ytReady) {
+        if (seekSec != null) ytPlayer.seekTo(targetStart, true);
+        if (autoStart && typeof ytPlayer.playVideo === 'function') ytPlayer.playVideo();
+      }
+    });
+  }
+
+  function closeVideoPane() {
+    videoPaneOpen = false;
+    videoPane.classList.remove('open');
+    watchBtn.classList.remove('open');
+    watchBtn.innerHTML = '&#9654; Watch Video + Live Map';
+    if (ytReady && ytPlayer && typeof ytPlayer.pauseVideo === 'function') {
+      ytPlayer.pauseVideo();
+    }
+    setTimeout(() => map.invalidateSize(), 60);
+  }
+
+  watchBtn.onclick = () => {
+    if (videoPaneOpen) closeVideoPane();
+    else openVideoPane(activeVideoSec, true);
+  };
 
   map.on('click', function(ev) {
     let bestI = 0, bestD = Infinity;
@@ -389,7 +922,13 @@ function compassLabel(deg) {
       const d = haversineM(ev.latlng.lat, ev.latlng.lng, pts[i].lat, pts[i].lon);
       if (d < bestD) { bestD = d; bestI = i; }
     }
-    if (bestD < 1200) selectIdx(bestI, true);
+    if (bestD < 1200) {
+      const estSec = posToVideoSec(bestI);
+      selectPos(bestI, !videoPaneOpen, estSec, null);
+      if (videoPaneOpen && estSec != null && ytReady && ytPlayer && typeof ytPlayer.seekTo === 'function') {
+        ytPlayer.seekTo(estSec, true);
+      }
+    }
   });
 
   const canvas = document.getElementById('elevCanvas');
@@ -415,25 +954,39 @@ function compassLabel(deg) {
 
     const padL = 6, padR = 6, padT = 8, padB = 10;
     const plotW = W - padL - padR, plotH = H - padT - padB;
-    const xOf = p => padL + (p.cumM / totM) * plotW;
-    const yOf = p => padT + plotH - ((p.eleM - minE) / spanE) * plotH;
+    const xOfCumM = cm => padL + (cm / totM) * plotW;
+    const yOfEleM = em => padT + plotH - ((em - minE) / spanE) * plotH;
 
     ctx.beginPath();
-    ctx.moveTo(xOf(pts[0]), padT + plotH);
-    for (const p of pts) ctx.lineTo(xOf(p), yOf(p));
-    ctx.lineTo(xOf(pts[pts.length - 1]), padT + plotH);
+    ctx.moveTo(xOfCumM(pts[0].cumM), padT + plotH);
+    for (const p of pts) ctx.lineTo(xOfCumM(p.cumM), yOfEleM(p.eleM));
+    ctx.lineTo(xOfCumM(pts[pts.length - 1].cumM), padT + plotH);
     ctx.closePath();
     ctx.fillStyle = 'rgba(184, 58, 42, 0.18)';
     ctx.fill();
 
     ctx.beginPath();
-    pts.forEach((p, idx) => idx === 0 ? ctx.moveTo(xOf(p), yOf(p)) : ctx.lineTo(xOf(p), yOf(p)));
+    pts.forEach((p, idx) => idx === 0 ? ctx.moveTo(xOfCumM(p.cumM), yOfEleM(p.eleM)) : ctx.lineTo(xOfCumM(p.cumM), yOfEleM(p.eleM)));
     ctx.strokeStyle = '#B83A2A';
     ctx.lineWidth = 2.2;
     ctx.stroke();
 
-    const ap = pts[activeIdx];
-    const ax = xOf(ap), ay = yOf(ap);
+    // Subtle chapter tick marks along elevation profile top
+    if (chapters.length > 0) {
+      ctx.strokeStyle = 'rgba(45, 106, 79, 0.45)';
+      ctx.lineWidth = 1;
+      for (const ch of chapters) {
+        const sp = samplePointAtPos(Number(ch[1] != null ? ch[1] : 0));
+        const cx = xOfCumM(sp.cumM);
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, padT + 7);
+        ctx.stroke();
+      }
+    }
+
+    const ap = samplePointAtPos(activePos);
+    const ax = xOfCumM(ap.cumM), ay = yOfEleM(ap.eleM);
     ctx.beginPath();
     ctx.moveTo(ax, padT);
     ctx.lineTo(ax, padT + plotH);
@@ -450,7 +1003,7 @@ function compassLabel(deg) {
     ctx.stroke();
   }
 
-  function scrubCanvas(clientX, openPop) {
+  function scrubCanvas(clientX, isClick) {
     const rect = canvas.getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
     const targetM = frac * pts[pts.length - 1].cumM;
@@ -459,7 +1012,11 @@ function compassLabel(deg) {
       const df = Math.abs(pts[i].cumM - targetM);
       if (df < bestDiff) { bestDiff = df; bestI = i; }
     }
-    selectIdx(bestI, openPop);
+    const estSec = posToVideoSec(bestI);
+    selectPos(bestI, isClick && !videoPaneOpen, estSec, null);
+    if (isClick && videoPaneOpen && estSec != null && ytReady && ytPlayer && typeof ytPlayer.seekTo === 'function') {
+      ytPlayer.seekTo(estSec, true);
+    }
   }
   canvas.addEventListener('mousemove', e => scrubCanvas(e.clientX, false));
   canvas.addEventListener('click', e => scrubCanvas(e.clientX, true));
@@ -468,11 +1025,18 @@ function compassLabel(deg) {
   document.getElementById('unitBtn').onclick = () => {
     imperial = !imperial;
     updateHeaderStats();
-    selectIdx(activeIdx, false);
+    selectPos(activePos, false, activeVideoSec, null);
   };
 
   updateHeaderStats();
-  selectIdx(0, false);
+  if (startSec > 0 && keyframes) {
+    selectPos(videoSecToPos(startSec), false, startSec, null);
+  } else {
+    selectPos(0, false, 0, null);
+  }
+  if (autoPlay && activeVideoId && !isFileProtocol) {
+    openVideoPane(startSec, true);
+  }
 })();
 </script>
 </body>
