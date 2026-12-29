@@ -4638,6 +4638,14 @@ def detect_foreign_a1_speech_segments(
     boosted_cut_nums = [cw["cut_num"] for cw in cut_windows if cw["is_a1_active"] and cw["is_boosted"]]
     closing_boosted_set = set(boosted_cut_nums[-2:]) if boosted_cut_nums else set()
 
+    declared_native_spans: list[tuple[float, float]] = []
+    for ls in live_subtitles or []:
+        if isinstance(ls, dict) and (_normalize_lang_code(ls.get("spoken_lang")) == ed):
+            ls0 = float(ls.get("start_s", 0.0))
+            ls1 = float(ls.get("end_s", ls0 + float(ls.get("dur_s", 0.0))))
+            if ls1 > ls0 and (ed == "ru" or (ls1 - ls0) <= 17.0):
+                declared_native_spans.append((ls0, ls1))
+
     raw_foreign: list[dict[str, Any]] = []
 
     def _add_candidate(
@@ -4658,6 +4666,13 @@ def detect_foreign_a1_speech_segments(
             return
         if (tl_ed - tl_st) < 0.55:
             return
+        # Never override human-verified native-language `live_subtitles` spans (`spoken_lang == ed`)
+        # with Whisper `-l auto` third-language hallucinations ("Ja. Ja.", "Gracias.") or Latin gibberish over RU speech.
+        if not (tr_en or tr_ru) and (s_lang not in ("en", "ru") or ed == "ru"):
+            span_len = max(0.01, float(tl_ed) - float(tl_st))
+            for ns0, ns1 in declared_native_spans:
+                if (min(float(tl_ed), ns1) - max(float(tl_st), ns0)) >= 0.4 * span_len:
+                    return
         clean_sp = sanitize_whisper_spoken_text(spoken_text, spoken_lang=s_lang)
         if not clean_sp:
             return
@@ -4947,18 +4962,34 @@ def ensure_foreign_speech_v3_cards(
     so foreign utterances (e.g. Nina's Russian window greeting @ 362s) always render a 2-line bilingual V3 card!
     """
     ed = _normalize_lang_code(edition) or "en"
+    declared_native_spans_top: list[tuple[float, float]] = []
+    for ls in live_subtitles or []:
+        if isinstance(ls, dict) and (_normalize_lang_code(ls.get("spoken_lang")) == ed):
+            ls0 = float(ls.get("start_s", 0.0))
+            ls1 = float(ls.get("end_s", ls0 + float(ls.get("dur_s", 0.0))))
+            if ls1 > ls0:
+                declared_native_spans_top.append((ls0, ls1))
+
     updated_overlays: list[dict[str, Any]] = []
     for ov in overlays_spec or []:
         ov_copy = dict(ov)
         if ov_copy.get("kind") == "translation_subtitle" and ov_copy.get("spoken"):
             sp_raw = str(ov_copy.get("spoken") or "")
-            if str(ov_copy.get("file") or "").startswith("sub_auto_") and _is_whisper_hallucination(sp_raw):
+            ov_fn = str(ov_copy.get("file") or "")
+            is_auto_card = ov_fn.startswith(("sub_auto_", "sub_qa_bilingual_"))
+            if is_auto_card:
+                ov_s0 = float(ov_copy.get("start_s", 0.0))
+                ov_dur = max(0.01, float(ov_copy.get("dur_s", 0.0)))
+                ov_s1 = ov_s0 + ov_dur
+                if any((min(ov_s1, ns1) - max(ov_s0, ns0)) >= 0.4 * ov_dur for ns0, ns1 in declared_native_spans_top):
+                    continue
+            if is_auto_card and _is_whisper_hallucination(sp_raw):
                 continue
             sp_lang_hint = str(
                 ov_copy.get("spoken_lang") or ("ru" if re.search(r"[\u0400-\u04FF]", sp_raw) else "en")
             )
             ov_copy["spoken"] = sanitize_whisper_spoken_text(sp_raw, spoken_lang=sp_lang_hint)
-            if str(ov_copy.get("file") or "").startswith("sub_auto_") and _is_whisper_hallucination(ov_copy["spoken"]):
+            if is_auto_card and _is_whisper_hallucination(ov_copy["spoken"]):
                 continue
         updated_overlays.append(ov_copy)
 

@@ -2120,6 +2120,18 @@ def run_deterministic_qa_audit(
                 continue
             tl_s0 = round(c_start + (ov_s0 - eff_in), 2)
             tl_s1 = round(c_start + (ov_s1 - eff_in), 2)
+            # Never flag Whisper `-l auto` third-language hallucinations ("de", "nl", "es") or Latin gibberish
+            # inside human-verified Russian `live_subtitles` spans (`spoken_lang == "ru"`), while still catching
+            # Cyrillic Russian utterances inside blanket English `live_subtitles` spans.
+            in_verified_native_span = (s_lang not in ("en", "ru") or ed == "ru") and any(
+                isinstance(lsub, dict)
+                and str(lsub.get("spoken_lang") or "").strip().lower() == ed
+                and (min(tl_s1, float(lsub.get("end_s", 0.0))) - max(tl_s0, float(lsub.get("start_s", 0.0))))
+                >= 0.4 * max(0.01, tl_s1 - tl_s0)
+                for lsub in (spec.get("live_subtitles") or [])
+            )
+            if in_verified_native_span:
+                continue
             covered = any(
                 min(tl_s1, v1) - max(tl_s0, v0) >= 0.5 * (tl_s1 - tl_s0)
                 for v0, v1 in active_foreign_v3_spans
