@@ -125,3 +125,42 @@ def test_mobile_safe_youtube_and_strava_title_length_ceilings() -> None:
     curated_yt = "New Bike Camera Cockpit & GPS Remote | Palm Springs"
     assert compact_mobile_video_title(curated_yt) == curated_yt
     assert clean_strava_title_from_video_title(curated_yt) == "New Bike Camera Cockpit & GPS Remote"
+
+
+def test_ru_primary_upload_auto_selects_ru_mp4_and_blocks_english_audio_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Regression test for Dec 27 `HgIScipWBeI` wrong-audio upload:
+    When `default_audio_language == 'ru'`, `resolve_edition_matched_video_path` must switch
+    `<proj>.mp4` (English VO remux) to `<proj>_RU.mp4` (Russian VO remux), and
+    `assert_mp4_audio_matches_declared_language` must hard-block an `'eng'` audio stream on `'ru'`.
+    """
+    import agvs_core.youtube_pub as yp
+
+    proj_dir = tmp_path / "04_Project_Catalog" / "2026" / "2026-12-27_CV_Link_w_Nina"
+    proj_dir.mkdir(parents=True)
+    exports_year = tmp_path / "Exports" / "2026"
+    exports_year.mkdir(parents=True)
+    monkeypatch.setattr(yp, "get_exports_dir", lambda: tmp_path / "Exports")
+
+    en_mp4 = exports_year / "2026-12-27_CV_Link_w_Nina.mp4"
+    ru_mp4 = exports_year / "2026-12-27_CV_Link_w_Nina_RU.mp4"
+    en_mp4.write_bytes(b"fake_en" * 300)
+    ru_mp4.write_bytes(b"fake_ru" * 300)
+
+    meta_path = proj_dir / "youtube_metadata.json"
+    meta = {
+        "video_file": "2026-12-27_CV_Link_w_Nina.mp4",
+        "default_language": "ru",
+        "default_audio_language": "ru",
+    }
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    resolved = yp.resolve_edition_matched_video_path(meta_path, meta)
+    assert resolved == ru_mp4
+
+    monkeypatch.setattr(yp, "probe_mp4_audio_stream_language", lambda p: "eng" if p == en_mp4 else "rus")
+    yp.assert_mp4_audio_matches_declared_language(ru_mp4, "ru")
+    with pytest.raises(ValueError, match="Audio language mismatch blocked before upload"):
+        yp.assert_mp4_audio_matches_declared_language(en_mp4, "ru")

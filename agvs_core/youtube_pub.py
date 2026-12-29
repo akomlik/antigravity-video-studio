@@ -1659,11 +1659,29 @@ def generate_project_youtube_metadata(
     m_date = re.search(r"(\d{4}-\d{2}-\d{2})", project_name)
     recording_date_iso = f"{m_date.group(1)}T00:00:00.000Z" if m_date else None
 
+    m_sb_lang = re.search(r'primary_audio_language:\s*["\']?([A-Za-z]{2,3})["\']?', storyboard_text, re.IGNORECASE)
+    declared_audio_lang = (
+        m_sb_lang.group(1).strip().lower()
+        if m_sb_lang
+        else str(spec_data.get("primary_language") or "en").strip().lower()
+    )
+    eff_video_filename = mp4_path.name
+    eff_thumb_filename = thumb_path.name if thumb_ok else None
+    if declared_audio_lang == "ru":
+        base_stem_gen = re.sub(r"_(RU|UA|ES)$", "", mp4_path.stem, flags=re.IGNORECASE)
+        ru_sib_gen = mp4_path.with_name(f"{base_stem_gen}_RU{mp4_path.suffix}")
+        if ru_sib_gen.exists() or not mp4_path.stem.upper().endswith("_RU"):
+            eff_video_filename = f"{base_stem_gen}_RU{mp4_path.suffix}"
+        if thumb_ru_path.exists():
+            eff_thumb_filename = thumb_ru_path.name
+
     metadata: dict[str, Any] = {
         "project_name": project_name,
         "recording_date": recording_date_iso,
-        "video_file": mp4_path.name,
-        "thumbnail_file": thumb_path.name if thumb_ok else None,
+        "video_file": eff_video_filename,
+        "thumbnail_file": eff_thumb_filename,
+        "default_language": declared_audio_lang,
+        "default_audio_language": declared_audio_lang,
         "thumbnail_timestamp_sec": thumb_sec,
         "title": title_primary,
         "title_ua": localizations.get("ua", {}).get("title"),
@@ -2316,6 +2334,7 @@ def upload_raw_video(
         {"title": title, "description": description, "tags": tags, "localizations": localizations},
         context=f"upload_raw_video:{video_path.name}",
     )
+    assert_mp4_audio_matches_declared_language(Path(video_path), default_lang)
     if thumbnail_path and Path(thumbnail_path).exists() and not skip_thumbnail_qa:
         from agvs_core.qa_critic import assert_thumbnail_passes_qa
 
@@ -2430,6 +2449,74 @@ def post_pinned_language_comment(youtube: Any, video_id: str, edition_urls: dict
         pass
 
 
+_EXPECTED_ISO639_2_BY_LANG: dict[str, frozenset[str]] = {
+    "en": frozenset({"eng", "en"}),
+    "ru": frozenset({"rus", "ru"}),
+    "ua": frozenset({"ukr", "uk", "ua"}),
+    "uk": frozenset({"ukr", "uk", "ua"}),
+    "es": frozenset({"spa", "es"}),
+}
+_EDITION_SUFFIX_BY_LANG: dict[str, str] = {
+    "ru": "_RU",
+    "ua": "_UA",
+    "uk": "_UA",
+    "es": "_ES",
+}
+
+
+def probe_mp4_audio_stream_language(video_path: Path) -> str | None:
+    """Return lowercase `a:0` container `tags.language` (`'eng'`, `'rus'`, etc.) when present, else None."""
+    if not video_path.exists() or video_path.stat().st_size < 1024:
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream_tags=language",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            streams = parsed.get("streams") or []
+            if streams:
+                lang = str(((streams[0].get("tags") or {}).get("language")) or "").strip().lower()
+                if lang and lang not in {"und", "unknown"}:
+                    return lang
+    except Exception:
+        pass
+    return None
+
+
+def assert_mp4_audio_matches_declared_language(video_path: Path, expected_lang: str) -> None:
+    """
+    Hard pre-upload guardrail preventing an English-remuxed `<project>.mp4` (`a:0 language=eng`)
+    from ever being uploaded under `defaultAudioLanguage='ru'` (or vice versa).
+    """
+    norm_exp = (expected_lang or "en").strip().lower().split("-")[0]
+    allowed = _EXPECTED_ISO639_2_BY_LANG.get(norm_exp)
+    if not allowed:
+        return
+    actual = probe_mp4_audio_stream_language(video_path)
+    if actual and actual not in allowed:
+        raise ValueError(
+            f"Audio language mismatch blocked before upload: '{video_path.name}' has stream a:0 "
+            f"language='{actual}', which conflicts with declared upload language '{expected_lang}' "
+            f"(expected one of {sorted(allowed)}). Use the matching localized edition file!"
+        )
+
+
 def _resolve_video_path(meta_path: Path, video_file: str) -> Path:
     p = Path(video_file)
     if p.is_absolute():
@@ -2441,6 +2528,33 @@ def _resolve_video_path(meta_path: Path, video_file: str) -> Path:
     if exports_cand.exists():
         return exports_cand
     return cand
+
+
+def resolve_edition_matched_video_path(meta_path: Path, meta: dict[str, Any]) -> Path:
+    """
+    Resolve `meta['video_file']` for single-edition uploads, automatically upgrading `<project>.mp4`
+    (which `universal_4k_remux` stamps with English VO) to `<project>_RU.mp4` (`_ES.mp4`, `_UA.mp4`)
+    whenever `default_audio_language` / `default_language` / `primary_language` is non-English.
+    """
+    raw_p = _resolve_video_path(meta_path, str(meta["video_file"]))
+    declared = (
+        str(meta.get("default_audio_language") or meta.get("default_language") or meta.get("primary_language") or "en")
+        .strip()
+        .lower()
+        .split("-")[0]
+    )
+    suffix = _EDITION_SUFFIX_BY_LANG.get(declared)
+    if suffix and not raw_p.stem.upper().endswith(suffix):
+        base_stem = re.sub(r"_(RU|UA|ES)$", "", raw_p.stem, flags=re.IGNORECASE)
+        loc_cand = raw_p.with_name(f"{base_stem}{suffix}{raw_p.suffix}")
+        if loc_cand.exists():
+            print(
+                f"  [Audio-Edition Guard] Switched upload source from '{raw_p.name}' to '{loc_cand.name}' "
+                f"to match declared audio language '{declared}'.",
+                flush=True,
+            )
+            return loc_cand
+    return raw_p
 
 
 def upload_option_b_multilingual(
@@ -3139,10 +3253,16 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         output_facebook_promo_after_publish(meta_path, yt_url, meta.get("edition_urls"), sync_strava=args.sync_strava)
         return 0
 
-    single_mp4 = _resolve_video_path(meta_path, meta["video_file"])
+    single_mp4 = resolve_edition_matched_video_path(meta_path, meta)
     single_thumb = Path(meta["thumbnail_file"]) if meta.get("thumbnail_file") else None
     if single_thumb and not single_thumb.is_absolute():
         single_thumb = meta_path.parent / single_thumb
+    eff_default_lang = (
+        meta.get("default_audio_language")
+        or meta.get("default_language")
+        or meta.get("primary_language")
+        or "en"
+    )
 
     vid_id, yt_url = upload_raw_video(
         get_youtube_service(),
@@ -3150,7 +3270,7 @@ def upload_cli_main(argv: list[str] | None = None) -> int:
         title=meta["title"],
         description=meta["description"],
         privacy=eff_privacy,
-        default_lang=meta.get("default_language") or meta.get("primary_language") or "en",
+        default_lang=eff_default_lang,
         tags=meta.get("tags", []),
         category_id=meta.get("category_id", "17"),
         thumbnail_path=single_thumb,
