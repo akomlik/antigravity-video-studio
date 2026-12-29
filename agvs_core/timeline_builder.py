@@ -4195,7 +4195,7 @@ def resolve_effective_edition_visual_mode(proj_dir: Path, spec: dict[str, Any]) 
         raw_mode = "localized_4k_render"
     prim_lang = str(spec.get("primary_language") or "en").strip().lower()
     if spec.get("force_ru_4k") or prim_lang == "ru":
-        return raw_mode
+        return "localized_4k_render" if raw_mode == "universal_4k_remux" else raw_mode
 
     pub_mode, _, _ = _resolve_publishing_and_flickr_policy(proj_dir, spec)
     yt_editions = [str(x).strip().lower() for x in (spec.get("youtube_editions") or [])]
@@ -4253,9 +4253,11 @@ def build_edition_export_plan(
     is_portrait = int(seq_size[0]) < int(seq_size[1])
 
     norm_avail = [l.lower() for l in available_audio_langs]
-    filmcraft_renders: list[dict[str, Any]] = [
-        {"edition": "en", "resolution": seq_size, "preset": PRESET_4K_MATCH_SOURCE}
-    ]
+    filmcraft_renders: list[dict[str, Any]] = []
+    if "en" in norm_avail or mode == "universal_4k_remux":
+        filmcraft_renders.append(
+            {"edition": "en", "resolution": seq_size, "preset": PRESET_4K_MATCH_SOURCE}
+        )
     if mode == "localized_4k_render":
         for loc_ed in ("ru", "es"):
             if loc_ed in norm_avail:
@@ -4472,9 +4474,17 @@ def execute_edition_exports(
     # Retired UA video/audio edition production by default.
     # Only include secondary `ru` when confirmed (`option_a` 1080p Flickr RU, `option_b` 4K YouTube RU, or `--render-ru-only`),
     # strictly omitting `ru` on `en_only` / `lab_exercise` / `flickr_publishing: skip` so zero unnecessary secondary renders run!
+    prim_lang_exp = str(spec_data.get("primary_language") or "en").strip().lower()
+    pub_mode_exp, _, _ = _resolve_publishing_and_flickr_policy(proj_dir, spec_data)
     explicit_editions = {str(x).strip().lower() for x in (spec_data.get("editions") or []) if str(x).strip()}
-    candidate_langs: list[str] = ["en"]
-    if render_ru_only or (not render_en_only and should_render_secondary_ru_edition(proj_dir, spec_data)):
+    candidate_langs: list[str] = []
+    if render_en_only or prim_lang_exp != "ru" or pub_mode_exp == "option_b" or "en" in explicit_editions:
+        candidate_langs.append("en")
+    if (
+        render_ru_only
+        or prim_lang_exp == "ru"
+        or (not render_en_only and should_render_secondary_ru_edition(proj_dir, spec_data))
+    ):
         candidate_langs.append("ru")
     if render_es_only or "es" in explicit_editions:
         candidate_langs.append("es")

@@ -844,6 +844,23 @@ def test_retired_ua_export_default_and_full_event_raw_vault_remining(tmp_path: P
     assert plan["filmcraft_renders"][1]["resolution"] == (1920, 1080)
     assert [r["edition"] for r in plan["ffmpeg_remuxes"]] == ["en", "ru"]
 
+    # 1b. Regression for Dec 27 single-Russian film (`primary_language == "ru"` with default `edition_visual_mode`):
+    #     MUST upgrade `"universal_4k_remux"` -> `"localized_4k_render"` so `_RU.fcproj` (Russian bookends, Russian V2
+    #     cards, metric HUD) is rendered at 4K instead of remuxing Russian VO onto English `.fcproj` visuals!
+    eff_mode_ru_prim = resolve_effective_edition_visual_mode(
+        cat_d, {"primary_language": "ru", "edition_visual_mode": "universal_4k_remux"}
+    )
+    assert eff_mode_ru_prim == "localized_4k_render"
+    plan_ru_only = build_edition_export_plan(
+        proj_dir=cat_d,
+        exports_dir=env["exports_root"] / "2026",
+        edition_visual_mode=eff_mode_ru_prim,
+        available_audio_langs=("ru",),
+    )
+    assert [r["edition"] for r in plan_ru_only["filmcraft_renders"]] == ["ru"]
+    assert plan_ru_only["filmcraft_renders"][0]["resolution"] == (3840, 2160)
+    assert plan_ru_only["ffmpeg_remuxes"][0]["video_source"].name.endswith("_RU.mp4")
+
     # 2. Full-Event Raw Corpus Re-Mining finds raw clips excluded from daily `timeline_spec.json` (`unreleased_vault_gems`)
     (cold_d / "DJI_USED.MP4").write_bytes(b"4K" * 100)
     (cold_d / "DJI_DROPPED_DESCENT.MP4").write_bytes(b"4K" * 100)

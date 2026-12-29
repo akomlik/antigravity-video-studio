@@ -2437,14 +2437,17 @@ def generate_project_bookends(
     spec = extract_project_bookends_spec(project_dir)
     is_course = str(spec.get("style", "")).lower() == "course"
 
+    # Always force `lang="en"` on the base English bookend canvas/composite so `primary_language="ru"`
+    # in `timeline_spec.json` never produces a half-English / half-Russian `bookend_intro_4K.mp4`.
+    spec_en = {**spec, "lang": "en"}
     intro_canvas = out_dir / "bookend_intro_canvas_4K.png"
     outro_canvas = out_dir / "bookend_outro_canvas_4K.png"
     if is_course:
-        render_course_intro_canvas_4k(spec, intro_canvas, project_dir=project_dir)
-        render_course_outro_canvas_4k(spec, outro_canvas, project_dir=project_dir)
+        render_course_intro_canvas_4k(spec_en, intro_canvas, project_dir=project_dir)
+        render_course_outro_canvas_4k(spec_en, outro_canvas, project_dir=project_dir)
     else:
-        render_intro_canvas_4k(spec, intro_canvas)
-        render_outro_canvas_4k(spec, outro_canvas)
+        render_intro_canvas_4k(spec_en, intro_canvas)
+        render_outro_canvas_4k(spec_en, outro_canvas)
 
     is_mallorca_proj = _is_mallorca_locality(spec, project_name=project_dir.name)
     spec_ru = dict(spec)
@@ -2494,8 +2497,8 @@ def generate_project_bookends(
 
     intro_mp4 = out_dir / "bookend_intro_4K.mp4"
     outro_mp4 = out_dir / "bookend_outro_4K.mp4"
-    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=intro_dur_s, clip_start_s=0.0, spec=spec)
-    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=outro_dur_s, clip_start_s=2.0, spec=spec)
+    composite_intro_bookend_mp4(intro_canvas, intro_clip, intro_mp4, duration_s=intro_dur_s, clip_start_s=0.0, spec=spec_en)
+    composite_outro_bookend_mp4(outro_canvas, outro_clip, outro_mp4, duration_s=outro_dur_s, clip_start_s=2.0, spec=spec_en)
 
     intro_mp4_ru = out_dir / "bookend_intro_4K_RU.mp4"
     outro_mp4_ru = out_dir / "bookend_outro_4K_RU.mp4"
