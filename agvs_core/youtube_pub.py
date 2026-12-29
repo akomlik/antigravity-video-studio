@@ -1169,7 +1169,7 @@ def generate_project_youtube_metadata(
         loc_hashtags_ua = "#Майорка #Велоспорт #ProCycleHire"
         loc_hashtags_ru = "#Майорка #Велоспорт #ProCycleHire"
     summary_lines: list[str] = []
-    ride_stats = [f"📅 Project: {project_name}"]
+    ride_stats: list[str] = []
     chapters_en = list(chapters)
     localizations: dict[str, dict[str, str]] = {}
 
@@ -1218,31 +1218,28 @@ def generate_project_youtube_metadata(
     spec_file = proj_dir / "timeline_spec.json"
     if spec_file.exists():
         try:
+            from agvs_core.ride_map import format_human_ride_date
+
             spec_data = json.loads(spec_file.read_text(encoding="utf-8"))
             bk = spec_data.get("bookends") or {}
             dist_mi = bk.get("distance_mi")
             elev_ft = bk.get("elevation_ft")
+            human_dt = format_human_ride_date(project_name, lang="en")
             if dist_mi is not None and elev_ft is not None:
                 dist_km = round(float(dist_mi) * 1.60934, 1)
                 elev_m = int(round(float(elev_ft) * 0.3048))
-                ride_stats.append(f"📏 Distance & Elevation: {dist_mi} mi ({dist_km} km) · {elev_ft} ft ({elev_m} m)")
-            if bk.get("route_subtitle"):
-                ride_stats.append(f"🗺️ Route: {bk['route_subtitle']}")
+                dt_suffix = f" · {human_dt}" if human_dt else ""
+                ride_stats.append(f"📏 {dist_mi} mi ({dist_km} km) · +{int(round(float(elev_ft))):,} ft ({elev_m} m){dt_suffix}")
             if bk.get("steed_credit"):
-                ride_stats.append(f"🚲 Bike: {bk['steed_credit']}")
+                steed_clean = re.sub(r"\s*[·•|-]\s*Cestbon Under-Garmin Mount\b", "", str(bk["steed_credit"]), flags=re.IGNORECASE).strip()
+                ride_stats.append(f"🚲 {steed_clean}")
         except Exception:
             spec_data = {}
 
     for line in storyboard_text.splitlines()[:30]:
         l_strip = line.strip()
-        if l_strip.startswith("**Date:**"):
-            ride_stats.append(f"📅 Date: {l_strip.replace('**Date:**', '').strip()}")
-        elif l_strip.startswith("**Route:**"):
-            ride_stats.append(f"🗺️ Route: {l_strip.replace('**Route:**', '').strip()}")
-        elif l_strip.startswith("**Primary Subjects:**"):
+        if l_strip.startswith("**Primary Subjects:**"):
             ride_stats.append(f"👥 Companions: {l_strip.replace('**Primary Subjects:**', '').strip()}")
-        elif l_strip.startswith("**GPX Track:**"):
-            ride_stats.append(f"🚴‍♂️ Telemetry: {l_strip.replace('**GPX Track:**', '').strip()}")
 
     # Explicit declarative `chapters` in `timeline_spec.json` take highest priority (synced to exact cut timestamps)
     spec_chapters: list[tuple[float, str]] = []
@@ -1347,10 +1344,17 @@ def generate_project_youtube_metadata(
 
     worded_street_route = resolve_privacy_safe_worded_street_route(proj_dir, storyboard_text, spec_data)
     if worded_street_route:
-        ride_stats.append(f"🧭 Street-by-Street Corridors (For Street View): {worded_street_route}")
+        # Insert right beneath `📏` stats line so `📊 RIDE & GEAR` reads: Stats -> Corridors -> Bike -> Strava
+        ins_pos = 1 if (ride_stats and ride_stats[0].startswith("📏")) else len(ride_stats)
+        ride_stats.insert(ins_pos, f"🧭 Corridors: {worded_street_route}")
 
+    agvs_map_url: str | None = None
     try:
-        from agvs_core.ride_map import DEFAULT_AGVS_RIDE_MAP_BASE_URL, build_project_ride_map_url
+        from agvs_core.ride_map import (
+            DEFAULT_AGVS_RIDE_MAP_BASE_URL,
+            build_project_ride_map_url,
+            inject_ride_map_into_description,
+        )
 
         map_base = os.environ.get("AGVS_RIDE_MAP_BASE_URL", "").strip() or DEFAULT_AGVS_RIDE_MAP_BASE_URL
         bk_meta = spec_data.get("bookends") or {}
@@ -1362,9 +1366,13 @@ def generate_project_youtube_metadata(
             base_url=map_base,
         )
         if agvs_map_url:
-            ride_stats.append(f"🌐 Interactive GPS Map & Street View (No Login): {agvs_map_url}")
+            for loc_k, loc_obj in localizations.items():
+                if isinstance(loc_obj, dict) and loc_obj.get("description"):
+                    loc_obj["description"] = inject_ride_map_into_description(
+                        loc_obj["description"], agvs_map_url, lang=loc_k
+                    )
     except Exception:
-        pass
+        agvs_map_url = None
 
     strava_info = None
     try:
@@ -1373,9 +1381,12 @@ def generate_project_youtube_metadata(
     except Exception:
         pass
     if strava_info and strava_info.get("strava_url"):
-        ride_stats.append(f"🧡 Strava Ride & Telemetry: {strava_info['strava_url']}")
+        ride_stats.append(f"🧡 Strava: {strava_info['strava_url']}")
 
-    desc_parts = [*summary_lines, "", "━━━━━━━━━━━━━━━━━━━━", "📊 RIDE & TRIP NOTES (IMPERIAL & METRIC)", *ride_stats]
+    top_lines = [f"🗺️ Interactive Map, Street View & Synced Video: {agvs_map_url}", *summary_lines] if agvs_map_url else [*summary_lines]
+    desc_parts = [*top_lines]
+    if ride_stats:
+        desc_parts.extend(["", "───", "📊 RIDE & GEAR", *ride_stats])
     if chapters_en:
         desc_parts.extend(["", "━━━━━━━━━━━━━━━━━━━━", "⏱️ CHAPTERS"])
         for st, label in chapters_en:

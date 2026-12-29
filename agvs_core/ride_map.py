@@ -115,7 +115,7 @@ def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> l
         split_idx = i0
         for k in range(i0 + 1, i1):
             px = (float(pts[k]["lon"]) - lon0) * cos_lat * 111_320.0
-            py = (float(pts[k]["lat"]) - lat0) * cos_lat * 110_540.0
+            py = (float(pts[k]["lat"]) - lat0) * 110_540.0
             ele_k = float(pts[k].get("ele") if pts[k].get("ele") is not None else (float(pts[k].get("ele_ft", 0.0)) * 0.3048))
             if seg_len2 < 1e-6:
                 t = 0.0
@@ -651,12 +651,42 @@ def build_project_ride_map_url(
 
 
 _RIDE_MAP_LINE_LABELS: dict[str, str] = {
-    "en": "🌐 Interactive GPS Map & Street View (No Login):",
-    "ru": "🌐 Интерактивная GPS-карта и Street View (без входа):",
-    "uk": "🌐 Інтерактивна GPS-карта та Street View (без входу):",
-    "ua": "🌐 Інтерактивна GPS-карта та Street View (без входу):",
-    "es": "🌐 Mapa GPS interactivo y Street View (sin registro):",
+    "en": "🗺️ Interactive Map, Street View & Synced Video:",
+    "ru": "🗺️ Интерактивная карта, Street View и таймкоды:",
+    "uk": "🗺️ Інтерактивна карта, Street View і таймкоди:",
+    "ua": "🗺️ Інтерактивна карта, Street View і таймкоди:",
+    "es": "🗺️ Mapa interactivo, Street View y vídeo:",
+    "tr": "🗺️ Etkileşimli Harita, Street View ve Video:",
 }
+
+_RIDE_NOTES_HEADERS: dict[str, str] = {
+    "en": "📊 RIDE & GEAR",
+    "ru": "📊 МАРШРУТ И ВЕЛОСИПЕД",
+    "uk": "📊 МАРШРУТ І ВЕЛОСИПЕД",
+    "ua": "📊 МАРШРУТ І ВЕЛОСИПЕД",
+    "es": "📊 RUTA Y BICICLETA",
+    "tr": "📊 ROTA VE BİSİKLET",
+}
+
+_MONTHS_EN = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTHS_RU = ("", "янв.", "февр.", "марта", "апр.", "мая", "июня", "июля", "авг.", "сент.", "окт.", "нояб.", "дек.")
+_MONTHS_UK = ("", "січ.", "лют.", "берез.", "квіт.", "трав.", "черв.", "лип.", "серп.", "верес.", "жовт.", "листоп.", "груд.")
+
+
+def format_human_ride_date(iso_or_slug: str, lang: str = "en") -> str | None:
+    """Format `2026-12-10...` as `Dec 10, 2026` (`10 дек. 2026` in RU, `10 груд. 2026` in UK/UA)."""
+    m = re.search(r"(?:^|[^0-9])(20\d{2})-(\d{2})-(\d{2})(?:[^0-9]|$)", str(iso_or_slug or ""))
+    if not m:
+        return None
+    yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1 <= mo <= 12 and 1 <= dy <= 31):
+        return None
+    lg = (lang or "en").lower()[:2]
+    if lg == "ru":
+        return f"{dy} {_MONTHS_RU[mo]} {yr}"
+    if lg in ("uk", "ua"):
+        return f"{dy} {_MONTHS_UK[mo]} {yr}"
+    return f"{_MONTHS_EN[mo]} {dy}, {yr}"
 
 
 def _compact_separator_bars_if_near_yt_limit(text: str, max_utf8_bytes: int = 4840) -> str:
@@ -670,38 +700,175 @@ def _compact_separator_bars_if_near_yt_limit(text: str, max_utf8_bytes: int = 48
 
 
 def inject_ride_map_into_description(desc: str, map_url: str, lang: str = "en") -> str:
-    """Idempotently inserts or refreshes the self-hosted `#<slug>` GPS & Street View Map line inside a YouTube description."""
+    """
+    Idempotently place the interactive `#<slug>` GPS Map + Synced Video URL on **Line 1** (visible above `...more`,
+    with Line 2 immediately starting the story hook) AND streamline any legacy `📊 RIDE & TRIP NOTES` block:
+      - Drops `📅 Project: 2026-...` internal folder slugs (folding a human date onto the `📏` stats line)
+      - Drops ALL-CAPS bookend-echo `🗺️ Route:` lines and duplicate bottom `🌐 Interactive GPS Map` lines
+      - Renames `📊 RIDE & TRIP NOTES (IMPERIAL & METRIC)` -> `📊 RIDE & GEAR` (localized)
+    Preserves 100% of historical non-AGVS descriptions untouched below Line 1.
+    """
     if not map_url:
         return desc
+    lg = (lang or "en").lower()[:2]
     base_desc = (desc or "").replace("🇷🇺", "🌐")
-    url_pat = re.compile(r"https://akomlik\.github\.io/antigravity-video-studio/ride-map/#[A-Za-z0-9_,.-]+")
-    if url_pat.search(base_desc):
-        return _compact_separator_bars_if_near_yt_limit(url_pat.sub(map_url, base_desc))
+    label = _RIDE_MAP_LINE_LABELS.get(lg, _RIDE_MAP_LINE_LABELS["en"])
+    top_map_line = f"{label} {map_url}"
 
-    label = _RIDE_MAP_LINE_LABELS.get((lang or "en").lower()[:2], _RIDE_MAP_LINE_LABELS["en"])
-    new_line = f"{label} {map_url}"
-    lines = base_desc.splitlines()
+    raw_lines = base_desc.splitlines()
+    has_corridors = any(ln.strip().startswith("🧭") for ln in raw_lines)
+    extracted_human_date: str | None = None
 
-    for idx, ln in enumerate(lines):
-        if "strava.com/activities/" in ln or ln.strip().startswith("🧡"):
-            lines.insert(idx, new_line)
-            return _compact_separator_bars_if_near_yt_limit("\n".join(lines))
+    # Pass 1: strip any existing ride-map URL lines + harvest date from `📅 Project:` slug before dropping it
+    filtered: list[str] = []
+    for ln in raw_lines:
+        st = ln.strip()
+        if "akomlik.github.io/antigravity-video-studio/ride-map/" in st:
+            continue
+        if st.startswith(("🌐 Interactive GPS Map", "🗺️ Interactive Map", "🌐 Интерактивная GPS-карта", "🗺️ Интерактивная карта", "🌐 Інтерактивна GPS-карта", "🗺️ Інтерактивна карта")):
+            continue
+        if st.startswith("📅 Project:"):
+            if extracted_human_date is None:
+                extracted_human_date = format_human_ride_date(st, lang=lg)
+            continue
+        if st.startswith("📊 RIDE & TRIP NOTES"):
+            filtered.append(_RIDE_NOTES_HEADERS.get(lg, _RIDE_NOTES_HEADERS["en"]))
+            continue
+        if st.startswith("🗺️ Route:"):
+            route_val = st.split(":", 1)[1].strip() if ":" in st else ""
+            alpha_chars = [ch for ch in route_val if ch.isalpha()]
+            upper_ratio = (sum(1 for ch in alpha_chars if ch.isupper()) / len(alpha_chars)) if alpha_chars else 0.0
+            # Drop ALL-CAPS bookend subtitles or redundant Route lines when `🧭 Corridors` already exists
+            if has_corridors or upper_ratio >= 0.58 or "DIRECTOR'S CUT" in route_val.upper():
+                continue
+        if st.startswith("🧭 Street-by-Street Corridors"):
+            val = st.split(":", 1)[1].strip() if ":" in st else st
+            corr_lbl = "🧭 Маршрут:" if lg in ("ru", "uk", "ua") else "🧭 Corridors:"
+            filtered.append(f"{corr_lbl} {val}")
+            continue
+        if st.startswith("🚲 Bike:"):
+            val = st[len("🚲 Bike:"):].strip()
+            val = re.sub(r"\s*[·•|-]\s*Cestbon Under-Garmin Mount\b", "", val, flags=re.IGNORECASE).strip()
+            filtered.append(f"🚲 {val}")
+            continue
+        if st.startswith("🧡 Strava Ride & Telemetry:"):
+            val = st.split(":", 1)[1].strip()
+            filtered.append(f"🧡 Strava: {val}")
+            continue
+        filtered.append(ln)
 
-    for idx, ln in enumerate(lines):
-        if ln.strip().startswith("📊"):
-            ins = idx + 1
-            while ins < len(lines) and lines[ins].strip() and not lines[ins].strip().startswith("━"):
-                ins += 1
-            lines.insert(ins, new_line)
-            return _compact_separator_bars_if_near_yt_limit("\n".join(lines))
+    # Pass 2: clean `📏 Distance & Elevation:` line and tuck in `extracted_human_date` if not already present
+    final_body: list[str] = []
+    for ln in filtered:
+        st = ln.strip()
+        if st.startswith("📏"):
+            val = re.sub(r"^📏\s*(?:Distance\s*&\s*Elevation:\s*)?", "", st, flags=re.IGNORECASE).strip()
+            # Format bare elevation `· 1788 ft (` -> `· +1,788 ft (`
+            val = re.sub(
+                r"·\s*(\d{3,5})\s*ft\b",
+                lambda m_ft: f"· +{int(m_ft.group(1)):,} ft",
+                val,
+            )
+            if extracted_human_date and extracted_human_date not in val and not re.search(r"\b20\d{2}\b", val):
+                val = f"{val} · {extracted_human_date}"
+            final_body.append(f"📏 {val}")
+        else:
+            final_body.append(ln)
 
-    for idx, ln in enumerate(lines):
-        if ln.strip().startswith(("⏱️", "━")) and idx > 0:
-            lines.insert(idx, f"{new_line}\n")
-            return _compact_separator_bars_if_near_yt_limit("\n".join(lines))
+    # Strip leading blank lines so Line 2 immediately starts the story sentence above YouTube's `...more` fold!
+    while final_body and not final_body[0].strip():
+        final_body.pop(0)
 
-    out = f"{base_desc.rstrip()}\n\n{new_line}" if base_desc.strip() else new_line
-    return _compact_separator_bars_if_near_yt_limit(out)
+    assembled = f"{top_map_line}\n" + "\n".join(final_body) if final_body else top_map_line
+    return _compact_separator_bars_if_near_yt_limit(assembled.rstrip())
+
+
+def build_ride_map_payload_from_points(
+    pts: list[dict[str, Any]],
+    *,
+    title: str = "",
+    distance_mi: float | None = None,
+    elevation_ft: float | None = None,
+    tolerance_m: float = 10.0,
+    yt_id: str | None = None,
+    yt_ru: str | None = None,
+    duration_s: float | None = None,
+    description_for_chapters: str = "",
+) -> dict[str, Any] | None:
+    """
+    Build a privacy-trimmed `{t, mi, ft, d, [yt, yt_ru, dur, k, c]}` payload directly from an in-memory
+    GPS trackpoint list (`[{lat, lon, ele, [time]}]` from `.GPX`, Garmin `.FIT`, or Strava GPS streams).
+    """
+    safe_pts = trim_gpx_for_public_privacy(pts)
+    if len(safe_pts) < 6:
+        return None
+    simp = _rdp_simplify_gpx(safe_pts, tolerance_m=tolerance_m)
+    if len(simp) < 2:
+        return None
+
+    deltas: list[list[int]] = []
+    la_prev, lo_prev, el_prev = 0, 0, 0
+    tot_m = 0.0
+    gain_m = 0.0
+    for idx, p in enumerate(simp):
+        lat_f, lon_f = float(p["lat"]), float(p["lon"])
+        ele_m = float(p.get("ele") if p.get("ele") is not None else (float(p.get("ele_ft", 0.0)) * 0.3048))
+        if idx > 0:
+            tot_m += haversine_m(float(simp[idx - 1]["lat"]), float(simp[idx - 1]["lon"]), lat_f, lon_f)
+            prev_ele = float(simp[idx - 1].get("ele") if simp[idx - 1].get("ele") is not None else 0.0)
+            if ele_m > prev_ele + 0.8:
+                gain_m += ele_m - prev_ele
+        la = int(round(lat_f * 100_000))
+        lo = int(round(lon_f * 100_000))
+        el = int(round(ele_m * 10.0))
+        deltas.append([la - la_prev, lo - lo_prev, el - el_prev])
+        la_prev, lo_prev, el_prev = la, lo, el
+
+    clean_title = redact_private_residence_pii(title or "Cycling Route").strip()[:72]
+    payload: dict[str, Any] = {
+        "t": clean_title,
+        "mi": round(float(distance_mi) if distance_mi is not None else (tot_m / 1609.344), 2),
+        "ft": int(round(float(elevation_ft) if elevation_ft is not None else (gain_m * 3.28084))),
+        "d": deltas,
+    }
+    clean_yt = _extract_yt_id(yt_id)
+    if clean_yt:
+        payload["yt"] = clean_yt
+    clean_yt_ru = _extract_yt_id(yt_ru)
+    if clean_yt_ru and clean_yt_ru != clean_yt:
+        payload["yt_ru"] = clean_yt_ru
+
+    max_idx = len(simp) - 1
+    raw_chs: list[tuple[float, str]] = []
+    if description_for_chapters:
+        matches = _DESC_CHAPTER_RE.findall(description_for_chapters)
+        if len(matches) >= 2:
+            for tc_s, lbl_s in matches:
+                raw_chs.append((_parse_mmss_to_sec(tc_s), lbl_s.strip()))
+
+    eff_dur = float(duration_s or 0.0)
+    if eff_dur <= 0.0 and raw_chs:
+        eff_dur = max(c[0] for c in raw_chs) + 30.0
+    if eff_dur > 0.0:
+        payload["dur"] = round(eff_dur, 1)
+        kf = [[0.0, 0], [round(eff_dur, 1), max_idx]]
+        payload["k"] = kf
+        if raw_chs:
+            clean_c: list[list[Any]] = []
+            seen_s: set[int] = set()
+            for c_sec, c_lbl in sorted(raw_chs, key=lambda x: x[0]):
+                if c_sec > eff_dur + 5.0:
+                    continue
+                sk = int(round(c_sec))
+                if sk in seen_s:
+                    continue
+                seen_s.add(sk)
+                sl = _smart_truncate_chapter_label(redact_private_residence_pii(c_lbl).strip(), max_chars=68)
+                if sl:
+                    clean_c.append([round(c_sec, 1), _interpolate_route_pos(kf, c_sec, max_idx), sl])
+            if clean_c:
+                payload["c"] = clean_c
+    return payload
 
 
 def render_standalone_ride_map_html(

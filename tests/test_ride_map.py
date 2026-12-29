@@ -11,8 +11,10 @@ from pathlib import Path
 
 from agvs_core.ride_map import (
     _rdp_simplify_gpx,
+    build_ride_map_payload_from_points,
     encode_payload_to_hash_token,
     extract_project_video_sync_metadata,
+    inject_ride_map_into_description,
     trim_gpx_for_public_privacy,
 )
 
@@ -47,7 +49,8 @@ def test_3d_rdp_preserves_straight_road_elevation_crest() -> None:
         pts.append({"lat": lat, "lon": -116.5000, "ele": ele})
     simp = _rdp_simplify_gpx(pts, tolerance_m=14.0)
     max_ele = max(p["ele"] for p in simp)
-    assert len(simp) >= 3
+    # Must simplify a 2-segment triangular elevation ramp to exactly 3 vertices (start, apex, end)
+    assert len(simp) == 3
     assert max_ele >= 158.0
 
 
@@ -140,3 +143,66 @@ def test_video_sync_extracts_monotonic_keyframes_and_chapters(tmp_path: Path) ->
     assert len(sync["c"]) == 2
     assert sync["c"][0][2] == "Rollout onto CV Link"
     assert sync["c"][1][1] > sync["c"][0][1]
+
+
+def test_inject_ride_map_places_link_on_line1_and_cleans_ride_notes() -> None:
+    old_desc = (
+        "Chasing a 16-second PR up Andreas Hill in Palm Springs.\n\n"
+        "───\n"
+        "📊 RIDE & TRIP NOTES (IMPERIAL & METRIC)\n"
+        "📅 Project: 2026-12-10_Indian_Canyon_Directors_Cut\n"
+        "📏 Distance & Elevation: 45.0 mi (72.4 km) · 1788 ft (545 m)\n"
+        "🗺️ Route: DIRECTOR'S CUT · ANDREAS HILL PR · PALM CANYON GORGE · CANYON DESCENTS\n"
+        "🧭 Street-by-Street Corridors (For Street View): S. Palm Canyon Dr → Andreas Hill → CV Link\n"
+        "🚲 Bike: 2021 Trek Émonda SLR 9 Di2 · Cestbon Under-Garmin Mount\n"
+        "🌐 Interactive GPS Map & Street View (No Login): https://akomlik.github.io/antigravity-video-studio/ride-map/#old\n"
+        "🧡 Strava Ride & Telemetry: https://www.strava.com/activities/12345\n"
+    )
+    new_url = "https://akomlik.github.io/antigravity-video-studio/ride-map/#2026-12-10_Indian_Canyon_Directors_Cut"
+    cleaned = inject_ride_map_into_description(old_desc, new_url, lang="en")
+    lines = cleaned.splitlines()
+
+    # Line 1 = map link; Line 2 = immediate story hook (no blank line eating above-the-fold preview!)
+    assert lines[0] == f"🗺️ Interactive Map, Street View & Synced Video: {new_url}"
+    assert lines[1] == "Chasing a 16-second PR up Andreas Hill in Palm Springs."
+    assert "📅 Project:" not in cleaned
+    assert "DIRECTOR'S CUT" not in cleaned
+    assert "RIDE & TRIP NOTES" not in cleaned
+    assert "📊 RIDE & GEAR" in cleaned
+    assert "📏 45.0 mi (72.4 km) · +1,788 ft (545 m) · Dec 10, 2026" in cleaned
+    assert "🧭 Corridors: S. Palm Canyon Dr → Andreas Hill → CV Link" in cleaned
+    assert "🚲 2021 Trek Émonda SLR 9 Di2" in cleaned
+    assert "Cestbon" not in cleaned
+    assert "🧡 Strava: https://www.strava.com/activities/12345" in cleaned
+    assert cleaned.count("akomlik.github.io/antigravity-video-studio/ride-map/") == 1
+
+
+def test_build_ride_map_payload_from_points_enforces_privacy_and_chapters() -> None:
+    pts = []
+    for i in range(80):
+        frac = 1.0 - abs(i - 40) / 40.0
+        pts.append({"lat": 37.3072 + frac * 0.04, "lon": -121.9938 - frac * 0.025, "ele": 100.0 + frac * 420.0})
+    desc = "Old Mallorca & Bay Area ride!\n\n00:00 — Rollout\n01:30 — Mt. Eden Climb\n03:45 — Summit Sprint\n"
+    payload = build_ride_map_payload_from_points(
+        pts,
+        title="2025-09-14 SJBC Coffee Ride",
+        distance_mi=38.4,
+        elevation_ft=2150,
+        yt_id="k8FfiCfcXEI",
+        duration_s=280.0,
+        description_for_chapters=desc,
+    )
+    assert payload is not None
+    assert payload["yt"] == "k8FfiCfcXEI"
+    assert payload["dur"] == 280.0
+    assert len(payload["c"]) == 3
+    assert payload["c"][1][2] == "Mt. Eden Climb"
+    # Verify decoded delta coordinates never enter 620 m permanent home privacy exclusion
+    la, lo = 0, 0
+    from agvs_core.telemetry_gpx import haversine_m
+    for d in payload["d"]:
+        la += d[0]
+        lo += d[1]
+        assert haversine_m(la / 100_000.0, lo / 100_000.0, 37.3072, -121.9938) >= 620.0
+
+
