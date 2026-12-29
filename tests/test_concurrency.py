@@ -200,6 +200,65 @@ def test_sibling_antigravity_chat_unmanaged_process_detection() -> None:
     assert detected_when_registered == []
 
 
+def test_shell_wrapper_parent_of_registered_waiter_never_causes_false_unmanaged_deadlock() -> None:
+    """
+    Regression test for Dec 28 `zsh -c "... && upload_youtube_api.py ..."` 3-way deadlock:
+    Waiter #1 (Flickr upload, PID 36865) must NEVER treat Waiter #2's parent `zsh -c` wrapper
+    (PID 36835, parent of registered waiter PID 42553) or an unstarted `zsh -c` chain as an
+    active unmanaged `network_upload` process.
+    """
+    my_pid = os.getpid()
+    shared_lang_server = 97254
+    fake_ps = [
+        (1, 0, "/sbin/launchd"),
+        (shared_lang_server, 1, "language_server_macos_arm"),
+        (36864, shared_lang_server, "zsh -c ./.venv/bin/python upload_flickr_api.py --project-dir 2026-12-27_CV_Link_w_Nina"),
+        (my_pid, 36864, "./.venv/bin/python .agents/skills/publish-flickr/scripts/upload_flickr_api.py"),
+        (
+            36835,
+            shared_lang_server,
+            "zsh -c git push && ./.venv/bin/python .agents/skills/publish-youtube/scripts/upload_youtube_api.py --metadata 2026-12-27_CV_Link_w_Nina_Strava_Cut/youtube_metadata.json",
+        ),
+        (
+            42553,
+            36835,
+            "./.venv/bin/python .agents/skills/publish-youtube/scripts/upload_youtube_api.py --metadata 2026-12-27_CV_Link_w_Nina_Strava_Cut/youtube_metadata.json",
+        ),
+    ]
+    detected = detect_unmanaged_busy_processes(
+        "network_upload",
+        registered_pids={my_pid, 42553},
+        ps_Table_override=fake_ps,
+    )
+    assert detected == []
+
+
+def test_post_release_flickr_poller_in_last_completed_does_not_block_next_upload(tmp_path: Path) -> None:
+    """
+    Once `upload_flickr_api.py` finishes streaming bytes and releases `network_upload` (recorded in
+    `last_completed`), its 15-30 min `video.ready` JSON polling phase must not block YouTube uploads.
+    """
+    from agvs_core.concurrency import _collect_registered_pids
+
+    state = {
+        "holder": None,
+        "waiters": [],
+        "last_completed": {
+            "ticket": 184,
+            "pid": 36865,
+            "project": "2026-12-27_CV_Link_w_Nina_RU_1080p",
+            "operation": "flickr-video-upload",
+        },
+    }
+    reg = _collect_registered_pids(state)
+    assert 36865 in reg
+    fake_ps = [
+        (1, 0, "/sbin/launchd"),
+        (36865, 1, "./.venv/bin/python .agents/skills/publish-flickr/scripts/upload_flickr_api.py --project-dir x"),
+    ]
+    assert detect_unmanaged_busy_processes("network_upload", registered_pids=reg, ps_Table_override=fake_ps) == []
+
+
 def test_timeout_cleans_up_waiter_ticket_and_cli_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     sdir = tmp_path / "conc_cli"
     monkeypatch.setenv("AGVS_CONCURRENCY_DIR", str(sdir))

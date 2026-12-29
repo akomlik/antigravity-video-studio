@@ -283,6 +283,9 @@ _UNMANAGED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
 }
 
 
+_SHELL_WRAPPER_RE = re.compile(r"^(?:\S+/)?(?:z?sh|bash|dash|fish)\s+-c\b")
+
+
 def detect_unmanaged_busy_processes(
     resource: str,
     *,
@@ -322,15 +325,27 @@ def detect_unmanaged_busy_processes(
         except Exception:
             return []
 
-    # Build descendant map ONLY from `{my_pid} | reg` (NEVER walk down from `ancestors`, because
-    # all simultaneous Antigravity chats share the same parent `language_server` process!).
+    # Build parent & descendant maps from `rows`. Walk UPWARD from `{my_pid} | reg` so parent wrappers
+    # of registered FIFO waiters/holders are never mistaken for external jobs, and walk DOWNWARD ONLY
+    # from `{my_pid} | reg` (never downward from shared `language_server` ancestors!).
+    parent_by_pid: dict[int, int] = {}
     children_by_ppid: dict[int, list[int]] = {}
     for pid_i, ppid_i, _cmd in rows:
+        parent_by_pid[pid_i] = ppid_i
         children_by_ppid.setdefault(ppid_i, []).append(pid_i)
 
-    descendant_roots = {my_pid} | reg
-    descendants: set[int] = set(descendant_roots)
-    stack = list(descendant_roots)
+    managed_roots = {my_pid} | reg
+    for root_pid in managed_roots:
+        cur_p = root_pid
+        for _ in range(32):
+            pp = parent_by_pid.get(cur_p, 0)
+            if pp <= 1 or pp in ancestors:
+                break
+            ancestors.add(pp)
+            cur_p = pp
+
+    descendants: set[int] = set(managed_roots)
+    stack = list(managed_roots)
     while stack:
         cur = stack.pop()
         for ch in children_by_ppid.get(cur, ()):
@@ -343,6 +358,8 @@ def detect_unmanaged_busy_processes(
     unmanaged: list[dict[str, Any]] = []
     for pid_i, _ppid_i, cmd_s in rows:
         if pid_i in ignored_all:
+            continue
+        if _SHELL_WRAPPER_RE.match(cmd_s):
             continue
         if "agvs-semaphore" in cmd_s or "agvs_core.concurrency" in cmd_s:
             continue
@@ -454,6 +471,12 @@ def _collect_registered_pids(state: dict[str, Any]) -> set[int]:
     for w in state.get("waiters") or []:
         if isinstance(w, dict) and w.get("pid"):
             pids.add(int(w["pid"]))
+    # A managed script that already released its semaphore lease (e.g. `upload_flickr_api.py`
+    # polling tiny JSON status checks for server-side `video.ready == 1` after finishing its
+    # `network_upload` stream) must not be mistaken for an unmanaged external upload/render.
+    last_done = state.get("last_completed")
+    if isinstance(last_done, dict) and last_done.get("pid"):
+        pids.add(int(last_done["pid"]))
     return pids
 
 
