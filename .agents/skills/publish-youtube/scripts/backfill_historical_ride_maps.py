@@ -358,9 +358,9 @@ def cmd_update_youtube(args: argparse.Namespace) -> int:
         }
         if "tags" in sn:
             sn_payload["tags"] = sn["tags"]
-        if "defaultLanguage" in sn:
+        if sn.get("defaultLanguage") not in (None, "", "zxx", "und"):
             sn_payload["defaultLanguage"] = sn["defaultLanguage"]
-        if "defaultAudioLanguage" in sn:
+        if sn.get("defaultAudioLanguage") not in (None, "", "zxx", "und"):
             sn_payload["defaultAudioLanguage"] = sn["defaultAudioLanguage"]
 
         upd_parts = ["snippet"]
