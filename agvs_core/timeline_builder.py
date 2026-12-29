@@ -4293,10 +4293,14 @@ def build_edition_export_plan(
         iso3, title, suffix = _AUDIO_LANG_META.get(lang_clean, ("eng", lang_clean.upper(), f"_{lang_clean.upper()}"))
         if is_localized_mode and lang_clean == "ru":
             video_src = ru_render_mp4
+            visual_ed = "ru"
         elif is_localized_mode and lang_clean == "es":
             video_src = es_render_mp4
+            visual_ed = "es"
         else:
             video_src = master_mp4
+            visual_ed = "en"
+        edition_stamp = f"agvs_visual_edition={visual_ed};agvs_audio_edition={lang_clean};agvs_export_mode={mode}"
         final_out = exports_dir / f"{proj_name}{suffix}.mp4"
         temp_out = final_out.with_suffix(f".tmp_{lang_clean}.mp4") if final_out == video_src else final_out
         from agvs_core.config import resolve_project_scratch_file
@@ -4312,6 +4316,7 @@ def build_edition_export_plan(
                 cmd.extend(["-map", f"{s_idx + 2}:s:0"])
             cmd.extend([
                 "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+                "-metadata", f"comment={edition_stamp}",
                 "-metadata:s:a:0", f"language={iso3}", "-metadata:s:a:0", f"title={title}",
             ])
             for s_idx, (_, s_iso3, s_title, _) in enumerate(present_srts):
@@ -4324,6 +4329,7 @@ def build_edition_export_plan(
             cmd.extend([
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", "copy", "-c:a", "copy",
+                "-metadata", f"comment={edition_stamp}",
                 "-metadata:s:a:0", f"language={iso3}", "-metadata:s:a:0", f"title={title}",
                 str(temp_out),
             ])

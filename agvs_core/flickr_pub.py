@@ -514,6 +514,7 @@ def upload_video_to_flickr(
     is_public: bool = True,
     is_family: bool = False,
     is_friend: bool = False,
+    expected_edition: str | None = None,
 ) -> str:
     assert_no_private_residence_pii({"title": title, "description": description, "tags": tags}, context="flickr_upload")
     assert_plain_human_storytelling(title, field_name="flickr.title")
@@ -521,6 +522,14 @@ def upload_video_to_flickr(
         m_ch = re.match(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$", ln)
         if m_ch:
             assert_plain_human_storytelling(m_ch.group(1), field_name="flickr.description.chapter")
+    if expected_edition:
+        from agvs_core.youtube_pub import assert_mp4_audio_matches_declared_language
+
+        assert_mp4_audio_matches_declared_language(
+            Path(video_path),
+            expected_edition,
+            require_localized_visuals=(expected_edition.strip().lower() in ("ru", "es")),
+        )
     from agvs_core.concurrency import acquire_resource
 
     if video_path.stat().st_size >= 980_000_000:
@@ -533,6 +542,7 @@ def upload_video_to_flickr(
             subprocess.run(
                 [
                     ffmpeg_bin, "-y", "-i", str(video_path),
+                    "-map_metadata", "0",
                     "-vf", "scale=1920:1080",
                     "-c:v", "h264_videotoolbox",
                     "-b:v", f"{target_kbps}k",
@@ -1099,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
         is_public=is_public,
         is_family=is_family,
         is_friend=is_friend,
+        expected_edition=args.edition,
     )
     ready_state: dict[str, Any] = {"is_playable": False, "ready": 0, "pending": 1, "playable_streams": 0}
     if not args.no_wait_ready:

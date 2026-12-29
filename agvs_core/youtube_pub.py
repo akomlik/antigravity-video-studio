@@ -2499,12 +2499,55 @@ def probe_mp4_audio_stream_language(video_path: Path) -> str | None:
     return None
 
 
-def assert_mp4_audio_matches_declared_language(video_path: Path, expected_lang: str) -> None:
+def probe_mp4_visual_edition_tag(video_path: Path) -> tuple[str | None, str | None]:
+    """Return `(visual_edition, export_mode)` stamped in container `format.tags.comment`, else `(None, None)`."""
+    if not video_path.exists() or video_path.stat().st_size < 1024:
+        return None, None
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags=comment",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            comment = str(((parsed.get("format") or {}).get("tags") or {}).get("comment") or "")
+            m_vis = re.search(r"agvs_visual_edition=([A-Za-z]{2,3})", comment)
+            m_mode = re.search(r"agvs_export_mode=([A-Za-z0-9_-]+)", comment)
+            return (
+                m_vis.group(1).lower() if m_vis else None,
+                m_mode.group(1).lower() if m_mode else None,
+            )
+    except Exception:
+        pass
+    return None, None
+
+
+def assert_mp4_audio_matches_declared_language(
+    video_path: Path,
+    expected_lang: str,
+    *,
+    require_localized_visuals: bool = False,
+) -> None:
     """
-    Hard pre-upload guardrail preventing an English-remuxed `<project>.mp4` (`a:0 language=eng`)
-    from ever being uploaded under `defaultAudioLanguage='ru'` (or vice versa).
+    Hard pre-upload guardrail preventing:
+      1. An English-remuxed `<project>.mp4` (`a:0 language=eng`) from ever uploading as `'ru'` (or vice versa), AND
+      2. A Frankenstein `visual=en` + `audio=ru` MP4 from uploading when localized `_RU.fcproj` visuals are required.
     """
     norm_exp = (expected_lang or "en").strip().lower().split("-")[0]
+    if norm_exp == "uk":
+        norm_exp = "ua"
     allowed = _EXPECTED_ISO639_2_BY_LANG.get(norm_exp)
     if not allowed:
         return
@@ -2515,6 +2558,13 @@ def assert_mp4_audio_matches_declared_language(video_path: Path, expected_lang: 
             f"language='{actual}', which conflicts with declared upload language '{expected_lang}' "
             f"(expected one of {sorted(allowed)}). Use the matching localized edition file!"
         )
+    vis_ed, exp_mode = probe_mp4_visual_edition_tag(video_path)
+    if vis_ed and norm_exp in ("ru", "es", "en") and vis_ed != norm_exp:
+        if require_localized_visuals or exp_mode in ("localized_4k_render", "localized_flickr_1080p") or norm_exp == "en":
+            raise ValueError(
+                f"Visual edition mismatch blocked before upload: '{video_path.name}' was rendered with "
+                f"visual edition '{vis_ed}' (mode='{exp_mode}') instead of expected '{norm_exp}' bookends/cards/HUD!"
+            )
 
 
 def _resolve_video_path(meta_path: Path, video_file: str) -> Path:

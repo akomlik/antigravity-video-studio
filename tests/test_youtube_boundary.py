@@ -161,6 +161,28 @@ def test_ru_primary_upload_auto_selects_ru_mp4_and_blocks_english_audio_stream(
     assert resolved == ru_mp4
 
     monkeypatch.setattr(yp, "probe_mp4_audio_stream_language", lambda p: "eng" if p == en_mp4 else "rus")
+    monkeypatch.setattr(yp, "probe_mp4_visual_edition_tag", lambda p: ("en", "localized_4k_render") if p == en_mp4 else ("ru", "localized_4k_render"))
     yp.assert_mp4_audio_matches_declared_language(ru_mp4, "ru")
     with pytest.raises(ValueError, match="Audio language mismatch blocked before upload"):
         yp.assert_mp4_audio_matches_declared_language(en_mp4, "ru")
+
+    # Frankenstein guard: even if audio is 'rus', block upload if visual stream came from 'en' bookends/cards/HUD!
+    frankenstein_mp4 = exports_year / "2026-12-27_Frankenstein_RU.mp4"
+    frankenstein_mp4.write_bytes(b"fake_frankenstein" * 300)
+    monkeypatch.setattr(yp, "probe_mp4_audio_stream_language", lambda p: "rus")
+    monkeypatch.setattr(yp, "probe_mp4_visual_edition_tag", lambda p: ("en", "universal_4k_remux"))
+    with pytest.raises(ValueError, match="Visual edition mismatch blocked before upload"):
+        yp.assert_mp4_audio_matches_declared_language(frankenstein_mp4, "ru", require_localized_visuals=True)
+
+    # Verify Flickr pre-upload gate also enforces visual + audio edition parity before uploading
+    import agvs_core.flickr_pub as fp
+
+    with pytest.raises(ValueError, match="Visual edition mismatch blocked before upload"):
+        fp.upload_video_to_flickr(
+            session=None,
+            video_path=frankenstein_mp4,
+            title="Каталка-болталка с Ниной",
+            description="Солнечная прогулка в Палм-Спрингс.",
+            tags="cycling",
+            expected_edition="ru",
+        )
