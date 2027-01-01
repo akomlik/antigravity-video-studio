@@ -757,10 +757,18 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
     dur_s = float(item_info.get("duration_s") or 0.0)
     clip_window = [p for p in gpx_points if -1.0 <= (p["time"] - media_dt).total_seconds() <= max(dur_s, 1.0)] or [nearest]
 
+    def _pt_mph(pt: dict[str, Any]) -> float:
+        if pt.get("spd_mph_exact") is not None:
+            return float(pt["spd_mph_exact"])
+        if pt.get("spd_mph") is not None:
+            return float(pt["spd_mph"])
+        return float(pt.get("speed_kmh") or 0.0) * 0.621371
+
     spd = round(sum(p["speed_kmh"] for p in clip_window) / len(clip_window), 1)
-    spd_mph = round(spd * 0.621371, 1)
-    best_spd_pt = max(clip_window, key=lambda p: p["speed_kmh"])
-    max_spd_mph = round(best_spd_pt["speed_kmh"] * 0.621371, 1)
+    spd_mph = round(sum(_pt_mph(p) for p in clip_window) / len(clip_window), 1)
+    best_spd_pt = max(clip_window, key=_pt_mph)
+    max_spd_mph = round(_pt_mph(best_spd_pt), 1)
+    max_spd_mph_exact = round(_pt_mph(best_spd_pt), 2)
     max_spd_offset_s = round(max(0.0, (best_spd_pt["time"] - media_dt).total_seconds()), 1)
     grad = round(sum(p["gradient_pct"] for p in clip_window) / len(clip_window), 1)
     max_grad_pct = round(max(clip_window, key=lambda p: abs(p["gradient_pct"]))["gradient_pct"], 1)
@@ -821,6 +829,7 @@ def compute_editorial_guidance(item_info: dict[str, Any], genre: str, gpx_points
         "elevation_ft": int(ele_ft),
         "speed_mph": spd_mph,
         "max_speed_mph": max_spd_mph,
+        "max_speed_mph_exact": max_spd_mph_exact,
         "max_speed_offset_s": max_spd_offset_s,
         "distance_km": nearest["dist_km"],
         "elevation_m": nearest["ele"],
@@ -1374,9 +1383,15 @@ def detect_scenic_music_swell_opportunities(
                 if w_start <= (p["time"] - clip_dt).total_seconds() <= w_end
             ]
             if len(sub_pts) >= 6:
-                avg_kmh = sum(float(p.get("speed_kmh") or 0.0) for p in sub_pts) / len(sub_pts)
-                avg_mph = avg_kmh * 0.621371
-                max_mph = max(float(p.get("speed_kmh") or 0.0) for p in sub_pts) * 0.621371
+                def _sub_pt_mph(pt: dict[str, Any]) -> float:
+                    if pt.get("spd_mph_exact") is not None:
+                        return float(pt["spd_mph_exact"])
+                    if pt.get("spd_mph") is not None:
+                        return float(pt["spd_mph"])
+                    return float(pt.get("speed_kmh") or 0.0) * 0.621371
+
+                avg_mph = sum(_sub_pt_mph(p) for p in sub_pts) / len(sub_pts)
+                max_mph = max(_sub_pt_mph(p) for p in sub_pts)
                 avg_grad = sum(float(p.get("gradient_pct") or 0.0) for p in sub_pts) / len(sub_pts)
                 ele_delta_m = float(sub_pts[-1].get("ele") or 0.0) - float(sub_pts[0].get("ele") or 0.0)
                 dist_km = max(0.05, float(sub_pts[-1].get("dist_km") or 0.0) - float(sub_pts[0].get("dist_km") or 0.0))
@@ -1673,6 +1688,30 @@ def ingest_project_media(
         multi_camera_overlaps=multi_cam_overlaps,
     )
 
+    from agvs_core.telemetry_gpx import load_project_telemetry
+
+    proj_tel = load_project_telemetry(primary_gpx if primary_gpx else p_dir, project_name=p_dir.name)
+    fit_file_names = [fp.name for fp in (proj_tel.get("fit_files") or [])]
+    serialized_laps = [
+        {
+            "lap_number": lp["lap_number"],
+            "start_time_utc": lp["start_time_utc"].isoformat(),
+            "end_time_utc": lp["end_time_utc"].isoformat(),
+            "duration_s": lp["duration_s"],
+            "elapsed_time_s": lp["elapsed_time_s"],
+            "distance_mi": round(float(lp["distance_mi"]), 2),
+            "distance_km": round(float(lp["distance_km"]), 2),
+            "avg_speed_mph": lp["avg_speed_mph"],
+            "max_speed_mph": lp["max_speed_mph"],
+            "avg_power_w": lp.get("avg_power_w"),
+            "max_power_w": lp.get("max_power_w"),
+            "avg_hr_bpm": lp.get("avg_hr_bpm"),
+            "max_hr_bpm": lp.get("max_hr_bpm"),
+            "lap_trigger": lp.get("lap_trigger"),
+        }
+        for lp in (proj_tel.get("laps") or [])
+    ]
+
     transcript_rel = "transcript.md" if (p_dir / "transcript.md").exists() else None
     manifest: dict[str, Any] = {
         "project_name": p_dir.name,
@@ -1686,6 +1725,8 @@ def ingest_project_media(
         "detected_genre": detected_genre,
         "gpx_file": gpx_files[0].name if gpx_files else None,
         "archival_gpx_files": [g.name for g in archival_gpx],
+        "garmin_fit_files": fit_file_names,
+        "ride_laps": serialized_laps,
         "visual_gpx_anchors": verified_anchors,
         "multi_camera_overlaps": multi_cam_overlaps,
         "music_swell_opportunities": music_swell_opps,
@@ -1696,6 +1737,11 @@ def ingest_project_media(
             "total_elevation_gain_ft": int(round(total_elev_m * 3.28084)),
             "total_distance_km": total_km,
             "total_elevation_gain_m": total_elev_m,
+            "max_speed_mph": proj_tel.get("max_speed_mph", 0.0),
+            "max_speed_kmh": proj_tel.get("max_speed_kmh", 0.0),
+            "telemetry_speed_source": proj_tel.get("speed_source", "none"),
+            "garmin_fit_fused": bool(fit_file_names),
+            "laps_count": len(serialized_laps),
             "total_media_files": len(media_items),
             "video_count": sum(1 for m in media_items if m["media_type"] == "video"),
             "still_count": sum(1 for m in media_items if m["media_type"] == "still"),

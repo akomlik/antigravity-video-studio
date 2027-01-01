@@ -728,8 +728,13 @@ def render_animated_power_trace_mov(
     # 1s rolling power (matching Xert Activity Zoom `Rolling average: 1s`)
     raw_p = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
     mpa_all = [float(p.get("xert_mpa_w", 821.0)) for p in sub]
-    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
-    spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    spd_all = [float(p.get("spd_mph_exact") if p.get("spd_mph_exact") is not None else (p.get("spd_mph") or 0.0)) for p in sub]
+    has_ground_truth_spd = any(p.get("speed_source") in ("garmin_fit", "gpx_speed_ext") or p.get("spd_mph_exact") is not None for p in sub)
+    spd_sm = (
+        spd_all
+        if has_ground_truth_spd
+        else [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    )
     hr_all = [float(p.get("hr") or 0.0) for p in sub]
 
     # Cumulative interval average watts inside `[lap_in_s .. lap_out_s]` (None before lap start when pre-padded, locked post-lap)
@@ -916,8 +921,13 @@ def render_animated_climb_scroll_mov(
     for _idx_w, _pw in enumerate(raw_p):
         _running_w += _pw
         avg_pwr_cum.append(_running_w / float(_idx_w + 1))
-    spd_all = [float(p.get("spd_mph") or 0.0) for p in sub]
-    spd_sm = [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    spd_all = [float(p.get("spd_mph_exact") if p.get("spd_mph_exact") is not None else (p.get("spd_mph") or 0.0)) for p in sub]
+    has_ground_truth_spd = any(p.get("speed_source") in ("garmin_fit", "gpx_speed_ext") or p.get("spd_mph_exact") is not None for p in sub)
+    spd_sm = (
+        spd_all
+        if has_ground_truth_spd
+        else [sum(spd_all[max(0, i - 1) : i + 2]) / len(spd_all[max(0, i - 1) : i + 2]) for i in range(len(spd_all))]
+    )
     hr_all = [float(p.get("hr") or 0.0) for p in sub]
     mpa_all = [float(p.get("xert_mpa_w", 821.0)) for p in sub]
 

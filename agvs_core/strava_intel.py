@@ -755,6 +755,33 @@ def get_ride_segment_highlights(
     dist_m = float(detail.get("distance") or 0.0)
     elev_m = float(detail.get("total_elevation_gain") or 0.0)
     verified_weather = parse_windsock_weather(str(detail.get("description") or ""))
+    strava_max_mps = float(detail.get("max_speed") or 0.0)
+    strava_max_mph = round(strava_max_mps * 2.2369362920544, 2) if strava_max_mps > 0 else 0.0
+
+    fit_max_mph: Optional[float] = None
+    fit_files_matched: List[str] = []
+    fit_laps_count = 0
+    if detail.get("start_date"):
+        try:
+            r_start_u = parse_iso_utc(str(detail["start_date"]))
+            r_el_s = float(detail.get("elapsed_time") or detail.get("moving_time") or 14400.0)
+            r_end_u = r_start_u + dt.timedelta(seconds=max(60.0, r_el_s))
+            fit_b = _load_matching_garmin_fit_bundle(r_start_u, ride_end_utc=r_end_u)
+            if fit_b.get("fit_files"):
+                fit_files_matched = [fp.name for fp in fit_b["fit_files"]]
+                fit_laps_count = len(fit_b.get("laps") or [])
+                if float(fit_b.get("max_speed_mph") or 0.0) > 0:
+                    fit_max_mph = float(fit_b["max_speed_mph"])
+        except Exception:
+            pass
+
+    eff_max_mph = max(fit_max_mph or 0.0, strava_max_mph)
+    smoothing_delta_mph = (
+        round(fit_max_mph - strava_max_mph, 2)
+        if (fit_max_mph is not None and strava_max_mph > 0 and (fit_max_mph - strava_max_mph) >= 0.05)
+        else 0.0
+    )
+
     return {
         "activity_id": detail.get("id"),
         "name": detail.get("name"),
@@ -765,6 +792,13 @@ def get_ride_segment_highlights(
         "elevation_gain_ft": int(round(elev_m * 3.28084)),
         "elevation_gain_m": round(elev_m, 1),
         "moving_time_mmss": fmt_mmss(detail.get("moving_time")),
+        "max_speed_mph": eff_max_mph,
+        "max_speed_source": "garmin_fit" if fit_max_mph and fit_max_mph >= strava_max_mph else "strava_velocity_smooth_5s",
+        "garmin_fit_max_speed_mph": fit_max_mph,
+        "strava_max_speed_mph": strava_max_mph,
+        "strava_5s_smoothing_delta_mph": smoothing_delta_mph,
+        "garmin_fit_files": fit_files_matched,
+        "garmin_fit_laps_count": fit_laps_count,
         "average_watts": detail.get("average_watts"),
         "weighted_average_watts": detail.get("weighted_average_watts"),
         "max_watts": detail.get("max_watts"),
@@ -823,83 +857,45 @@ def parse_windsock_weather(description: str) -> Dict[str, Any]:
 # Garmin .FIT Stamina & `ranger-sync` Clip Window Fusion
 # ---------------------------------------------------------------------------
 
-def _load_matching_garmin_fit_records(ride_start_utc: dt.datetime) -> Tuple[Optional[Path], List[Dict[str, Any]]]:
+def _load_matching_garmin_fit_bundle(
+    ride_start_utc: dt.datetime,
+    *,
+    ride_end_utc: Optional[dt.datetime] = None,
+    project_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
     """
-    Scans `Health_Fitness/.agents/cache/garmin_fit/*.fit` for a cached Edge 1040 `.FIT`
-    file whose session start time is within 15 minutes of `ride_start_utc`, returning
-    1Hz record rows (`utc`, `power`, `hr`, `stamina`, `stamina_potential`, `perf_cond`, `lr_bal_left`).
+    Auto-discovers and merges matching Garmin `.FIT` files across `<project_dir>/*.fit`
+    (plus paired raw/catalog folder) AND `Health_Fitness/.agents/cache/garmin_fit/*.fit`
+    across the full `[ride_start_utc, ride_end_utc]` ride window (supporting multi-part & combined rides).
     """
-    try:
-        import fitdecode  # type: ignore
-    except ImportError:
-        return None, []
+    from agvs_core.telemetry_gpx import load_matching_garmin_fit_bundle
 
-    if not GARMIN_FIT_CACHE_DIR.exists():
-        return None, []
+    return load_matching_garmin_fit_bundle(
+        ride_start_utc,
+        ride_end_utc,
+        project_dir=project_dir,
+        fit_cache_dir=GARMIN_FIT_CACHE_DIR,
+        include_cache=True,
+    )
 
-    # Filter candidate .fit files modified around or after the ride, or inspect session header
-    best_fit: Optional[Path] = None
-    for fp in sorted(GARMIN_FIT_CACHE_DIR.glob("*.fit"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]:
-        try:
-            with fitdecode.FitReader(str(fp)) as fr:
-                for frame in fr:
-                    if isinstance(frame, fitdecode.FitDataMessage) and frame.name == "session":
-                        st = None
-                        for f in frame.fields:
-                            if f.name == "start_time" and isinstance(f.value, dt.datetime):
-                                st = f.value.astimezone(dt.timezone.utc) if f.value.tzinfo else f.value.replace(tzinfo=dt.timezone.utc)
-                                break
-                        if st and abs((st - ride_start_utc).total_seconds()) <= 900:
-                            best_fit = fp
-                        break
-            if best_fit:
-                break
-        except Exception:
-            continue
 
-    if not best_fit:
-        return None, []
-
-    records: List[Dict[str, Any]] = []
-    with fitdecode.FitReader(str(best_fit)) as fr:
-        for frame in fr:
-            if not isinstance(frame, fitdecode.FitDataMessage) or frame.name != "record":
-                continue
-            row: Dict[str, Any] = {}
-            for f in frame.fields:
-                if f.value is None:
-                    continue
-                if f.name == "timestamp" and isinstance(f.value, dt.datetime):
-                    row["utc"] = f.value.astimezone(dt.timezone.utc) if f.value.tzinfo else f.value.replace(tzinfo=dt.timezone.utc)
-                elif f.name == "power":
-                    row["power"] = int(f.value)
-                elif f.name == "heart_rate":
-                    row["hr"] = int(f.value)
-                elif f.name in ("stamina", "unknown_138"):
-                    try:
-                        v = int(f.value)
-                        if 0 <= v <= 100:
-                            row["stamina"] = v
-                    except (TypeError, ValueError):
-                        pass
-                elif f.name in ("stamina_potential", "unknown_137"):
-                    try:
-                        v = int(f.value)
-                        if 0 <= v <= 100:
-                            row["stamina_potential"] = v
-                    except (TypeError, ValueError):
-                        pass
-                elif f.name in ("performance_condition", "unknown_90"):
-                    try:
-                        v = int(f.value)
-                        if -25 <= v <= 25:
-                            row["perf_cond"] = v
-                    except (TypeError, ValueError):
-                        pass
-            if "utc" in row:
-                records.append(row)
-
-    return best_fit, records
+def _load_matching_garmin_fit_records(
+    ride_start_utc: dt.datetime,
+    *,
+    ride_end_utc: Optional[dt.datetime] = None,
+    project_dir: Optional[Path] = None,
+) -> Tuple[Optional[Path], List[Dict[str, Any]]]:
+    """
+    Backwards-compatible wrapper returning `(primary_fit_path, merged_1hz_records)` across
+    local `<project_dir>/*.fit` and `Health_Fitness/.agents/cache/garmin_fit/*.fit`.
+    """
+    bundle = _load_matching_garmin_fit_bundle(
+        ride_start_utc,
+        ride_end_utc=ride_end_utc,
+        project_dir=project_dir,
+    )
+    fit_files = bundle.get("fit_files") or []
+    return (fit_files[0] if fit_files else None), list(bundle.get("records") or [])
 
 
 def _summarize_fit_window(records: List[Dict[str, Any]], start_utc: dt.datetime, end_utc: dt.datetime) -> Optional[Dict[str, Any]]:
@@ -909,6 +905,7 @@ def _summarize_fit_window(records: List[Dict[str, Any]], start_utc: dt.datetime,
     if not win:
         return None
     powers = [r["power"] for r in win if "power" in r]
+    spds_mph = [float(r["speed_mph"]) for r in win if r.get("speed_mph") is not None]
     stams = [r["stamina"] for r in win if "stamina" in r]
     pconds = [r["perf_cond"] for r in win if "perf_cond" in r]
 
@@ -919,6 +916,7 @@ def _summarize_fit_window(records: List[Dict[str, Any]], start_utc: dt.datetime,
     return {
         "max_power_1s_w": max(powers) if powers else None,
         "peak_15s_avg_w": peak_15s_w,
+        "max_speed_mph": round(max(spds_mph), 2) if spds_mph else None,
         "stamina_start_pct": stams[0] if stams else None,
         "stamina_end_pct": stams[-1] if stams else None,
         "stamina_min_pct": min(stams) if stams else None,
@@ -939,6 +937,43 @@ def _resolve_manifest_path(project_dir: str) -> Path:
     raise FileNotFoundError(f"Could not find project_manifest.json for {project_dir}")
 
 
+def _infer_project_local_ride_date(manifest_dir: Path, manifest: Dict[str, Any]) -> Optional[str]:
+    """
+    Infers the true local ride date `YYYY-MM-DD` for a project:
+      1. Primary GPX/FIT ground-truth ride timestamp converted to local ride timezone
+         (handling projects like `2026-12-28_Last_Ride_Z4_Intervals` whose GPX/FIT was ridden on `2026-12-29`),
+      2. Fallback to `YYYY-MM-DD` prefix of `project_name` / folder name.
+    """
+    from zoneinfo import ZoneInfo
+
+    try:
+        from agvs_core.telemetry_gpx import _resolve_candidate_project_fit_dirs, select_primary_ride_gpx
+        import xml.etree.ElementTree as ET
+
+        for cand_d in _resolve_candidate_project_fit_dirs(manifest_dir):
+            primary_gpx, _ = select_primary_ride_gpx(cand_d, project_name=manifest.get("project_name") or manifest_dir.name)
+            if primary_gpx and primary_gpx.exists():
+                root = ET.parse(primary_gpx).getroot()
+                for trkpt in root.iter():
+                    if not trkpt.tag.endswith("trkpt"):
+                        continue
+                    lat = float(trkpt.attrib.get("lat", 0.0))
+                    lon = float(trkpt.attrib.get("lon", 0.0))
+                    for ch in trkpt.iter():
+                        if ch.tag.split("}")[-1] == "time" and ch.text:
+                            ts_u = parse_iso_utc(ch.text.strip())
+                            tz_n = "Europe/Madrid" if (35.0 <= lat <= 45.0 and -10.0 <= lon <= 15.0) else "America/Los_Angeles"
+                            return ts_u.astimezone(ZoneInfo(tz_n)).date().isoformat()
+                    break
+    except Exception:
+        pass
+
+    proj_name = str(manifest.get("project_name") or manifest_dir.name)
+    if len(proj_name) >= 10 and proj_name[4] == "-" and proj_name[7] == "-":
+        return proj_name[:10]
+    return None
+
+
 def match_segments_to_clips(
     project_dir: str,
     activity_id: Optional[int] = None,
@@ -950,16 +985,14 @@ def match_segments_to_clips(
     Pairs Strava segment efforts for a ride directly against `ranger-sync`-aligned
     `VIDEO_*.MP4` / `IMG_*.MOV` clips in `project_manifest.json`, computing exact
     `[src_in_s, src_out_s]` in-clip timecodes AND fusing Edge 1040 `.FIT` Firstbeat
-    Stamina (`start% -> end%`) & 1s/15s peak power!
+    Stamina (`start% -> end%`), 1Hz ground-truth speed, & 1s/15s peak power!
     """
     manifest_path = _resolve_manifest_path(project_dir)
     manifest = json.loads(manifest_path.read_text())
 
-    # Infer ride date from project folder name (`YYYY-MM-DD_*`) if neither activity_id nor date given
+    # Infer ride date from primary GPX/FIT ground truth first, falling back to folder `YYYY-MM-DD_*`
     if activity_id is None and not date:
-        proj_name = str(manifest.get("project_name") or manifest_path.parent.name)
-        if len(proj_name) >= 10 and proj_name[4] == "-" and proj_name[7] == "-":
-            date = proj_name[:10]
+        date = _infer_project_local_ride_date(manifest_path.parent, manifest)
 
     ride_data = get_ride_segment_highlights(
         activity_id=activity_id,
@@ -968,7 +1001,20 @@ def match_segments_to_clips(
         refresh=refresh,
     )
     ride_start_utc = parse_iso_utc(ride_data["start_date_utc"])
-    fit_path, fit_records = _load_matching_garmin_fit_records(ride_start_utc)
+    all_effs = ride_data.get("all_segment_efforts") or []
+    ride_end_utc = (
+        max(parse_iso_utc(e["end_utc"]) for e in all_effs) + dt.timedelta(minutes=20)
+        if all_effs
+        else (ride_start_utc + dt.timedelta(hours=5))
+    )
+    fit_bundle = _load_matching_garmin_fit_bundle(
+        ride_start_utc,
+        ride_end_utc=ride_end_utc,
+        project_dir=manifest_path.parent,
+    )
+    fit_files = fit_bundle.get("fit_files") or []
+    fit_path = fit_files[0] if fit_files else None
+    fit_records = list(fit_bundle.get("records") or [])
 
     # Index all video clips with UTC `[clip_start, clip_end]`
     video_clips: List[Dict[str, Any]] = []
@@ -1066,6 +1112,19 @@ def match_segments_to_clips(
         }
         matched_results.append(enriched)
 
+    strava_max_mph = float(ride_data.get("strava_max_speed_mph") or 0.0)
+    fit_max_mph = (
+        float(fit_bundle["max_speed_mph"])
+        if float(fit_bundle.get("max_speed_mph") or 0.0) > 0
+        else ride_data.get("garmin_fit_max_speed_mph")
+    )
+    eff_max_mph = max(float(fit_max_mph or 0.0), strava_max_mph)
+    smoothing_delta_mph = (
+        round(float(fit_max_mph) - strava_max_mph, 2)
+        if (fit_max_mph is not None and strava_max_mph > 0 and (float(fit_max_mph) - strava_max_mph) >= 0.05)
+        else 0.0
+    )
+
     return {
         "project_name": manifest.get("project_name"),
         "manifest_path": str(manifest_path.relative_to(STUDIO_ROOT)) if manifest_path.is_relative_to(STUDIO_ROOT) else str(manifest_path),
@@ -1074,6 +1133,13 @@ def match_segments_to_clips(
         "verified_weather": ride_data.get("verified_weather"),
         "garmin_fit_fused": bool(fit_path),
         "garmin_fit_file": fit_path.name if fit_path else None,
+        "garmin_fit_files": [fp.name for fp in fit_files],
+        "garmin_fit_laps_count": len(fit_bundle.get("laps") or []),
+        "max_speed_mph": eff_max_mph,
+        "max_speed_source": "garmin_fit" if (fit_max_mph and float(fit_max_mph) >= strava_max_mph) else "strava_velocity_smooth_5s",
+        "garmin_fit_max_speed_mph": fit_max_mph,
+        "strava_max_speed_mph": strava_max_mph,
+        "strava_5s_smoothing_delta_mph": smoothing_delta_mph,
         "matched_segments_count": sum(1 for x in matched_results if x["matched_clips"]),
         "segments": matched_results,
     }
@@ -1338,9 +1404,7 @@ def resolve_project_strava_activity(
         return None
 
     if activity_id is None and not date:
-        proj_name = str(manifest.get("project_name") or manifest_path.parent.name)
-        if len(proj_name) >= 10 and proj_name[4] == "-" and proj_name[7] == "-":
-            date = proj_name[:10]
+        date = _infer_project_local_ride_date(manifest_path.parent, manifest)
 
     if activity_id is None and not date:
         return None
@@ -1348,11 +1412,13 @@ def resolve_project_strava_activity(
     try:
         detail = find_activity_by_date_or_recent(activity_id=activity_id, date=date, refresh=False)
         aid = int(detail["id"])
+        s_max_mps = float(detail.get("max_speed") or 0.0)
         return {
             "activity_id": aid,
             "name": detail.get("name"),
             "sport_type": detail.get("sport_type") or detail.get("type"),
             "strava_url": f"https://www.strava.com/activities/{aid}",
+            "strava_max_speed_mph": round(s_max_mps * 2.2369362920544, 2) if s_max_mps > 0 else None,
         }
     except Exception:
         return None

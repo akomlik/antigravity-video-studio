@@ -1443,9 +1443,14 @@ def _collect_timeline_telemetry_samples(
                 for p in pts:
                     if w_st <= p["time"] <= w_ed:
                         tl_t = st_tl + (p["time"] - w_st).total_seconds()
+                        pt_mph = (
+                            float(p["spd_mph_exact"])
+                            if p.get("spd_mph_exact") is not None
+                            else float(p.get("speed_mph", p.get("spd_mph", float(p.get("speed_kmh", 0.0)) * 0.621371)))
+                        )
                         samples.append({
                             "tl_s": round(tl_t, 2),
-                            "speed_mph": round(float(p.get("speed_kmh", 0.0)) * 0.621371, 2),
+                            "speed_mph": round(pt_mph, 2),
                             "power_w": float(p.get("power") or 0.0),
                         })
                         added_gpx = True

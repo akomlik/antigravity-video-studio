@@ -37,15 +37,76 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agvs_core.config import (
     find_binary,
     get_studio_root,
+    load_config,
     resolve_bgm_track_path,
     resolve_media_path,
     resolve_studio_path,
 )
+
+FLICKR_SAFE_MAX_SIZE_MB = 980
+FLICKR_MIN_CLEAN_4K_CAP_MBPS = 20.0  # Broadcast-clean 4K 30fps floor (~390s / 6m30s under ~946 MiB)
+FLICKR_MAX_4K_CAP_MBPS = 42.0
+FLICKR_4K_CAP_TARGET_RATIO = 0.965   # 980 * 0.965 = ~946 MiB (~992 MB decimal, matching flickr_pub.py)
+NATIVE_4K_MB_PER_SEC = 5.75  # ~48 Mbps FilmCraft Adaptive High Bitrate 4K VideoToolbox (184.15s -> ~1,051 MiB)
+HD_1080P_MB_PER_SEC = 1.45  # ~12 Mbps 1080p export (~266 MiB @ 184s; adaptive-capped <= 925 MiB on long films)
+VERTICAL_9X16_MB_PER_SEC = 1.85
+
+
+def projected_native_4k_mb(duration_s: float, actual_4k_size_mb: Optional[float] = None) -> int:
+    """Estimates native unconstrained 4K UHD MP4 size in MiB (or returns actual 4K export size when known)."""
+    if actual_4k_size_mb is not None and float(actual_4k_size_mb) > 0:
+        return max(1, round(float(actual_4k_size_mb)))
+    if not duration_s or duration_s <= 0:
+        return 0
+    return max(1, round(float(duration_s) * NATIVE_4K_MB_PER_SEC))
+
+
+def can_fit_clean_4k_within_cap(
+    duration_s: float,
+    max_size_mb: int = FLICKR_SAFE_MAX_SIZE_MB,
+    actual_4k_size_mb: Optional[float] = None,
+) -> bool:
+    """
+    True when a movie fits under `max_size_mb` in 4K UHD either natively (Regime A, <= ~2m50s)
+    or via smart rate-capped 4K at >= 20.0 Mbps (Regime B, <= ~390s / 6m30s).
+    """
+    est_native_4k_mb = projected_native_4k_mb(duration_s, actual_4k_size_mb=actual_4k_size_mb)
+    if est_native_4k_mb <= 0:
+        return False
+    if est_native_4k_mb <= max_size_mb:
+        return True
+    if duration_s and float(duration_s) > 0:
+        cap_target_mb = max(1, round(max_size_mb * FLICKR_4K_CAP_TARGET_RATIO))
+        raw_cap_mbps = ((cap_target_mb * 8.388608) / float(duration_s)) - 0.32
+        return raw_cap_mbps >= FLICKR_MIN_CLEAN_4K_CAP_MBPS
+    return False
+
+
+def projected_1080p_mb(duration_s: float) -> int:
+    """Estimates 1080p HD MP4 size in MiB (adaptive-capped below 925 MiB for Flickr safety)."""
+    if not duration_s or duration_s <= 0:
+        return 0
+    return min(925, max(1, round(float(duration_s) * HD_1080P_MB_PER_SEC)))
+
+
+def estimate_file_size_mb(
+    duration_s: float,
+    resolution: str,
+    actual_4k_size_mb: Optional[float] = None,
+) -> int:
+    """Duration-aware MiB estimate matching Cockpit Part 2 client-side JS."""
+    if resolution == "4k_uhd":
+        return projected_native_4k_mb(duration_s, actual_4k_size_mb=actual_4k_size_mb)
+    if not duration_s or duration_s <= 0:
+        return 0
+    if resolution == "9x16_vertical":
+        return max(1, round(float(duration_s) * VERTICAL_9X16_MB_PER_SEC))
+    return projected_1080p_mb(duration_s)
 
 
 class TierOptionSpec(BaseModel):
@@ -60,6 +121,21 @@ class CockpitControllingIdeaOption(BaseModel):
     label: str = Field(description="Short angle name, e.g. 'Coach Plan vs. Tailwind Temptation (Recommended)'")
     idea: str = Field(description="1-2 sentence overarching Controlling Idea (Сверхзадача) statement")
     tone_note: str = Field(default="", description="Optional note on how this angle shapes VO, music & title focus")
+    linked_treatments: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional map of treatment group_id -> option_id to auto-select when this idea is chosen",
+    )
+    drop_scenes: list[str] = Field(
+        default_factory=list,
+        description="Optional scene IDs (e.g. ['TL-01']) to uncheck when this idea is chosen; non-dropped scenes re-enable",
+    )
+    scene_tier: Optional[str] = Field(
+        default=None,
+        description="Optional tier override ('short', 'medium', or 'full') applied when this idea is chosen",
+    )
+
+
+ControllingIdeaOption = CockpitControllingIdeaOption
 
 
 class CockpitMusicCandidate(BaseModel):
@@ -197,6 +273,10 @@ class CockpitPlatformColumn(BaseModel):
     )
     resolution: Literal["4k_uhd", "1080p_hd", "9x16_vertical"] = "4k_uhd"
     max_size_mb: Optional[int] = Field(default=None, description="Platform upload size cap in MB (e.g. 980 for Flickr)")
+    auto_resolution_by_cap: bool = Field(
+        default=True,
+        description="When True and max_size_mb is set, auto-select 4k_uhd when projected 4K fits cap, else 1080p_hd",
+    )
     visibility: str = "unlisted"
     visibility_options: list[PlatformVisibilityOption] = Field(default_factory=list)
     supports_flip_queue: bool = True
@@ -280,11 +360,20 @@ class CockpitPackagingSpec(BaseModel):
         description="Optional pre-existing custom teaser line on Strava for 'Leave As-Is'",
     )
     timeline_duration_s: float = 0.0
+    actual_4k_size_mb: Optional[float] = Field(
+        default=None,
+        description="Optional actual rendered 4K MP4 size in MiB on disk (overrides 4K bitrate estimate when > 0)",
+    )
     qa_summary: str = ""
     thumbnails: list[CockpitThumbnailPreview] = Field(default_factory=list)
 
 
-def default_platform_columns(next_en_slot: str = "", next_ru_slot: str = "") -> list[CockpitPlatformColumn]:
+def default_platform_columns(
+    next_en_slot: str = "",
+    next_ru_slot: str = "",
+    duration_s: float = 0.0,
+    actual_4k_size_mb: Optional[float] = None,
+) -> list[CockpitPlatformColumn]:
     yt_vis = [
         PlatformVisibilityOption(value="unlisted", label="Unlisted (Default staging)"),
         PlatformVisibilityOption(value="public", label="Public (Immediate)"),
@@ -297,6 +386,11 @@ def default_platform_columns(next_en_slot: str = "", next_ru_slot: str = "") -> 
         PlatformVisibilityOption(value="family", label="Family Only"),
         PlatformVisibilityOption(value="private", label="Private (Only Me)"),
     ]
+    flickr_res: Literal["4k_uhd", "1080p_hd"] = (
+        "4k_uhd"
+        if can_fit_clean_4k_within_cap(duration_s, FLICKR_SAFE_MAX_SIZE_MB, actual_4k_size_mb=actual_4k_size_mb)
+        else "1080p_hd"
+    )
     return [
         CockpitPlatformColumn(
             platform_id="youtube_en",
@@ -332,8 +426,9 @@ def default_platform_columns(next_en_slot: str = "", next_ru_slot: str = "") -> 
             icon_badge="FLICKR",
             enabled=True,
             audio_track="ru",
-            resolution="1080p_hd",
-            max_size_mb=980,
+            resolution=flickr_res,
+            max_size_mb=FLICKR_SAFE_MAX_SIZE_MB,
+            auto_resolution_by_cap=True,
             visibility="public",
             visibility_options=flickr_vis,
             supports_flip_queue=False,
@@ -354,6 +449,7 @@ class CockpitSpec(BaseModel):
     controlling_idea_options: list[CockpitControllingIdeaOption] = Field(default_factory=list)
     selected_controlling_idea_id: str = ""
     raw_dir: Optional[str] = None
+    actual_4k_size_mb: Optional[float] = None
     settings: CockpitCreativeSettings = Field(default_factory=CockpitCreativeSettings)
     music_candidates: list[CockpitMusicCandidate] = Field(default_factory=list)
     treatment_groups: list[CockpitTreatmentGroup] = Field(default_factory=list)
@@ -361,6 +457,68 @@ class CockpitSpec(BaseModel):
     scenes: list[CockpitSceneRow] = Field(default_factory=list)
     packaging: CockpitPackagingSpec = Field(default_factory=CockpitPackagingSpec)
     platforms: list[CockpitPlatformColumn] = Field(default_factory=default_platform_columns)
+
+    @model_validator(mode="after")
+    def _sync_dynamic_platform_defaults(self) -> "CockpitSpec":
+        if self.actual_4k_size_mb and not self.packaging.actual_4k_size_mb:
+            self.packaging.actual_4k_size_mb = float(self.actual_4k_size_mb)
+        _sync_spec_auto_platform_resolutions(self)
+        return self
+
+
+def _infer_spec_projected_duration_s(spec: CockpitSpec) -> float:
+    """Computes projected movie runtime in seconds from built timeline_duration_s or active scene tiers."""
+    if spec.stage == "publish" and spec.packaging.timeline_duration_s > 0:
+        return float(spec.packaging.timeline_duration_s)
+    if spec.scenes:
+        any_cascade = any(
+            bool(o.linked_treatments or o.drop_scenes or o.scene_tier)
+            for o in spec.controlling_idea_options
+        )
+        active_opt: Optional[CockpitControllingIdeaOption] = None
+        if any_cascade and spec.controlling_idea_options:
+            sel_id = spec.selected_controlling_idea_id
+            active_opt = next((o for o in spec.controlling_idea_options if o.id == sel_id), None)
+            if active_opt is None and spec.controlling_idea:
+                active_opt = next(
+                    (o for o in spec.controlling_idea_options if o.idea.strip() == spec.controlling_idea.strip()),
+                    None,
+                )
+            if active_opt is None and not spec.controlling_idea:
+                active_opt = spec.controlling_idea_options[0]
+        drop_set = set(active_opt.drop_scenes) if active_opt else set()
+        tier_override = (
+            active_opt.scene_tier
+            if (active_opt and active_opt.scene_tier in ("short", "medium", "full"))
+            else None
+        )
+        total_s = 0.0
+        for sc in spec.scenes:
+            if sc.id in drop_set:
+                continue
+            tier_key = tier_override or sc.default_tier or "medium"
+            tier_spec: TierOptionSpec = getattr(sc, tier_key, sc.medium)
+            if tier_spec.s > 0:
+                total_s += float(tier_spec.s)
+        if total_s > 0:
+            return total_s
+    return float(spec.packaging.timeline_duration_s or 0.0)
+
+
+def _sync_spec_auto_platform_resolutions(spec: CockpitSpec) -> None:
+    """Snaps capped landscape columns (e.g. Flickr 980 MB) to 4k_uhd across Regimes A & B (<= ~6m30s), else 1080p_hd."""
+    eff_dur_s = _infer_spec_projected_duration_s(spec)
+    est_4k_mb = projected_native_4k_mb(eff_dur_s, actual_4k_size_mb=spec.packaging.actual_4k_size_mb)
+    if est_4k_mb <= 0:
+        return
+    for col in spec.platforms:
+        if col.max_size_mb and col.auto_resolution_by_cap and col.resolution in ("4k_uhd", "1080p_hd"):
+            fits_4k = can_fit_clean_4k_within_cap(
+                eff_dur_s,
+                col.max_size_mb,
+                actual_4k_size_mb=spec.packaging.actual_4k_size_mb,
+            )
+            col.resolution = "4k_uhd" if fits_4k else "1080p_hd"
 
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".tif", ".tiff"}
@@ -1208,6 +1366,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       grid.innerHTML = "";
       IDEA_OPTIONS.forEach((opt) => {
         const isSel = selectedIdeaId === opt.id;
+        const cascadeHint = formatIdeaCascadeHint(opt);
         const card = document.createElement("button");
         card.type = "button";
         card.onclick = () => pickControllingIdea(opt.id);
@@ -1224,8 +1383,21 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
             <p class="text-xs leading-relaxed text-[var(--foreground)]">${opt.idea}</p>
           </div>
-          ${opt.tone_note ? `<div class="text-xs font-mono text-[var(--muted-foreground)] pt-1 border-t border-[var(--card-border)]">${opt.tone_note}</div>` : ""}
+          ${(opt.tone_note || cascadeHint) ? `
+          <div class="space-y-1 pt-1 border-t border-[var(--card-border)]">
+            ${opt.tone_note ? `<div class="text-xs font-mono text-[var(--muted-foreground)]">${opt.tone_note}</div>` : ""}
+            ${cascadeHint ? `<div class="text-[11px] font-mono text-[var(--primary)]">${cascadeHint}</div>` : ""}
+          </div>` : ""}
         `;
+        const radio = card.querySelector("input[type='radio']");
+        if (radio) {
+          radio.value = opt.id;
+          radio.onclick = (ev) => {
+            ev.stopPropagation();
+            pickControllingIdea(opt.id);
+          };
+          radio.onchange = () => pickControllingIdea(opt.id);
+        }
         grid.appendChild(card);
       });
     }
@@ -1238,8 +1410,13 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       const ta = document.getElementById("inpCustomIdea");
       if (ta) ta.value = activeControllingIdea;
       syncHeaderControllingIdea();
+      applyControllingIdeaCascade(opt, true);
       renderControllingIdeas();
       updateSummaryAndRecipe();
+    }
+
+    function selectIdea(optId) {
+      pickControllingIdea(optId);
     }
 
     function onCustomIdeaInput(val) {
@@ -1324,6 +1501,118 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     let playingMusicId = null;
     let modalContext = null; // { group: 'scenes'|'stills'|'treatment'|'thumbs', gIdx?: number, index: number }
 
+    const IDEA_HAS_LINKED_TREATMENTS = IDEA_OPTIONS.some(
+      o => o && o.linked_treatments && typeof o.linked_treatments === "object" && Object.keys(o.linked_treatments).length > 0
+    );
+    const IDEA_HAS_DROP_SCENES = IDEA_OPTIONS.some(
+      o => o && Array.isArray(o.drop_scenes) && o.drop_scenes.length > 0
+    );
+    const IDEA_HAS_SCENE_TIER = IDEA_OPTIONS.some(
+      o => o && typeof o.scene_tier === "string" && ["short", "medium", "full"].includes(o.scene_tier)
+    );
+    const IDEA_HAS_CASCADE = IDEA_HAS_LINKED_TREATMENTS || IDEA_HAS_DROP_SCENES || IDEA_HAS_SCENE_TIER;
+
+    const LINKED_TREATMENT_DEFAULTS = {};
+    IDEA_OPTIONS.forEach(o => {
+      if (o && o.linked_treatments && typeof o.linked_treatments === "object") {
+        Object.keys(o.linked_treatments).forEach(gid => {
+          if (!(gid in LINKED_TREATMENT_DEFAULTS)) {
+            const grp = TREATMENT_GROUPS.find(g => g.group_id === gid);
+            if (grp) LINKED_TREATMENT_DEFAULTS[gid] = grp.selected_option_id;
+          }
+        });
+      }
+    });
+
+    function formatIdeaCascadeHint(opt) {
+      if (!opt || !IDEA_HAS_CASCADE) return "";
+      const parts = [];
+      if (typeof opt.scene_tier === "string" && ["short", "medium", "full"].includes(opt.scene_tier)) {
+        parts.push(`tier → ${opt.scene_tier}`);
+      }
+      const drops = Array.isArray(opt.drop_scenes) ? opt.drop_scenes.filter(Boolean) : [];
+      if (drops.length > 0) {
+        parts.push(`unchecks ${drops.join(", ")}`);
+      } else if (IDEA_HAS_DROP_SCENES && SCENES.length > 0) {
+        parts.push(`keeps all ${SCENES.length} scenes`);
+      }
+      const lt = (opt.linked_treatments && typeof opt.linked_treatments === "object") ? opt.linked_treatments : {};
+      const ltKeys = Object.keys(lt);
+      if (ltKeys.length > 0) {
+        parts.push(`syncs ${ltKeys.length === 1 ? "linked visual choice" : `${ltKeys.length} visual choices`}`);
+      }
+      return parts.length > 0 ? `⚡ Auto-syncs: ${parts.join(" • ")}` : "";
+    }
+
+    function syncCurrentPresetName() {
+      const presetLabels = {
+        short: "Short · YT Performance",
+        medium: "Medium · Recommended",
+        full: "Full Set · Documentary"
+      };
+      for (const k of ["short", "medium", "full"]) {
+        const matches = SCENES.length > 0 && SCENES.every((sc, i) => {
+          const wantOn = Boolean(sc[k] && sc[k].s > 0);
+          return sceneState[i].enabled === wantOn && (!wantOn || sceneState[i].tier === k);
+        });
+        if (matches) {
+          currentPresetName = presetLabels[k];
+          return;
+        }
+      }
+      currentPresetName = "Custom Mix";
+    }
+
+    function applyControllingIdeaCascade(opt, shouldRender = true) {
+      if (!opt || !IDEA_HAS_CASCADE) return;
+      const lt = (opt.linked_treatments && typeof opt.linked_treatments === "object") ? opt.linked_treatments : {};
+      Object.keys(LINKED_TREATMENT_DEFAULTS).forEach(gid => {
+        const targetOptId = lt[gid] || LINKED_TREATMENT_DEFAULTS[gid];
+        const grp = TREATMENT_GROUPS.find(g => g.group_id === gid);
+        if (grp && targetOptId && (grp.options.length === 0 || grp.options.some(o => o.id === targetOptId))) {
+          grp.selected_option_id = targetOptId;
+        }
+      });
+      Object.entries(lt).forEach(([gid, targetOptId]) => {
+        const grp = TREATMENT_GROUPS.find(g => g.group_id === gid);
+        if (grp && targetOptId && (grp.options.length === 0 || grp.options.some(o => o.id === targetOptId))) {
+          grp.selected_option_id = targetOptId;
+        }
+      });
+
+      const tierOverride = (typeof opt.scene_tier === "string" && ["short", "medium", "full"].includes(opt.scene_tier))
+        ? opt.scene_tier
+        : null;
+      const dropSet = new Set(Array.isArray(opt.drop_scenes) ? opt.drop_scenes : []);
+      SCENES.forEach((sc, i) => {
+        if (tierOverride && sc[tierOverride]) {
+          sceneState[i].tier = tierOverride;
+        } else if (IDEA_HAS_SCENE_TIER && !tierOverride) {
+          const dt = sc.default_tier || "medium";
+          if (sc[dt]) sceneState[i].tier = dt;
+        }
+        if (dropSet.has(sc.id)) {
+          sceneState[i].enabled = false;
+        } else {
+          if (!sc[sceneState[i].tier] || sc[sceneState[i].tier].s === 0) {
+            const dt = sc.default_tier || "medium";
+            if (sc[dt] && sc[dt].s > 0) sceneState[i].tier = dt;
+            else if (sc.medium && sc.medium.s > 0) sceneState[i].tier = "medium";
+            else if (sc.full && sc.full.s > 0) sceneState[i].tier = "full";
+            else if (sc.short && sc.short.s > 0) sceneState[i].tier = "short";
+          }
+          sceneState[i].enabled = Boolean(sc[sceneState[i].tier] && sc[sceneState[i].tier].s > 0);
+        }
+      });
+      syncCurrentPresetName();
+
+      if (shouldRender) {
+        renderTreatments();
+        renderScenes();
+        renderPlatforms();
+      }
+    }
+
     function fmtTime(sec) {
       const n = Math.round(sec || 0);
       if (n <= 0) return "0s";
@@ -1342,12 +1631,85 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       return PACKAGING.timeline_duration_s || SPEC.timeline_duration_s || 0;
     }
 
+    const NATIVE_4K_MB_PER_SEC = 5.75; // ~48 Mbps FilmCraft Adaptive High Bitrate 4K VideoToolbox (~1,051 MiB @ 184s)
+    const HD_1080P_MB_PER_SEC = 1.45;  // ~12 Mbps 1080p export (~266 MiB @ 184s; adaptive-capped <= 925 MiB on long films)
+    const VERTICAL_9X16_MB_PER_SEC = 1.85;
+    const MIN_CLEAN_4K_CAP_MBPS = 20.0; // Broadcast-clean 4K 30fps floor (~390s / 6m30s under ~946 MiB)
+    const MAX_4K_CAP_MBPS = 42;
+    const CAP_TARGET_RATIO = 0.965;     // 980 * 0.965 = ~946 MiB (~992 MB decimal, matching flickr_pub.py)
+
+    function fmtMb(mb) {
+      return Math.round(mb || 0).toLocaleString("en-US");
+    }
+
     function estimateFileSizeMb(durSec, resKey) {
+      const actual4k = Number(PACKAGING.actual_4k_size_mb || SPEC.actual_4k_size_mb || 0);
+      if (resKey === "4k_uhd") {
+        if (actual4k > 0) {
+          const baseDur = Number(PACKAGING.timeline_duration_s || SPEC.timeline_duration_s || 0);
+          if (STAGE === "publish" || baseDur <= 0 || !durSec || Math.abs(durSec - baseDur) < 0.5) {
+            return Math.max(1, Math.round(actual4k));
+          }
+          return Math.max(1, Math.round(actual4k * (durSec / baseDur)));
+        }
+        if (!durSec || durSec <= 0) return 0;
+        return Math.max(1, Math.round(durSec * NATIVE_4K_MB_PER_SEC));
+      }
       if (!durSec || durSec <= 0) return 0;
-      // Calibrated on AGVS VideoToolbox exports: 4K ~ 23.5 Mbps (~2.94 MB/s); 1080p Flickr adaptive capped <= 930 MB (~0.96 MB/s on 14m)
-      if (resKey === "4k_uhd") return Math.round(durSec * 2.85);
-      if (resKey === "9x16_vertical") return Math.round(durSec * 1.35);
-      return Math.min(925, Math.round(durSec * 0.98));
+      if (resKey === "9x16_vertical") return Math.max(1, Math.round(durSec * VERTICAL_9X16_MB_PER_SEC));
+      return Math.min(925, Math.max(1, Math.round(durSec * HD_1080P_MB_PER_SEC)));
+    }
+
+    function evaluate4kCapRegime(durSec, maxSizeMb) {
+      const estNative4kMb = estimateFileSizeMb(durSec, "4k_uhd");
+      if (!maxSizeMb || estNative4kMb <= 0) {
+        return { regime: "uncapped", estNative4kMb, cappedMb: estNative4kMb, capMbps: 0, fits4k: true };
+      }
+      if (estNative4kMb <= maxSizeMb) {
+        return { regime: "native_fits", estNative4kMb, cappedMb: estNative4kMb, capMbps: 0, fits4k: true };
+      }
+      const capTargetMb = Math.max(1, Math.round(maxSizeMb * CAP_TARGET_RATIO));
+      const rawCapMbps = durSec > 0 ? ((capTargetMb * 8.388608) / durSec) - 0.32 : 0;
+      if (rawCapMbps >= MIN_CLEAN_4K_CAP_MBPS) {
+        const displayMbps = Math.min(MAX_4K_CAP_MBPS, Math.max(20, Math.round(rawCapMbps)));
+        const effCappedMb = Math.min(
+          capTargetMb,
+          Math.max(1, Math.round(((displayMbps + 0.32) * durSec) / 8.388608))
+        );
+        return {
+          regime: "rate_capped_fits",
+          estNative4kMb,
+          cappedMb: effCappedMb,
+          capMbps: displayMbps,
+          rawCapMbps,
+          fits4k: true
+        };
+      }
+      return {
+        regime: "too_long_for_4k",
+        estNative4kMb,
+        cappedMb: capTargetMb,
+        capMbps: Math.max(1, Math.round(rawCapMbps)),
+        rawCapMbps,
+        fits4k: false
+      };
+    }
+
+    function syncAutoPlatformResolutions() {
+      const durSec = activeMovieDurationSec();
+      const est4kMb = estimateFileSizeMb(durSec, "4k_uhd");
+      if (est4kMb <= 0) return;
+      PLATFORMS.forEach(p => {
+        if (
+          p.max_size_mb &&
+          p.auto_resolution_by_cap !== false &&
+          !p._userPinnedRes &&
+          (p.resolution === "4k_uhd" || p.resolution === "1080p_hd")
+        ) {
+          const reg = evaluate4kCapRegime(durSec, p.max_size_mb);
+          p.resolution = reg.fits4k ? "4k_uhd" : "1080p_hd";
+        }
+      });
     }
 
     function updateCreativeSettings() {
@@ -1358,6 +1720,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       settings.hud_mode = document.getElementById("selHud").value;
       settings.execution_flow = document.getElementById("selFlow").value;
       applyVisibilityRules();
+      renderPlatforms();
       updateSummaryAndRecipe();
     }
 
@@ -2020,6 +2383,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
           audio_track: settings.primary_language !== "none" ? settings.primary_language : "music_only",
           resolution: "9x16_vertical",
           max_size_mb: 650,
+          auto_resolution_by_cap: false,
           visibility: "public",
           visibility_options: [{ value: "public", label: "Public Reel" }, { value: "close_friends", label: "Close Friends" }],
           supports_flip_queue: false,
@@ -2085,6 +2449,9 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 
     function updatePlatformField(pIdx, field, val) {
       PLATFORMS[pIdx][field] = val;
+      if (field === "resolution") {
+        PLATFORMS[pIdx]._userPinnedRes = true;
+      }
       if (field === "audio_track" && PLATFORMS[pIdx].enabled) {
         ensureSubtitleChecked(val);
         renderSubtitleBars();
@@ -2106,6 +2473,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function renderPlatforms() {
+      syncAutoPlatformResolutions();
       const thead = document.getElementById("platHead");
       const tbody = document.getElementById("platBody");
       if (!thead || !tbody || PLATFORMS.length === 0) return;
@@ -2160,20 +2528,71 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         },
         {
           label: "Resolution & Size",
-          sub: "Estimated from timeline length",
+          sub: "Auto-fits cap when applicable",
           cell: (p, idx) => {
-            const estMb = estimateFileSizeMb(durSec, p.resolution);
-            const overCap = p.max_size_mb && estMb > p.max_size_mb;
-            const sizeHint = durSec > 0
-              ? (overCap
-                  ? `<div class="text-xs font-mono text-[var(--warning)] mt-1">⚠️ ~${estMb} MB &gt; ${p.max_size_mb} MB cap (pick 1080p)</div>`
-                  : `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">Est. ~${estMb} MB${p.max_size_mb ? " (fits <" + p.max_size_mb + " MB)" : ""}</div>`)
-              : "";
+            const reg = evaluate4kCapRegime(durSec, p.max_size_mb);
+            const est4kMb = reg.estNative4kMb;
+            const est1080Mb = estimateFileSizeMb(durSec, "1080p_hd");
+            const est9x16Mb = estimateFileSizeMb(durSec, "9x16_vertical");
+            const estCurMb = estimateFileSizeMb(durSec, p.resolution);
+            const hasSize = est4kMb > 0;
+            const isFlickr = (p.platform_id || "").toLowerCase().includes("flickr") || p.max_size_mb === 980;
+            const capShort = isFlickr ? "1 GB" : `${p.max_size_mb} MB`;
+            const limitPhrase = isFlickr ? "Flickr 1 GB limit" : `${p.max_size_mb} MB cap`;
+
+            let opt4kLbl = "4K UHD (3840×2160)";
+            if (hasSize) {
+              if (!p.max_size_mb || reg.regime === "native_fits") {
+                opt4kLbl = `4K UHD (~${fmtMb(est4kMb)} MB)`;
+              } else if (reg.regime === "rate_capped_fits") {
+                opt4kLbl = `4K UHD (~${fmtMb(reg.cappedMb)} MB @ ${reg.capMbps} Mbps — fits &lt;${capShort})`;
+              } else {
+                opt4kLbl = `4K UHD (~${fmtMb(est4kMb)} MB — &gt;${capShort} cap, &lt;20 Mbps)`;
+              }
+            }
+            const opt1080Lbl = hasSize && durSec > 0
+              ? (p.max_size_mb && reg.regime === "too_long_for_4k"
+                  ? `1080p HD (~${fmtMb(est1080Mb)} MB — fits &lt;${capShort})`
+                  : `1080p HD (~${fmtMb(est1080Mb)} MB)`)
+              : "1080p HD (1920×1080)";
+            const opt9x16Lbl = durSec > 0
+              ? `9:16 Vertical (~${fmtMb(est9x16Mb)} MB)`
+              : "9:16 Vertical (1080×1920)";
+
+            let sizeHint = "";
+            if (hasSize && p.max_size_mb) {
+              if (p.resolution === "9x16_vertical") {
+                sizeHint = est9x16Mb > p.max_size_mb
+                  ? `<div class="text-xs font-mono text-[var(--warning)] mt-1">⚠️ ~${fmtMb(est9x16Mb)} MB exceeds ${limitPhrase}</div>`
+                  : `<div class="text-xs font-mono text-emerald-600 dark:text-emerald-400 mt-1">✓ ~${fmtMb(est9x16Mb)} MB fits ${limitPhrase}</div>`;
+              } else if (reg.regime === "native_fits") {
+                if (p.resolution === "4k_uhd") {
+                  sizeHint = `<div class="text-xs font-mono text-emerald-600 dark:text-emerald-400 mt-1">✓ 4K UHD (~${fmtMb(est4kMb)} MB native) fits ${limitPhrase} — ${p._userPinnedRes ? "preferred 4K selected" : "preferred 4K auto-selected"}</div>`;
+                } else {
+                  sizeHint = `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">ℹ️ 1080p HD (~${fmtMb(est1080Mb)} MB) selected — 4K UHD (~${fmtMb(est4kMb)} MB native) also fits ${limitPhrase}</div>`;
+                }
+              } else if (reg.regime === "rate_capped_fits") {
+                if (p.resolution === "4k_uhd") {
+                  sizeHint = `<div class="text-xs font-mono text-emerald-600 dark:text-emerald-400 mt-1">✓ 4K UHD fits ${limitPhrase} via ~${reg.capMbps} Mbps smart rate-cap (~${fmtMb(reg.cappedMb)} MB vs ~${fmtMb(est4kMb)} MB raw) — ${p._userPinnedRes ? "preferred 4K selected" : "preferred 4K auto-selected"}</div>`;
+                } else {
+                  sizeHint = `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">ℹ️ 1080p HD (~${fmtMb(est1080Mb)} MB) selected — 4K UHD also fits ${limitPhrase} via ~${reg.capMbps} Mbps smart rate-cap</div>`;
+                }
+              } else {
+                if (p.resolution === "1080p_hd") {
+                  sizeHint = `<div class="text-xs font-mono text-amber-600 dark:text-amber-400 mt-1">ℹ️ Movie length exceeds clean 4K &lt;${capShort} budget (&lt;20 Mbps) — 1080p HD (~${fmtMb(est1080Mb)} MB) ${p._userPinnedRes ? "selected" : "auto-selected"}</div>`;
+                } else {
+                  sizeHint = `<div class="text-xs font-mono text-[var(--warning)] mt-1">⚠️ Movie length exceeds clean 4K &lt;${capShort} budget (&lt;20 Mbps; ~${fmtMb(est4kMb)} MB raw) — uploader will auto-downscale to 1080p (&lt;${p.max_size_mb} MB)</div>`;
+                }
+              }
+            } else if (hasSize && estCurMb > 0) {
+              sizeHint = `<div class="text-xs font-mono text-[var(--muted-foreground)] mt-1">Est. ~${fmtMb(estCurMb)} MB</div>`;
+            }
+
             return `
               <select ${!p.enabled ? "disabled" : ""} onchange="updatePlatformField(${idx}, 'resolution', this.value)" class="w-full rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
-                <option value="4k_uhd" ${p.resolution === "4k_uhd" ? "selected" : ""}>4K UHD (3840×2160)</option>
-                <option value="1080p_hd" ${p.resolution === "1080p_hd" ? "selected" : ""}>1080p HD (1920×1080)</option>
-                <option value="9x16_vertical" ${p.resolution === "9x16_vertical" ? "selected" : ""}>9:16 Vertical (1080×1920)</option>
+                <option value="4k_uhd" ${p.resolution === "4k_uhd" ? "selected" : ""}>${opt4kLbl}</option>
+                <option value="1080p_hd" ${p.resolution === "1080p_hd" ? "selected" : ""}>${opt1080Lbl}</option>
+                <option value="9x16_vertical" ${p.resolution === "9x16_vertical" ? "selected" : ""}>${opt9x16Lbl}</option>
               </select>
               ${sizeHint}
             `;
@@ -2597,6 +3016,7 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
         lines.push(`synced_chat_sidebar: "${deriveTightChatTitle(SPEC.project_name, PACKAGING.youtube_title_en)}"`);
       }
       if (includePlatformMatrix && PLATFORMS.length > 0) {
+        syncAutoPlatformResolutions();
         lines.push("platforms:");
         PLATFORMS.forEach(p => {
           if (!p.enabled) {
@@ -2681,6 +3101,10 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     if (showCreative) {
+      if (IDEA_HAS_CASCADE) {
+        const initOpt = IDEA_OPTIONS.find(o => o.id === selectedIdeaId);
+        if (initOpt) applyControllingIdeaCascade(initOpt, false);
+      }
       renderControllingIdeas();
       renderMusic();
       renderTreatments();
@@ -2697,6 +3121,63 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+def _detect_actual_4k_export_size_mb(
+    spec: CockpitSpec,
+    spec_dir: Path,
+    raw_spec_dict: dict[str, Any],
+) -> Optional[float]:
+    """
+    Returns actual rendered 4K MP4 size in MiB when explicitly provided or when an exported
+    4K master (`<project_name>.mp4` / `<project_name>_EN.mp4`) already exists on disk.
+    """
+    for val in (
+        spec.packaging.actual_4k_size_mb,
+        spec.actual_4k_size_mb,
+        raw_spec_dict.get("actual_4k_size_mb"),
+        (raw_spec_dict.get("packaging") or {}).get("actual_4k_size_mb")
+        if isinstance(raw_spec_dict.get("packaging"), dict)
+        else None,
+    ):
+        if val is not None:
+            try:
+                fval = float(val)
+                if fval > 0:
+                    return round(fval, 1)
+            except (TypeError, ValueError):
+                pass
+
+    candidates: list[Path] = [
+        spec_dir / f"{spec.project_name}.mp4",
+        spec_dir / f"{spec.project_name}_EN.mp4",
+    ]
+    try:
+        studio_root = get_studio_root().resolve()
+        if spec_dir.resolve().is_relative_to(studio_root):
+            exports_cfg = load_config().get("storage", {}).get("exports_dir", "~/Movies/Exports")
+            exports_root = Path(exports_cfg).expanduser()
+            year = ""
+            if len(spec.project_name) >= 4 and spec.project_name[:4].isdigit():
+                year = spec.project_name[:4]
+            elif spec_dir.parent.name.isdigit() and len(spec_dir.parent.name) == 4:
+                year = spec_dir.parent.name
+            if year:
+                candidates.append(exports_root / year / f"{spec.project_name}.mp4")
+                candidates.append(exports_root / year / f"{spec.project_name}_EN.mp4")
+            candidates.append(exports_root / f"{spec.project_name}.mp4")
+    except Exception:
+        pass
+
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                sz = cand.stat().st_size
+                if sz > 0:
+                    return round(sz / (1024 * 1024), 1)
+        except Exception:
+            continue
+    return None
 
 
 def _detect_project_has_strava_activity(
@@ -2828,6 +3309,12 @@ def build_director_cockpit_html(
         spec.packaging.timeline_duration_s = float(raw_spec_dict["timeline_duration_s"])
     if not spec.packaging.qa_summary and raw_spec_dict.get("qa_summary"):
         spec.packaging.qa_summary = str(raw_spec_dict["qa_summary"])
+
+    detected_4k_mb = _detect_actual_4k_export_size_mb(spec, spec_dir, raw_spec_dict)
+    if detected_4k_mb is not None and detected_4k_mb > 0:
+        spec.packaging.actual_4k_size_mb = detected_4k_mb
+        spec.actual_4k_size_mb = detected_4k_mb
+    _sync_spec_auto_platform_resolutions(spec)
 
     raw_dir: Optional[Path] = None
     if spec.raw_dir:

@@ -484,6 +484,13 @@ def resolve_project_flickr_privacy(
     return req
 
 
+FLICKR_TRANSCODE_TRIGGER_BYTES = 980_000_000
+FLICKR_4K_TARGET_MAX_BYTES = 992_000_000      # ~946 MiB (<950 MiB target; >=20.0 Mbps up to ~390.5s / 6m30s)
+FLICKR_4K_HARD_MAX_BYTES = 1_040_000_000      # ~992 MiB hard safety guard (<1 GiB = 1,073,741,824 B)
+FLICKR_MIN_CLEAN_4K_BITRATE_KBPS = 20_000     # 20.0 Mbps floor for native 3840x2160 / 2160x3840 4K preservation
+FLICKR_MAX_4K_CAP_BITRATE_KBPS = 42_000       # 42.0 Mbps cap when rate-limiting >980 MB short 4K masters
+
+
 def _probe_video_duration_seconds(video_path: Path) -> float:
     ffprobe_bin = find_binary("ffprobe") or "ffprobe"
     try:
@@ -497,12 +504,139 @@ def _probe_video_duration_seconds(video_path: Path) -> float:
         return 180.0
 
 
+def _probe_video_dimensions(video_path: Path) -> tuple[int, int]:
+    ffprobe_bin = find_binary("ffprobe") or "ffprobe"
+    try:
+        out = subprocess.check_output(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "csv=p=0:s=x",
+                str(video_path),
+            ],
+            text=True,
+        ).strip()
+        first_line = out.splitlines()[0].strip() if out else ""
+        if "x" in first_line:
+            w_s, h_s = first_line.split("x", 1)
+            return int(w_s), int(h_s)
+    except Exception:
+        pass
+    return 0, 0
+
+
+def compute_safe_flickr_4k_bitrate_kbps(
+    duration_s: float,
+    max_bytes: int = FLICKR_4K_TARGET_MAX_BYTES,
+    audio_overhead_kbps: int = 320,
+) -> int:
+    """Compute target 4K video bitrate (kbps) to fit under ~946 MiB (<950 MiB); <20,000 means too long for clean 4K."""
+    dur = max(10.0, float(duration_s))
+    total_kbps = int((max_bytes * 8) / dur / 1000)
+    return min(FLICKR_MAX_4K_CAP_BITRATE_KBPS, total_kbps - int(audio_overhead_kbps))
+
+
 def compute_safe_flickr_1080p_bitrate_kbps(duration_s: float, max_bytes: int = 930_000_000, audio_kbps: int = 224) -> int:
     """Calculate target 1080p H.264 bitrate (kbps) guaranteed to keep long 15–25 min films safely under Flickr's 1 GiB ceiling."""
     dur = max(10.0, float(duration_s))
     total_kbps = int((max_bytes * 8) / dur / 1000)
     video_kbps = total_kbps - int(audio_kbps)
     return max(1_800, min(14_000, video_kbps))
+
+
+def plan_flickr_size_cap_transcode(duration_s: float, width: int, height: int) -> dict[str, Any]:
+    """
+    Decide whether an oversized (>980 MB) video can stay native 4K via rate-capping (>=20.0 Mbps,
+    up to ~390s / 6m30s) or should step down to 1080p (<20.0 Mbps or non-4K source).
+    """
+    is_4k_source = max(int(width or 0), int(height or 0)) >= 3000
+    is_portrait = int(height or 0) > int(width or 0) > 0
+    cand_4k_kbps = compute_safe_flickr_4k_bitrate_kbps(duration_s)
+    if is_4k_source and cand_4k_kbps >= FLICKR_MIN_CLEAN_4K_BITRATE_KBPS:
+        target_kbps = cand_4k_kbps
+        # Tight 1.02x VBV maxrate bounds output < ~1,012,000,000 bytes (< 965 MiB)
+        max_kbps = min(43_000, max(target_kbps, int(target_kbps * 1.02)))
+        return {
+            "preserve_4k": True,
+            "scale_vf": None,
+            "target_kbps": target_kbps,
+            "max_kbps": max_kbps,
+            "bufsize_kbps": max_kbps * 2,
+            "suffix": "_4k_flickr.mp4",
+            "is_portrait": is_portrait,
+        }
+
+    target_1080_kbps = compute_safe_flickr_1080p_bitrate_kbps(duration_s)
+    max_1080_kbps = min(15_000, int(target_1080_kbps * 1.08))
+    return {
+        "preserve_4k": False,
+        "scale_vf": "scale=1080:1920" if is_portrait else "scale=1920:1080",
+        "target_kbps": target_1080_kbps,
+        "max_kbps": max_1080_kbps,
+        "bufsize_kbps": max_1080_kbps * 2,
+        "suffix": "_1080p.mp4",
+        "is_portrait": is_portrait,
+    }
+
+
+def _run_flickr_videotoolbox_transcode(ffmpeg_bin: str, src: Path, dst: Path, plan: dict[str, Any]) -> None:
+    cmd = [ffmpeg_bin, "-y", "-i", str(src), "-map_metadata", "0"]
+    if plan.get("scale_vf"):
+        cmd.extend(["-vf", str(plan["scale_vf"])])
+    cmd.extend(
+        [
+            "-c:v", "h264_videotoolbox",
+            "-b:v", f"{int(plan['target_kbps'])}k",
+            "-maxrate", f"{int(plan['max_kbps'])}k",
+            "-bufsize", f"{int(plan['bufsize_kbps'])}k",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            str(dst),
+        ]
+    )
+    subprocess.run(cmd, check=True)
+
+
+def transcode_video_for_flickr_cap(video_path: Path) -> Path:
+    """
+    Rate-caps >980 MB videos to fit Flickr's 1 GiB ceiling, preserving native 4K resolution
+    whenever duration allows >=20.0 Mbps (<= ~6m30s) and falling back to 1080p otherwise
+    (or if a 4K VBR pass ever exceeded 1,040,000,000 bytes).
+    """
+    ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
+    dur_s = _probe_video_duration_seconds(video_path)
+    width, height = _probe_video_dimensions(video_path)
+    plan = plan_flickr_size_cap_transcode(dur_s, width, height)
+    transcoded_path = video_path.with_name(f"{video_path.stem}{plan['suffix']}")
+    _run_flickr_videotoolbox_transcode(ffmpeg_bin, video_path, transcoded_path, plan)
+
+    if plan["preserve_4k"] and transcoded_path.exists() and transcoded_path.stat().st_size > FLICKR_4K_HARD_MAX_BYTES:
+        fallback_plan = plan_flickr_size_cap_transcode(dur_s, 1920, 1080 if not plan["is_portrait"] else 3840)
+        fallback_plan["preserve_4k"] = False
+        fallback_plan["scale_vf"] = "scale=1080:1920" if plan["is_portrait"] else "scale=1920:1080"
+        fallback_plan["suffix"] = "_1080p.mp4"
+        fallback_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")
+        _run_flickr_videotoolbox_transcode(ffmpeg_bin, video_path, fallback_path, fallback_plan)
+        return fallback_path
+
+    return transcoded_path
+
+
+def _stage_curl_safe_upload_link(video_path: Path, staging_dir: Path) -> tuple[Path, str]:
+    """
+    Create a comma/semicolon/quote-free temporary link so `curl -F photo=@...` never fails
+    with `curl: (26)` on project filenames like `2026-12-28_Day8,9_Ride_Routine.mp4`.
+    """
+    ext = video_path.suffix.lower() or ".mp4"
+    safe_link = staging_dir / f"flickr_upload_payload{ext}"
+    try:
+        os.link(video_path, safe_link)
+    except OSError:
+        os.symlink(video_path.resolve(), safe_link)
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", video_path.name) or f"video{ext}"
+    return safe_link, safe_filename
 
 
 def upload_video_to_flickr(
@@ -532,29 +666,9 @@ def upload_video_to_flickr(
         )
     from agvs_core.concurrency import acquire_resource
 
-    if video_path.stat().st_size >= 980_000_000:
-        with acquire_resource("gpu_render", project=video_path.stem, operation="flickr-1080p-transcode"):
-            ffmpeg_bin = find_binary("ffmpeg") or "ffmpeg"
-            dur_s = _probe_video_duration_seconds(video_path)
-            target_kbps = compute_safe_flickr_1080p_bitrate_kbps(dur_s)
-            max_kbps = min(15_000, int(target_kbps * 1.08))
-            transcoded_path = video_path.with_name(f"{video_path.stem}_1080p.mp4")
-            subprocess.run(
-                [
-                    ffmpeg_bin, "-y", "-i", str(video_path),
-                    "-map_metadata", "0",
-                    "-vf", "scale=1920:1080",
-                    "-c:v", "h264_videotoolbox",
-                    "-b:v", f"{target_kbps}k",
-                    "-maxrate", f"{max_kbps}k",
-                    "-bufsize", f"{max_kbps * 2}k",
-                    "-c:a", "copy",
-                    "-movflags", "+faststart",
-                    str(transcoded_path),
-                ],
-                check=True,
-            )
-            video_path = transcoded_path
+    if video_path.stat().st_size >= FLICKR_TRANSCODE_TRIGGER_BYTES:
+        with acquire_resource("gpu_render", project=video_path.stem, operation="flickr-cap-transcode"):
+            video_path = transcode_video_for_flickr_cap(video_path)
 
     upload_url = "https://up.flickr.com/services/upload/"
     data = {
@@ -592,9 +706,10 @@ def upload_video_to_flickr(
         if use_curl_stream:
             import tempfile
 
-            with tempfile.NamedTemporaryFile(prefix="flickr_upload_", suffix=".xml", delete=False) as tf:
-                resp_xml_path = Path(tf.name)
-            try:
+            with tempfile.TemporaryDirectory(prefix="flickr_curl_") as tmp_d:
+                tmp_dir = Path(tmp_d)
+                resp_xml_path = tmp_dir / "flickr_upload_resp.xml"
+                safe_link, safe_filename = _stage_curl_safe_upload_link(video_path, tmp_dir)
                 curl_cmd = [
                     str(curl_bin),
                     "--http1.1",
@@ -608,13 +723,17 @@ def upload_video_to_flickr(
                 ]
                 for k, v in data.items():
                     curl_cmd.extend(["--form-string", f"{k}={v}"])
-                curl_cmd.extend(["-F", f"photo=@{video_path};type=video/mp4", upload_url])
+                curl_cmd.extend(
+                    [
+                        "-F",
+                        f"photo=@{safe_link};filename={safe_filename};type=video/mp4",
+                        upload_url,
+                    ]
+                )
                 proc = subprocess.run(curl_cmd, capture_output=True, text=True)
                 if proc.returncode != 0:
                     raise RuntimeError(f"Flickr curl upload failed (rc={proc.returncode}): {proc.stderr[:300]}")
                 xml_body = resp_xml_path.read_text(encoding="utf-8", errors="replace")
-            finally:
-                resp_xml_path.unlink(missing_ok=True)
         else:
             res = None
             last_exc: Exception | None = None

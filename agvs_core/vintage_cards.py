@@ -4000,11 +4000,43 @@ def render_declarative_overlays(
                 pts = get_gpx(ov.get("gpx_file", "")) or auto_gpx_pts
                 if pts and "xert_mpa_w" not in pts[0]:
                     annotate_gpx_with_xert_mpa(pts)
+                s_idx_lap = int(ov.get("start_idx", 0))
+                e_idx_lap = int(ov.get("end_idx", max(1, len(pts or []) - 1)))
+                fit_lap_ov: dict[str, Any] = {}
+                if pts and raw_dir and 0 <= s_idx_lap < len(pts) and 0 <= e_idx_lap < len(pts):
+                    try:
+                        from agvs_core.telemetry_gpx import load_project_telemetry
+
+                        t0_pt, t1_pt = pts[s_idx_lap].get("time"), pts[e_idx_lap].get("time")
+                        if hasattr(t0_pt, "timestamp") and hasattr(t1_pt, "timestamp"):
+                            proj_tel = load_project_telemetry(raw_dir)
+                            for cand_lp in proj_tel.get("laps") or []:
+                                if (
+                                    abs((cand_lp["start_time_utc"] - t0_pt).total_seconds()) <= 5.0
+                                    and abs((cand_lp["end_time_utc"] - t1_pt).total_seconds()) <= 5.0
+                                ):
+                                    fit_lap_ov = {
+                                        "duration_s": float(cand_lp["timer_time_s"]),
+                                        "dist_mi": float(cand_lp["distance_mi"]),
+                                        "avg_spd_mph": float(cand_lp["avg_speed_mph"]),
+                                        "max_spd_mph": float(cand_lp["max_speed_mph"]),
+                                        "avg_pwr_w": float(cand_lp["avg_power_w"]) if cand_lp.get("avg_power_w") is not None else None,
+                                        "max_pwr_w": float(cand_lp["max_power_w"]) if cand_lp.get("max_power_w") is not None else None,
+                                        "avg_hr_bpm": float(cand_lp["avg_hr_bpm"]) if cand_lp.get("avg_hr_bpm") is not None else None,
+                                        "max_hr_bpm": float(cand_lp["max_hr_bpm"]) if cand_lp.get("max_hr_bpm") is not None else None,
+                                    }
+                                    break
+                    except Exception:
+                        fit_lap_ov = {}
+                merged_lap_ov = {
+                    **{k: v for k, v in fit_lap_ov.items() if v is not None},
+                    **(ov.get("stats_override") if isinstance(ov.get("stats_override"), dict) else {}),
+                }
                 st_stats = compute_segment_summary_stats(
                     pts or [],
-                    int(ov.get("start_idx", 0)),
-                    int(ov.get("end_idx", max(1, len(pts or []) - 1))),
-                    overrides=ov.get("stats_override") if isinstance(ov.get("stats_override"), dict) else None,
+                    s_idx_lap,
+                    e_idx_lap,
+                    overrides=merged_lap_ov or None,
                 )
                 sum_cv = (3840, 2160) if canvas_size[0] >= 1920 else canvas_size
                 im_s_en = render_lap_summary_card_image(

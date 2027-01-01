@@ -328,3 +328,419 @@ def test_parenthetical_safe_strava_and_chat_title_derivation() -> None:
     )
 
 
+def test_controlling_idea_cascade_syncs_linked_treatments_and_drop_scenes(tmp_path: Path) -> None:
+    import re
+    import shutil
+
+    spec_data = {
+        "stage": "creative",
+        "project_name": "2026-12-28_Cascade_Test",
+        "title": "Cascade Test Ride",
+        "selected_controlling_idea_id": "idea_full_prologue",
+        "controlling_idea_options": [
+            {
+                "id": "idea_full_prologue",
+                "label": "Include Prologue",
+                "idea": "Full 3-act story with morning prologue.",
+                "linked_treatments": {"tg_prologue": "opt_with_prologue"},
+                "drop_scenes": [],
+            },
+            {
+                "id": "idea_road_only",
+                "label": "Road Rollout Only",
+                "idea": "Start directly on the road at rollout.",
+                "linked_treatments": {"tg_prologue": "opt_road_only"},
+                "drop_scenes": ["TL-01"],
+            },
+            {
+                "id": "idea_short_tier",
+                "label": "Short Cut",
+                "idea": "Tight punchy version across all scenes.",
+                "linked_treatments": {"tg_prologue": "opt_with_prologue"},
+                "drop_scenes": [],
+                "scene_tier": "short",
+            },
+        ],
+        "treatment_groups": [
+            {
+                "group_id": "tg_prologue",
+                "scene_ref": "TL-01",
+                "title": "Opening Act Choice",
+                "selected_option_id": "opt_with_prologue",
+                "options": [
+                    {"id": "opt_with_prologue", "label": "36s Prologue", "kind": "none"},
+                    {"id": "opt_road_only", "label": "Skip Home Clips", "kind": "none"},
+                ],
+            },
+            {
+                "group_id": "tg_unrelated",
+                "scene_ref": "TL-02",
+                "title": "Unrelated Visual Choice",
+                "selected_option_id": "opt_u1",
+                "options": [
+                    {"id": "opt_u1", "label": "Option U1", "kind": "none"},
+                    {"id": "opt_u2", "label": "Option U2", "kind": "none"},
+                ],
+            },
+        ],
+        "scenes": [
+            {
+                "id": "TL-01",
+                "title": "Pre-Ride Prologue",
+                "short": {"s": 24, "desc": "24s"},
+                "medium": {"s": 36, "desc": "36s"},
+                "full": {"s": 48, "desc": "48s"},
+                "default_tier": "medium",
+            },
+            {
+                "id": "TL-02",
+                "title": "Road Rollout",
+                "short": {"s": 20, "desc": "20s"},
+                "medium": {"s": 28, "desc": "28s"},
+                "full": {"s": 38, "desc": "38s"},
+                "default_tier": "medium",
+            },
+        ],
+    }
+
+    parsed = CockpitSpec.model_validate(spec_data)
+    assert parsed.controlling_idea_options[1].drop_scenes == ["TL-01"]
+    assert parsed.controlling_idea_options[1].linked_treatments == {"tg_prologue": "opt_road_only"}
+    assert parsed.controlling_idea_options[2].scene_tier == "short"
+
+    spec_path = tmp_path / "cascade_spec.json"
+    spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
+    html_out = tmp_path / "cascade_part1.html"
+    assert cockpit_main(["--spec", str(spec_path), "--stage", "creative", "--html-out", str(html_out)]) == 0
+    html_txt = html_out.read_text(encoding="utf-8")
+    _assert_inline_js_valid(html_txt, tmp_path / "check_cascade.js")
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        script_body = re.findall(r"<script>(.*?)</script>", html_txt, flags=re.DOTALL)[0]
+        harness = f"""
+const els = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    className: "",
+    style: {{}},
+    dataset: {{}},
+    children: [],
+    checked: false,
+    classList: {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }},
+    appendChild(c) {{ this.children.push(c); return c; }},
+    querySelector() {{ return makeEl("q"); }},
+    addEventListener() {{}},
+    setAttribute() {{}},
+    focus() {{}},
+    select() {{}},
+    setSelectionRange() {{}},
+    scrollIntoView() {{}},
+  }};
+}}
+global.document = {{
+  getElementById(id) {{ if (!els[id]) els[id] = makeEl(id); return els[id]; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+  body: makeEl("body"),
+}};
+global.window = {{ addEventListener() {{}}, getSelection() {{ return {{ removeAllRanges(){{}}, addRange(){{}} }}; }} }};
+global.navigator = {{}};
+{script_body}
+
+const assert = require("assert");
+// Initial state: idea_full_prologue -> 36 + 28 = 64s, both scenes kept
+assert.strictEqual(activeMovieDurationSec(), 64);
+assert.strictEqual(TREATMENT_GROUPS[0].selected_option_id, "opt_with_prologue");
+
+// User tweaks unrelated group tg_unrelated -> opt_u2
+pickTreatmentOption(1, "opt_u2");
+assert.strictEqual(TREATMENT_GROUPS[1].selected_option_id, "opt_u2");
+
+// Select idea_road_only -> drops TL-01 (28s left), switches tg_prologue -> opt_road_only, keeps tg_unrelated = opt_u2
+pickControllingIdea("idea_road_only");
+assert.strictEqual(activeMovieDurationSec(), 28);
+assert.strictEqual(sceneState[0].enabled, false);
+assert.strictEqual(sceneState[1].enabled, true);
+assert.strictEqual(TREATMENT_GROUPS[0].selected_option_id, "opt_road_only");
+assert.strictEqual(TREATMENT_GROUPS[1].selected_option_id, "opt_u2");
+assert(document.getElementById("recipePreview").textContent.includes('tg_prologue: "opt_road_only"'));
+assert(document.getElementById("recipePreview").textContent.includes("dropped_scenes (1): TL-01"));
+
+// Manual override still works after cascade (re-check TL-01 manually)
+toggleRow(0);
+assert.strictEqual(sceneState[0].enabled, true);
+assert.strictEqual(activeMovieDurationSec(), 64);
+
+// Select idea_road_only again -> unchecks TL-01 again, then switch back to idea_full_prologue -> re-checks TL-01 & restores opt_with_prologue
+selectIdea("idea_road_only");
+assert.strictEqual(sceneState[0].enabled, false);
+pickControllingIdea("idea_full_prologue");
+assert.strictEqual(sceneState[0].enabled, true);
+assert.strictEqual(sceneState[1].enabled, true);
+assert.strictEqual(activeMovieDurationSec(), 64);
+assert.strictEqual(TREATMENT_GROUPS[0].selected_option_id, "opt_with_prologue");
+assert.strictEqual(TREATMENT_GROUPS[1].selected_option_id, "opt_u2");
+
+// Select idea_short_tier -> switches both scenes to short (24 + 20 = 44s)
+pickControllingIdea("idea_short_tier");
+assert.strictEqual(activeMovieDurationSec(), 44);
+assert.strictEqual(sceneState[0].tier, "short");
+assert.strictEqual(sceneState[1].tier, "short");
+"""
+        harness_path = tmp_path / "run_cascade_harness.js"
+        harness_path.write_text(harness, encoding="utf-8")
+        subprocess.run([node_bin, str(harness_path)], check=True)
+
+
+def test_dynamic_flickr_4k_vs_1080p_resolution_and_live_tier_cap_sync(tmp_path: Path) -> None:
+    import re
+    import shutil
+
+    from agvs_core.director_cockpit import can_fit_clean_4k_within_cap, projected_native_4k_mb
+
+    # 1. Python helper & default_platform_columns across all 3 Flickr 4K regimes
+    assert projected_native_4k_mb(120.0) == 690
+    assert projected_native_4k_mb(289.9) == 1667
+    assert projected_native_4k_mb(492.0) == 2829
+    assert projected_native_4k_mb(184.15, actual_4k_size_mb=955.0) == 955
+
+    # Regime A (120s native 4K <= 980 MB) -> 4k_uhd
+    assert can_fit_clean_4k_within_cap(120.0) is True
+    cols_short = {c.platform_id: c for c in default_platform_columns(duration_s=120.0)}
+    assert cols_short["flickr"].max_size_mb == 980
+    assert cols_short["flickr"].resolution == "4k_uhd"
+
+    # Regime B (290s / 4m50s rate-capped 4K @ ~27 Mbps >= 20 Mbps, up to 390s) -> 4k_uhd!
+    assert can_fit_clean_4k_within_cap(290.0) is True
+    assert can_fit_clean_4k_within_cap(390.0) is True
+    cols_mid = {c.platform_id: c for c in default_platform_columns(duration_s=290.0)}
+    assert cols_mid["flickr"].resolution == "4k_uhd"
+
+    # Regime C (492s / 8m12s -> <20 Mbps under <1 GB) -> 1080p_hd!
+    assert can_fit_clean_4k_within_cap(395.0) is False
+    assert can_fit_clean_4k_within_cap(492.0) is False
+    cols_long = {c.platform_id: c for c in default_platform_columns(duration_s=492.0)}
+    assert cols_long["flickr"].resolution == "1080p_hd"
+
+    node_bin = shutil.which("node")
+
+    def _run_cockpit_node_script(html_txt: str, assertions_js: str, name: str) -> None:
+        _assert_inline_js_valid(html_txt, tmp_path / f"syntax_{name}.js")
+        if not node_bin:
+            return
+        script_body = re.findall(r"<script>(.*?)</script>", html_txt, flags=re.DOTALL)[0]
+        harness = f"""
+const els = {{}};
+function makeEl(id) {{
+  return {{
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    className: "",
+    style: {{}},
+    dataset: {{}},
+    children: [],
+    checked: false,
+    classList: {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }},
+    appendChild(c) {{ this.children.push(c); return c; }},
+    querySelector() {{ return makeEl("q"); }},
+    addEventListener() {{}},
+    setAttribute() {{}},
+    focus() {{}},
+    select() {{}},
+    setSelectionRange() {{}},
+    scrollIntoView() {{}},
+  }};
+}}
+global.document = {{
+  getElementById(id) {{ if (!els[id]) els[id] = makeEl(id); return els[id]; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+  body: makeEl("body"),
+}};
+global.window = {{ addEventListener() {{}}, getSelection() {{ return {{ removeAllRanges(){{}}, addRange(){{}} }}; }} }};
+global.navigator = {{}};
+{script_body}
+const assert = require("assert");
+{assertions_js}
+"""
+        hp = tmp_path / f"run_{name}.js"
+        hp.write_text(harness, encoding="utf-8")
+        subprocess.run([node_bin, str(hp)], check=True)
+
+    # 2. Regime A — Native 4K Fits (120s, ~690 MB <= 980 MB): auto-selects 4k_uhd with native badge
+    short_spec_path = tmp_path / "short_120s.json"
+    short_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "publish",
+                "project_name": "2026-12-28_Short_120s",
+                "title": "Short 2-Min Desert Spin",
+                "packaging": {"youtube_title_en": "Short 2-Min Desert Spin", "timeline_duration_s": 120.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    short_html = tmp_path / "short_part2.html"
+    assert cockpit_main(["--spec", str(short_spec_path), "--stage", "publish", "--html-out", str(short_html)]) == 0
+    _run_cockpit_node_script(
+        short_html.read_text(encoding="utf-8"),
+        """
+const flickr = PLATFORMS.find(p => p.platform_id === "flickr");
+assert.strictEqual(flickr.resolution, "4k_uhd");
+const bodyHtml = document.getElementById("platBody").innerHTML;
+assert(bodyHtml.includes("4K UHD (~690 MB)"), "Expected 4K UHD (~690 MB) option label");
+assert(bodyHtml.includes("✓ 4K UHD (~690 MB native) fits Flickr 1 GB limit — preferred 4K auto-selected"));
+assert(document.getElementById("recipePreview").textContent.includes('flickr: { publish: true, audio: "ru", res: "4k_uhd"'));
+""",
+        "regime_a_120s",
+    )
+
+    # 3. Regime B — Rate-Capped 4K Fits at >=20 Mbps (290s / 4m50s, ~27 Mbps -> ~945 MB vs ~1,668 MB raw): auto-selects 4k_uhd!
+    mid_spec_path = tmp_path / "mid_290s.json"
+    mid_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "publish",
+                "project_name": "2026-12-28_Mid_290s",
+                "title": "4m 50s Ride Routine",
+                "packaging": {"youtube_title_en": "4m 50s Ride Routine", "timeline_duration_s": 290.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mid_html = tmp_path / "mid_part2.html"
+    assert cockpit_main(["--spec", str(mid_spec_path), "--stage", "publish", "--html-out", str(mid_html)]) == 0
+    _run_cockpit_node_script(
+        mid_html.read_text(encoding="utf-8"),
+        """
+const flickr = PLATFORMS.find(p => p.platform_id === "flickr");
+assert.strictEqual(flickr.resolution, "4k_uhd");
+const bodyHtml = document.getElementById("platBody").innerHTML;
+assert(bodyHtml.includes("Mbps — fits &lt;1 GB)"), "Expected rate-capped 4K dropdown label");
+assert(bodyHtml.includes("✓ 4K UHD fits Flickr 1 GB limit via ~27 Mbps smart rate-cap"));
+assert(bodyHtml.includes("vs ~1,668 MB raw) — preferred 4K auto-selected"));
+assert(document.getElementById("recipePreview").textContent.includes('flickr: { publish: true, audio: "ru", res: "4k_uhd"'));
+""",
+        "regime_b_290s",
+    )
+
+    # 4. Regime C — Too Long for Clean 4K <1 GB (492s / 8m12s, <20 Mbps): auto-selects 1080p_hd!
+    long_spec_path = tmp_path / "long_492s.json"
+    long_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "publish",
+                "project_name": "2026-12-28_Long_492s",
+                "title": "8m 12s Tramway Climb & Descent",
+                "packaging": {"youtube_title_en": "8m 12s Tramway Climb & Descent", "timeline_duration_s": 492.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    long_html = tmp_path / "long_part2.html"
+    assert cockpit_main(["--spec", str(long_spec_path), "--stage", "publish", "--html-out", str(long_html)]) == 0
+    _run_cockpit_node_script(
+        long_html.read_text(encoding="utf-8"),
+        """
+const flickr = PLATFORMS.find(p => p.platform_id === "flickr");
+assert.strictEqual(flickr.resolution, "1080p_hd");
+const bodyHtml = document.getElementById("platBody").innerHTML;
+assert(bodyHtml.includes("4K UHD (~2,829 MB — &gt;1 GB cap, &lt;20 Mbps)"));
+assert(bodyHtml.includes("1080p HD (~713 MB — fits &lt;1 GB)"));
+assert(bodyHtml.includes("ℹ️ Movie length exceeds clean 4K &lt;1 GB budget (&lt;20 Mbps) — 1080p HD (~713 MB) auto-selected"));
+assert(document.getElementById("recipePreview").textContent.includes('flickr: { publish: true, audio: "ru", res: "1080p_hd"'));
+""",
+        "regime_c_492s",
+    )
+
+    # 5. Live JS tier/scene runtime transitions across all 3 regimes (Full 492s <-> Medium 290s <-> Short 120s) + manual pin
+    live_spec_path = tmp_path / "live_combined.json"
+    live_spec_path.write_text(
+        json.dumps(
+            {
+                "stage": "combined",
+                "project_name": "2026-12-28_Live_Tier_Switch",
+                "title": "Dynamic 3-Regime Flickr Resolution Switch",
+                "scenes": [
+                    {
+                        "id": "TL-01",
+                        "title": "Scene 1",
+                        "short": {"s": 60, "desc": "60s"},
+                        "medium": {"s": 145, "desc": "145s"},
+                        "full": {"s": 246, "desc": "246s"},
+                        "default_tier": "full",
+                    },
+                    {
+                        "id": "TL-02",
+                        "title": "Scene 2",
+                        "short": {"s": 60, "desc": "60s"},
+                        "medium": {"s": 145, "desc": "145s"},
+                        "full": {"s": 246, "desc": "246s"},
+                        "default_tier": "full",
+                    },
+                ],
+                "packaging": {"youtube_title_en": "Dynamic 3-Regime Flickr Resolution Switch"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    live_html = tmp_path / "live_combined.html"
+    assert cockpit_main(["--spec", str(live_spec_path), "--stage", "combined", "--html-out", str(live_html)]) == 0
+    _run_cockpit_node_script(
+        live_html.read_text(encoding="utf-8"),
+        """
+const flickrIdx = PLATFORMS.findIndex(p => p.platform_id === "flickr");
+const flickr = PLATFORMS[flickrIdx];
+
+// Starts at Full (492s -> Regime C <20 Mbps) -> auto-selects 1080p_hd
+assert.strictEqual(activeMovieDurationSec(), 492);
+assert.strictEqual(flickr.resolution, "1080p_hd");
+
+// Switch to Medium (290s / 4m50s -> Regime B ~27 Mbps rate-capped 4K) -> auto-snaps to 4k_uhd!
+applyPreset("medium");
+assert.strictEqual(activeMovieDurationSec(), 290);
+assert.strictEqual(flickr.resolution, "4k_uhd");
+assert(document.getElementById("platBody").innerHTML.includes("smart rate-cap"));
+assert(document.getElementById("recipePreview").textContent.includes('flickr: { publish: true, audio: "ru", res: "4k_uhd"'));
+
+// Switch to Short (120s -> Regime A native 4K ~690 MB) -> stays 4k_uhd with native badge!
+applyPreset("short");
+assert.strictEqual(activeMovieDurationSec(), 120);
+assert.strictEqual(flickr.resolution, "4k_uhd");
+assert(document.getElementById("platBody").innerHTML.includes("✓ 4K UHD (~690 MB native) fits Flickr 1 GB limit"));
+
+// Switch back to Full (492s -> Regime C) -> auto-snaps back to 1080p_hd!
+applyPreset("full");
+assert.strictEqual(activeMovieDurationSec(), 492);
+assert.strictEqual(flickr.resolution, "1080p_hd");
+
+// Unchecking TL-02 drops runtime 492s -> 246s (Regime B rate-capped 4K!) -> auto-snaps to 4k_uhd!
+toggleRow(1);
+assert.strictEqual(activeMovieDurationSec(), 246);
+assert.strictEqual(flickr.resolution, "4k_uhd");
+
+// Re-enable TL-02 (back to 492s -> 1080p_hd), then manually pin 4k_uhd
+toggleRow(1);
+assert.strictEqual(flickr.resolution, "1080p_hd");
+updatePlatformField(flickrIdx, "resolution", "4k_uhd");
+assert.strictEqual(flickr.resolution, "4k_uhd");
+assert(document.getElementById("platBody").innerHTML.includes("⚠️ Movie length exceeds clean 4K &lt;1 GB budget (&lt;20 Mbps; ~2,829 MB raw)"));
+
+// Manual pin persists across subsequent tier switches
+applyPreset("short");
+applyPreset("full");
+assert.strictEqual(flickr.resolution, "4k_uhd");
+""",
+        "live_3_regime_switch",
+    )
+
+
+
+

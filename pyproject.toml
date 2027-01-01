@@ -15,6 +15,7 @@ authors = [
 dependencies = [
     "pydantic>=2.7",
     "Pillow>=10.0",
+    "fitdecode>=0.10.0",
     "google-genai>=3.5.0",
     "google-api-python-client>=2.100",
     "google-auth-oauthlib>=1.2",
@@ -34,6 +35,7 @@ agvs-token-profiler = "agvs_core.token_profiler:main"
 agvs-cockpit = "agvs_core.director_cockpit:main"
 agvs-sync-titles = "agvs_core.title_sync:main"
 agvs-ride-map = "agvs_core.ride_map_backfill:main"
+agvs-combine-rides = "agvs_core.ride_combiner:main"
 agvs-unison-vo = "unison_vo_studio.cli:main"
 
 [project.optional-dependencies]

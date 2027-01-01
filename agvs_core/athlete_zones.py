@@ -1686,7 +1686,14 @@ def compute_segment_summary_stats(
 
     pwrs = [float(p.get("pwr") or p.get("power") or 0.0) for p in sub]
     hrs = [float(p.get("hr") or 0.0) for p in sub if float(p.get("hr") or 0.0) > 0]
-    spds_mph = [float(p.get("spd_mph") or (float(p.get("spd_kmh") or 0.0) / 1.609344)) for p in sub]
+    spds_mph = [
+        float(
+            p.get("spd_mph_exact")
+            if p.get("spd_mph_exact") is not None
+            else (p.get("spd_mph") or (float(p.get("spd_kmh") or 0.0) / 1.609344))
+        )
+        for p in sub
+    ]
     eles_m = [float(p.get("ele_m", float(p.get("ele_ft", 0.0)) * 0.3048)) for p in sub]
 
     avg_pwr = sum(pwrs) / max(1, len(pwrs))

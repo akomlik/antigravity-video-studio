@@ -1675,6 +1675,28 @@ def generate_project_youtube_metadata(
         if thumb_ru_path.exists():
             eff_thumb_filename = thumb_ru_path.name
 
+    telemetry_truth: dict[str, Any] | None = None
+    try:
+        from agvs_core.telemetry_gpx import load_project_telemetry
+
+        tel_info = load_project_telemetry(proj_dir, project_name=project_name)
+        if float(tel_info.get("max_speed_mph") or 0.0) > 0.0:
+            telemetry_truth = {
+                "speed_source": tel_info["speed_source"],
+                "max_speed_mph": tel_info["max_speed_mph"],
+                "max_speed_kmh": tel_info["max_speed_kmh"],
+                "garmin_fit_files": [fp.name for fp in (tel_info.get("fit_files") or [])],
+                "laps_count": len(tel_info.get("laps") or []),
+            }
+            if strava_info and strava_info.get("strava_max_speed_mph") is not None:
+                s_max = float(strava_info["strava_max_speed_mph"])
+                telemetry_truth["strava_max_speed_mph"] = s_max
+                delta = round(float(tel_info["max_speed_mph"]) - s_max, 2)
+                if delta >= 0.05:
+                    telemetry_truth["strava_5s_smoothing_delta_mph"] = delta
+    except Exception:
+        telemetry_truth = None
+
     metadata: dict[str, Any] = {
         "project_name": project_name,
         "recording_date": recording_date_iso,
@@ -1704,6 +1726,8 @@ def generate_project_youtube_metadata(
         "strava_activity_id": strava_info["activity_id"] if strava_info else None,
         "strava_url": strava_info["strava_url"] if strava_info else None,
     }
+    if telemetry_truth is not None:
+        metadata["telemetry_truth"] = telemetry_truth
     if existing_yt_editions is not None:
         metadata["youtube_editions"] = existing_yt_editions
     if existing_url:

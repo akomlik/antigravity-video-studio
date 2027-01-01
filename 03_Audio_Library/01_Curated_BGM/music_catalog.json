@@ -2563,6 +2563,48 @@
       "stems": {
         "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/114bpm_Dynamic_DrunkenNightsToSundayMorni_ES_AndersLystell/instruments.mp3"
       }
+    },
+    {
+      "filename": "126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN.mp3",
+      "category": "03_Punchy_Climbs",
+      "bpm": 126,
+      "beat_interval_s": 0.476,
+      "mood": "Dynamic",
+      "title": "Backwards (Instrumental Version)",
+      "artist": "Staffan Carlén",
+      "epidemic_id": "90b76417-853e-36ad-a9e4-2388bcc0861e",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 209.8,
+      "notes": "Epidemic Sound (209.8s)",
+      "saved_at": "2026-12-30T02:51:52.703787+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN.mp3",
+      "relpath": "03_Punchy_Climbs/126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/03_Punchy_Climbs/stems/126bpm_Dynamic_BackwardsInstrumentalVersi_ES_StaffanCarlN/instruments.mp3"
+      }
+    },
+    {
+      "filename": "122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson.mp3",
+      "category": "01_Rolling_Cadence",
+      "bpm": 122,
+      "beat_interval_s": 0.492,
+      "mood": "Dynamic",
+      "title": "Didn't Wake Up",
+      "artist": "Johan Svensson",
+      "epidemic_id": "b8efe49f-d3c2-465e-9345-390155f9ef0f",
+      "source_site": "Epidemic_Sound",
+      "duration_s": 219.6,
+      "notes": "Epidemic Sound (219.6s)",
+      "saved_at": "2026-12-30T02:52:10.748403+00:00",
+      "path": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson.mp3",
+      "relpath": "01_Rolling_Cadence/122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson.mp3",
+      "stems": {
+        "drums": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson/drums.mp3",
+        "bass": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson/bass.mp3",
+        "instruments": "03_Audio_Library/01_Curated_BGM/01_Rolling_Cadence/stems/122bpm_Dynamic_DidnTWakeUp_ES_JohanSvensson/instruments.mp3"
+      }
     }
   ]
 }
