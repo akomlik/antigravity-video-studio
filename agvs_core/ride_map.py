@@ -18,20 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from agvs_core.config import (
+    get_home_privacy_geofences,
     get_studio_root,
     redact_private_residence_pii,
     resolve_project_raw_media_dir,
 )
-from agvs_core.telemetry_gpx import haversine_m, load_gpx_track, select_primary_ride_gpx
+from agvs_core.telemetry_gpx import (
+    haversine_m,
+    load_gpx_track,
+    select_primary_ride_gpx,
+    trim_gpx_privacy_endpoints,
+    was_home_start_masked,
+)
 
 DEFAULT_AGVS_RIDE_MAP_BASE_URL = "https://akomlik.github.io/antigravity-video-studio/ride-map/"
 RIDE_MAP_ROUTES_DIR = Path(__file__).resolve().parent.parent / "docs" / "ride-map" / "routes"
-
-# Permanent West San Jose home privacy exclusion center (deliberately offset ~160 m from residence so home is
-# never at the geometric center of a clipped circle) with a 620 m exclusion radius.
-_PERMANENT_HOME_PRIVACY_CENTERS: tuple[tuple[float, float, float], ...] = (
-    (37.3072, -121.9938, 620.0),
-)
 
 _YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})")
 _RAW_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -137,49 +138,81 @@ def _rdp_simplify_gpx(pts: list[dict[str, Any]], tolerance_m: float = 13.5) -> l
     return [pt for pt, flag in zip(pts, keep) if flag]
 
 
+def _compute_true_track_distance_and_gain(pts: list[dict[str, Any]]) -> tuple[float, int]:
+    """Compute true full-ride `(distance_mi, elevation_ft)` BEFORE spatial privacy endpoint clipping."""
+    if len(pts) < 2:
+        return 0.0, 0
+    last_km = pts[-1].get("dist_km")
+    last_mi = pts[-1].get("dist_mi")
+    tot_m = 0.0
+    gain_m = 0.0
+    for idx, p in enumerate(pts):
+        lat_f, lon_f = float(p["lat"]), float(p["lon"])
+        ele_m = float(p.get("ele") if p.get("ele") is not None else (float(p.get("ele_ft", 0.0)) * 0.3048))
+        if idx > 0:
+            tot_m += haversine_m(float(pts[idx - 1]["lat"]), float(pts[idx - 1]["lon"]), lat_f, lon_f)
+            prev_ele = float(
+                pts[idx - 1].get("ele")
+                if pts[idx - 1].get("ele") is not None
+                else (float(pts[idx - 1].get("ele_ft", 0.0)) * 0.3048)
+            )
+            if ele_m > prev_ele + 0.8:
+                gain_m += ele_m - prev_ele
+    dist_mi = (
+        float(last_mi)
+        if last_mi is not None and float(last_mi) > 0.0
+        else ((float(last_km) / 1.609344) if last_km is not None and float(last_km) > 0.0 else (tot_m / 1609.344))
+    )
+    return round(dist_mi, 2), int(round(gain_m * 3.28084))
+
+
 def trim_gpx_for_public_privacy(
     pts: list[dict[str, Any]],
     *,
     start_end_radius_m: float = 420.0,
+    geofences: list[tuple[float, float, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Strip start/finish privacy circles (using a deterministic off-center shift so the exact start/finish door is
-    never at the center of the clipped circle) AND scrub any points inside permanent home exclusion zones.
+    Clip start/end points inside any configured permanent home geofence (`get_home_privacy_geofences()`,
+    default `400 m` radius, zero private coords in Git) AND strip off-center start/finish door circles on
+    unmasked starts/finishes.
     """
     if len(pts) < 10:
         return []
 
-    p_start, p_end = pts[0], pts[-1]
-    # Off-center shifts (~115 m NE/SW) prevent reverse-triangulating exact doorway from circle boundary
-    c_start_lat = float(p_start["lat"]) + 0.00085
-    c_start_lon = float(p_start["lon"]) - 0.00075
-    c_end_lat = float(p_end["lat"]) - 0.00075
-    c_end_lon = float(p_end["lon"]) + 0.00085
-
-    # Ensure total loop span exceeds privacy radius before trimming; if whole test loop is tiny (< 1 km), skip public map
+    fences = get_home_privacy_geofences() if geofences is None else list(geofences)
+    p_start_orig, p_end_orig = pts[0], pts[-1]
     max_span_m = max(
-        haversine_m(float(p["lat"]), float(p["lon"]), float(p_start["lat"]), float(p_start["lon"]))
+        haversine_m(float(p["lat"]), float(p["lon"]), float(p_start_orig["lat"]), float(p_start_orig["lon"]))
         for p in pts[:: max(1, len(pts) // 80)]
     )
-    if max_span_m < start_end_radius_m * 1.6:
+    min_req_span = max(start_end_radius_m, max((f[2] for f in fences), default=0.0)) * 1.4
+    if max_span_m < min_req_span:
+        return []
+
+    start_was_fenced = was_home_start_masked(pts, geofences=fences)
+    end_was_fenced = was_home_start_masked([pts[-1]], geofences=fences)
+    fenced_pts = trim_gpx_privacy_endpoints(pts, geofences=fences, scrub_interior=True)
+    if len(fenced_pts) < 6:
         return []
 
     i_lo = 0
-    while i_lo < len(pts) and haversine_m(float(pts[i_lo]["lat"]), float(pts[i_lo]["lon"]), c_start_lat, c_start_lon) < start_end_radius_m:
-        i_lo += 1
+    if not start_was_fenced and start_end_radius_m > 0.0:
+        p_start = fenced_pts[0]
+        c_start_lat = float(p_start["lat"]) + 0.00085
+        c_start_lon = float(p_start["lon"]) - 0.00075
+        while i_lo < len(fenced_pts) and haversine_m(float(fenced_pts[i_lo]["lat"]), float(fenced_pts[i_lo]["lon"]), c_start_lat, c_start_lon) < start_end_radius_m:
+            i_lo += 1
 
-    i_hi = len(pts) - 1
-    while i_hi > i_lo and haversine_m(float(pts[i_hi]["lat"]), float(pts[i_hi]["lon"]), c_end_lat, c_end_lon) < start_end_radius_m:
-        i_hi -= 1
+    i_hi = len(fenced_pts) - 1
+    if not end_was_fenced and start_end_radius_m > 0.0:
+        p_end = fenced_pts[-1]
+        c_end_lat = float(p_end["lat"]) - 0.00075
+        c_end_lon = float(p_end["lon"]) + 0.00085
+        while i_hi > i_lo and haversine_m(float(fenced_pts[i_hi]["lat"]), float(fenced_pts[i_hi]["lon"]), c_end_lat, c_end_lon) < start_end_radius_m:
+            i_hi -= 1
 
-    trimmed = [
-        p
-        for p in pts[i_lo : i_hi + 1]
-        if not any(
-            haversine_m(float(p["lat"]), float(p["lon"]), h_lat, h_lon) < h_rad
-            for h_lat, h_lon, h_rad in _PERMANENT_HOME_PRIVACY_CENTERS
-        )
-    ]
+    trimmed = fenced_pts[i_lo : i_hi + 1]
     return trimmed if len(trimmed) >= 6 else []
 
 
@@ -469,9 +502,13 @@ def build_ride_map_payload_dict(
     if not gpx_path.exists():
         return None
     pts = load_gpx_track(gpx_path)
+    true_mi, true_ft = _compute_true_track_distance_and_gain(pts)
     safe_pts = trim_gpx_for_public_privacy(pts)
     if len(safe_pts) < 6:
         return None
+
+    eff_dist_mi = distance_mi if distance_mi is not None else (true_mi if true_mi > 0.0 else None)
+    eff_elev_ft = elevation_ft if elevation_ft is not None else (true_ft if true_ft > 0 else None)
 
     clean_title = redact_private_residence_pii(title or gpx_path.stem.replace("_", " ")).strip()[:72]
     eff_tol = float(tolerance_m)
@@ -488,10 +525,10 @@ def build_ride_map_payload_dict(
             la_prev, lo_prev, el_prev = la, lo, el
 
         payload: dict[str, Any] = {"t": clean_title, "d": deltas}
-        if distance_mi is not None:
-            payload["mi"] = round(float(distance_mi), 2)
-        if elevation_ft is not None:
-            payload["ft"] = int(round(float(elevation_ft)))
+        if eff_dist_mi is not None:
+            payload["mi"] = round(float(eff_dist_mi), 2)
+        if eff_elev_ft is not None:
+            payload["ft"] = int(round(float(eff_elev_ft)))
 
         if include_video_sync and proj_dir is not None:
             sync_meta = extract_project_video_sync_metadata(proj_dir, simp)
@@ -799,6 +836,7 @@ def build_ride_map_payload_from_points(
     Build a privacy-trimmed `{t, mi, ft, d, [yt, yt_ru, dur, k, c]}` payload directly from an in-memory
     GPS trackpoint list (`[{lat, lon, ele, [time]}]` from `.GPX`, Garmin `.FIT`, or Strava GPS streams).
     """
+    true_mi_raw, true_ft_raw = _compute_true_track_distance_and_gain(pts)
     safe_pts = trim_gpx_for_public_privacy(pts)
     if len(safe_pts) < 6:
         return None
@@ -808,16 +846,9 @@ def build_ride_map_payload_from_points(
 
     deltas: list[list[int]] = []
     la_prev, lo_prev, el_prev = 0, 0, 0
-    tot_m = 0.0
-    gain_m = 0.0
-    for idx, p in enumerate(simp):
+    for p in simp:
         lat_f, lon_f = float(p["lat"]), float(p["lon"])
         ele_m = float(p.get("ele") if p.get("ele") is not None else (float(p.get("ele_ft", 0.0)) * 0.3048))
-        if idx > 0:
-            tot_m += haversine_m(float(simp[idx - 1]["lat"]), float(simp[idx - 1]["lon"]), lat_f, lon_f)
-            prev_ele = float(simp[idx - 1].get("ele") if simp[idx - 1].get("ele") is not None else 0.0)
-            if ele_m > prev_ele + 0.8:
-                gain_m += ele_m - prev_ele
         la = int(round(lat_f * 100_000))
         lo = int(round(lon_f * 100_000))
         el = int(round(ele_m * 10.0))
@@ -827,8 +858,8 @@ def build_ride_map_payload_from_points(
     clean_title = redact_private_residence_pii(title or "Cycling Route").strip()[:72]
     payload: dict[str, Any] = {
         "t": clean_title,
-        "mi": round(float(distance_mi) if distance_mi is not None else (tot_m / 1609.344), 2),
-        "ft": int(round(float(elevation_ft) if elevation_ft is not None else (gain_m * 3.28084))),
+        "mi": round(float(distance_mi) if distance_mi is not None else true_mi_raw, 2),
+        "ft": int(round(float(elevation_ft) if elevation_ft is not None else true_ft_raw)),
         "d": deltas,
     }
     clean_yt = _extract_yt_id(yt_id)

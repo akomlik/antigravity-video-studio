@@ -767,6 +767,17 @@ def extract_project_bookends_spec(project_dir: Path) -> dict[str, Any]:
             spec["start_label"] = "START"
         if "start_label_ru" not in explicit_keys:
             spec["start_label_ru"] = "СТАРТ"
+
+    if spec.get("gpx_file"):
+        try:
+            from agvs_core.telemetry_gpx import was_home_start_masked
+
+            raw_bk_pts = parse_gpx_points(Path(spec["gpx_file"]))
+            if raw_bk_pts and was_home_start_masked(raw_bk_pts):
+                spec["start_label"] = "START: WEST SAN JOSE"
+                spec["start_label_ru"] = "СТАРТ: ЗАПАДНЫЙ САН-ХОСЕ"
+        except Exception:
+            pass
         if "short_title" not in explicit_keys:
             spec["short_title"] = strip_unicode_emojis(project_dir.name).upper()
         if "short_title_ru" not in explicit_keys:
@@ -1645,6 +1656,12 @@ def render_intro_canvas_4k(
     map_w = 1420
     map_h = 1390
 
+    from agvs_core.telemetry_gpx import (
+        is_point_in_home_geofence,
+        trim_gpx_privacy_endpoints,
+        was_home_start_masked,
+    )
+
     gpx_path = spec.get("gpx_file")
     pts = parse_gpx_points(gpx_path) if gpx_path else []
     if not pts and isinstance(spec.get("waypoints"), list):
@@ -1659,6 +1676,18 @@ def render_intro_canvas_4k(
     t_lat = spec.get("turnaround_lat")
     t_lon = spec.get("turnaround_lon")
     t_latlon = (float(t_lat), float(t_lon)) if (t_lat is not None and t_lon is not None) else None
+
+    home_start_masked = was_home_start_masked(pts) or (
+        s_latlon is not None and is_point_in_home_geofence(s_latlon[0], s_latlon[1])
+    )
+    if pts:
+        trimmed_pts = trim_gpx_privacy_endpoints(pts, scrub_interior=True)
+        if len(trimmed_pts) >= 2:
+            pts = trimmed_pts
+    if s_latlon is not None and is_point_in_home_geofence(s_latlon[0], s_latlon[1]):
+        s_latlon = (float(pts[0][0]), float(pts[0][1])) if pts else None
+    if t_latlon is not None and is_point_in_home_geofence(t_latlon[0], t_latlon[1]):
+        t_latlon = None
     if not pts and s_latlon is None and t_latlon is None:
         loc_hint = f"{spec.get('place_name', '')} {spec.get('route_subtitle', '')} {spec.get('short_title', '')}".upper()
         if any(k in loc_hint for k in ("PALM SPRINGS", "ПАЛМ-СПРИНГС", "COACHELLA", "CV LINK", "LAS PALMAS")):
@@ -1693,7 +1722,10 @@ def render_intro_canvas_4k(
     spx, spy = int(start_px[0]), int(start_px[1])
     b_draw.ellipse([spx - 20, spy - 20, spx + 20, spy + 20], fill=COLOR_FOREST_GREEN, outline=(252, 249, 242, 255), width=4)
     b_draw.ellipse([spx - 7, spy - 7, spx + 7, spy + 7], fill=(252, 249, 242, 255))
-    st_label = spec.get("start_label_ru", "СТАРТ: БОНАЙРЕ") if spec.get("lang") == "ru" else spec.get("start_label", "START: BONAIRE")
+    if home_start_masked:
+        st_label = "СТАРТ: ЗАПАДНЫЙ САН-ХОСЕ" if spec.get("lang") == "ru" else "START: WEST SAN JOSE"
+    else:
+        st_label = spec.get("start_label_ru", "СТАРТ: БОНАЙРЕ") if spec.get("lang") == "ru" else spec.get("start_label", "START: BONAIRE")
     st_label = strip_unicode_emojis(st_label)
     pill_fs = 46
     f_pill = load_apple_font("section_header", pill_fs, text=st_label)
@@ -1798,6 +1830,10 @@ def render_intro_canvas_4k(
             "summit_px": sum_px,
             "start_pill_box": (slx, sly, slx + sw_p, sly + sh_p),
             "summit_pill_box": (smlx, smly, smlx + smw, smly + smh),
+            "start_label_rendered": st_label,
+            "ticket_line_rendered": ticket_str,
+            "home_start_masked": home_start_masked,
+            "plotted_points_count": len(pts),
         }
     return out_png if out_png is not None else canvas
 

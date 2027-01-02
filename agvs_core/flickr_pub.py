@@ -25,7 +25,11 @@ from agvs_core.config import (
     redact_private_residence_pii,
     resolve_media_path,
 )
-from agvs_core.schemas.publishing import assert_plain_human_storytelling
+from agvs_core.schemas.publishing import (
+    TOPONYM_GLOSSARY_RU_PREFIX,
+    assert_plain_human_storytelling,
+    inject_toponym_glossary_ru,
+)
 
 TOKEN_DIR = Path("~/.config/antigravity_flickr").expanduser()
 TOKEN_FILE = TOKEN_DIR / "token.json"
@@ -314,9 +318,27 @@ def extract_project_metadata(project_dir: Path, edition: str | Path = "ru") -> d
     clean_paragraphs = [
         redact_private_residence_pii(para.strip())
         for para in raw_desc.split("\n\n")
-        if para.strip() and not para.strip().startswith(("#", "http://", "https://", "🎵", "🔊", "━━━━━━━━"))
+        if para.strip()
+        and not para.strip().startswith(
+            ("#", "http://", "https://", "🎵", "🔊", "━━━━━━━━", TOPONYM_GLOSSARY_RU_PREFIX)
+        )
     ]
     flickr_desc = "\n\n".join(clean_paragraphs[:4])
+    if edition_code == "ru":
+        glossary_items = (
+            [str(x) for x in meta.get("toponym_glossary_ru", []) if str(x).strip()]
+            if isinstance(meta.get("toponym_glossary_ru"), list)
+            else []
+        )
+        if not glossary_items:
+            m_gl = re.search(r"(?m)^📍\s*Места и маршрут:\s*(.+)$", raw_desc)
+            if m_gl:
+                glossary_items = [x.strip() for x in m_gl.group(1).split("·") if x.strip()]
+        if glossary_items:
+            flickr_desc = inject_toponym_glossary_ru(
+                flickr_desc,
+                [redact_private_residence_pii(g) for g in glossary_items],
+            )
 
     tags = ["video"]
     for t in meta.get("tags", []):

@@ -1,4 +1,4 @@
-"""Autonomous Closed-Loop Multimodal QA Critic & Self-Healing Timeline Spec Engine (AGVS v3.2).
+"""Autonomous Closed-Loop Multimodal QA Critic & Self-Healing Timeline Spec Engine (AGVS v3.4).
 
 Implements a 4-stage broadcast QC & self-healing loop before human sign-off:
   1. Fast 720p (`1280x720`, `h264_videotoolbox`, 30fps) full-audio review proxy render
@@ -43,6 +43,7 @@ from agvs_core.config import (
     get_project_overlays_dir,
     get_studio_root,
     load_config,
+    resolve_project_bike_cockpit_profile,
     resolve_project_scratch_file,
 )
 
@@ -2660,6 +2661,143 @@ def run_deterministic_qa_audit(
             ),
         ))
 
+    # e6c. v3.4 Russian Toponym & Venue Meaning System audit (`toponym_parenthetical_calque_or_dead_translit` — `P1`)
+    from agvs_core.schemas.publishing import find_ru_toponym_violations
+
+    ru_topo_violations: list[dict[str, str]] = []
+    meta_json_p = proj_dir / "youtube_metadata.json"
+    if meta_json_p.exists():
+        try:
+            ym = json.loads(meta_json_p.read_text(encoding="utf-8"))
+            if isinstance(ym.get("title_ru"), str) and ym["title_ru"].strip():
+                ru_topo_violations.extend(find_ru_toponym_violations(ym["title_ru"], field_name="youtube_metadata.title_ru"))
+            loc_ru = (ym.get("localizations") or {}).get("ru") or {}
+            if isinstance(loc_ru.get("title"), str) and loc_ru["title"].strip():
+                ru_topo_violations.extend(
+                    find_ru_toponym_violations(loc_ru["title"], field_name="youtube_metadata.localizations.ru.title")
+                )
+            if isinstance(loc_ru.get("description"), str) and loc_ru["description"].strip():
+                ru_paras = [
+                    p.strip()
+                    for p in loc_ru["description"].split("\n\n")
+                    if p.strip() and not p.strip().startswith(("🗺️", "🔊", "📍", "#", "🎬", "⏱️", "━"))
+                ]
+                if ru_paras:
+                    hook_2s = " ".join(re.split(r"(?<=[.!?])\s+", ru_paras[0])[:2]).strip()
+                    if hook_2s:
+                        ru_topo_violations.extend(
+                            find_ru_toponym_violations(
+                                hook_2s,
+                                field_name="youtube_metadata.localizations.ru.description_hook",
+                            )
+                        )
+        except Exception:
+            pass
+
+    ns_ru_map: dict[str, Any] = {}
+    ns_json_p = proj_dir / "narration_scripts.json"
+    if ns_json_p.exists():
+        try:
+            ns_disk_obj = json.loads(ns_json_p.read_text(encoding="utf-8"))
+            if isinstance(ns_disk_obj.get("ru"), dict):
+                ns_ru_map.update(ns_disk_obj["ru"])
+        except Exception:
+            pass
+    if isinstance((spec.get("narration_scripts") or {}).get("ru"), dict):
+        ns_ru_map.update(spec["narration_scripts"]["ru"])
+    for cue_k, cue_v in ns_ru_map.items():
+        if isinstance(cue_v, str) and cue_v.strip():
+            ru_topo_violations.extend(
+                find_ru_toponym_violations(cue_v, field_name=f"narration_scripts.ru.{cue_k}")
+            )
+    for vc_idx, vc in enumerate(spec.get("vo_cues") or []):
+        if isinstance(vc, dict) and isinstance(vc.get("text_ru"), str) and vc["text_ru"].strip():
+            ru_topo_violations.extend(
+                find_ru_toponym_violations(
+                    vc["text_ru"],
+                    field_name=f"vo_cues[{vc.get('id') or vc_idx}].text_ru",
+                )
+            )
+    for ov_i, ov_d in enumerate(spec.get("overlays") or []):
+        if not isinstance(ov_d, dict) or str(ov_d.get("kind") or "") == "translation_subtitle":
+            continue
+        for ru_k in ("title_ru", "subtitle_ru", "detail_ru", "caption_ru", "scene_label_ru"):
+            if isinstance(ov_d.get(ru_k), str) and ov_d[ru_k].strip():
+                ru_topo_violations.extend(
+                    find_ru_toponym_violations(ov_d[ru_k], field_name=f"overlays[{ov_i}].{ru_k}")
+                )
+
+    if ru_topo_violations:
+        first_tv = ru_topo_violations[0]
+        defects.append(QADefect(
+            severity="P1",
+            start_s=0.0,
+            end_s=min(5.0, max(1.0, total_v1_dur_s)),
+            defect_type="toponym_parenthetical_calque_or_dead_translit",
+            description=(
+                f"Found {len(ru_topo_violations)} Russian toponym/venue storytelling violation(s) "
+                f"(e.g. {first_tv['message']})."
+            ),
+            recommended_spec_patch=QASpecPatch(
+                action="none",
+                reason="Replace dictionary brackets, coined Slavic city calques, and dead landform transliterations with Dual-Anchor V2 cards, Storyteller's Micro-Bridge prose, and toponym_glossary_ru",
+            ),
+        ))
+
+    # e6d. Editorial YouTube chapters & primary-locale hashtag isolation check (`P1`)
+    from agvs_core.schemas.publishing import EditorialChaptersViolationError
+    from agvs_core.youtube_pub import assert_clean_editorial_chapters, strip_inline_cross_locale_hashtags
+
+    eff_spec_tier = str(spec.get("release_tier") or "main_feature").strip().lower()
+    if isinstance(spec.get("chapters"), list) and spec["chapters"]:
+        try:
+            assert_clean_editorial_chapters(spec["chapters"], release_tier=eff_spec_tier, context="timeline_spec.chapters")
+        except EditorialChaptersViolationError as ch_exc:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                defect_type="editorial_chapters_violation",
+                description=str(ch_exc),
+                recommended_spec_patch=QASpecPatch(
+                    action="none",
+                    reason="Replace raw transcript / tightly-spaced / lab chapter labels with 4-10 concise 2-6 word editorial chapters (>= 25s spacing, <= 54 chars)",
+                ),
+            ))
+    if meta_json_p.exists():
+        try:
+            ym_ch = json.loads(meta_json_p.read_text(encoding="utf-8"))
+            ym_tier = str(ym_ch.get("release_tier") or eff_spec_tier).strip().lower()
+            assert_clean_editorial_chapters(ym_ch.get("chapters") or [], release_tier=ym_tier, context="youtube_metadata.chapters")
+            ym_desc = str(ym_ch.get("description") or "")
+            ym_prim = str(ym_ch.get("default_language") or ym_ch.get("primary_language") or "en")
+            if ym_desc and strip_inline_cross_locale_hashtags(ym_desc, primary_lang=ym_prim) != ym_desc:
+                defects.append(QADefect(
+                    severity="P1",
+                    start_s=0.0,
+                    end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                    defect_type="cross_locale_inline_hashtag_leak",
+                    description="Primary YouTube description leaks foreign `#Hashtag` tokens inside inline localized (`🇺🇦`/`🌐`/`🇪🇸`) sub-blocks.",
+                    recommended_spec_patch=QASpecPatch(
+                        action="none",
+                        reason="Strip `#Hashtags` from inline localized sub-blocks inside primary description so YouTube pins only primary-locale hashtags",
+                    ),
+                ))
+        except EditorialChaptersViolationError as ym_ch_exc:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                defect_type="editorial_chapters_violation",
+                description=str(ym_ch_exc),
+                recommended_spec_patch=QASpecPatch(
+                    action="none",
+                    reason="Use 4-10 concise editorial chapters (>= 25s spacing, <= 54 chars, zero lab labels on main_feature)",
+                ),
+            ))
+        except Exception:
+            pass
+
     # e7. Post-ride / off-bike epilogue chronology reversal (cutting backward from village/dinner wrap-up to daytime highway hammering)
     from agvs_core.timeline_builder import _parse_iso_utc as _qa_parse_utc
 
@@ -3056,6 +3194,34 @@ def run_deterministic_qa_audit(
                                 break
         except Exception:
             pass
+
+    # e8d. Uncalibrated Multi-Bike Cockpit First-Ride Clearance Check (`uncalibrated_bike_cockpit_clearance_check`, `P1`)
+    bike_prof_match = resolve_project_bike_cockpit_profile(spec=spec, proj_dir=proj_dir)
+    if bike_prof_match is not None:
+        prof_id, prof_cfg = bike_prof_match
+        if not bool(prof_cfg.get("calibrated", False)) and not bool(spec.get("cockpit_clearance_verified", False)):
+            defects.append(
+                QADefect(
+                    severity="P1",
+                    start_s=0.0,
+                    end_s=min(10.0, total_v1_dur_s),
+                    defect_type="uncalibrated_bike_cockpit_clearance_check",
+                    description=(
+                        f"Uncalibrated bike cockpit profile '{prof_id}' "
+                        f"({prof_cfg.get('label', prof_id)} · {prof_cfg.get('mount', '')}): "
+                        "first-ride inspection required for outer brake-hood, shift-cable, or "
+                        "rear-saddlebag/Varia-radar edge intrusion before marking calibrated or setting "
+                        "cockpit_clearance_verified=true."
+                    ),
+                    recommended_spec_patch=QASpecPatch(
+                        action="none",
+                        reason=(
+                            f"Verify '{prof_id}' forward brake-hood/shift-cable and rear saddlebag/Varia-radar "
+                            "FOV clearance in QA proxy, then set cockpit_clearance_verified=true or calibrated=true"
+                        ),
+                    ),
+                )
+            )
 
     # e9. Deterministic 0-token thumbnail geometry & configured hero-asset provenance audit
     defects.extend(audit_project_thumbnails(proj_dir, skip_multimodal=True))
@@ -3738,6 +3904,15 @@ def _build_cold_eyes_critic_prompt(
             live_sub_rows.append(f"  A1_SUB [{ls.get('start_s')}s .. {ls.get('end_s')}s]: {ls_txt!r}")
 
     rel_tier = str(spec.get("release_tier") or "main_feature").strip().lower()
+    bike_prof_match = resolve_project_bike_cockpit_profile(spec=spec, proj_dir=project_dir)
+    uncalibrated_bike_banner = ""
+    if bike_prof_match is not None and not bool(bike_prof_match[1].get("calibrated", False)):
+        bp_id, bp_cfg = bike_prof_match
+        uncalibrated_bike_banner = (
+            f"UNCALIBRATED BIKE COCKPIT ALERT ('{bp_id}' — {bp_cfg.get('label', bp_id)} / {bp_cfg.get('mount', '')}): "
+            "Inspect forward and rear on-bike cuts carefully for outer brake-hood, mechanical/Di2 shift-cable, "
+            "or rear-saddlebag / Garmin Varia-radar edge intrusion (`P1` `uncalibrated_bike_cockpit_clearance_check`)!\n\n"
+        )
     ov_rows = [
         f"  Overlay[{idx}] ({ov.get('kind')} file={ov.get('file')!r} @ {ov.get('start_s')}s): "
         f"title={ov.get('title') or ov.get('caption') or ov.get('scene_label')!r} | "
@@ -3751,6 +3926,7 @@ def _build_cold_eyes_critic_prompt(
         f"the rendered {edition.upper()}-edition review proxy of '{project_name}' (release_tier='{rel_tier}').\n"
         "You did NOT edit this video. Have ZERO mercy or confirmation bias. Watch and listen to EVERY "
         "SECOND of video and audio from 0.0s to EOF and report every visual, audio, graphic, or pacing defect.\n\n"
+        f"{uncalibrated_bike_banner}"
         "ADVERSARIAL BROADCAST-QC RUBRIC (CHECK ALL 12 CATEGORIES):\n"
         "1. **Camera Orientation (`P0`) & 'Tower of Pisa' Tilted Horizons / Leaning Architectural Verticals (`P1` — `tilted_horizon_or_leaning_verticals`)**:\n"
         "   - `P0` (`sideways_or_upside_down_camera`): Any 90-degree sideways or 180-degree upside-down camera footage "

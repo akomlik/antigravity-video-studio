@@ -27,6 +27,27 @@ DEFAULT_VIDEO_GENERATION_MODEL_ID = "gemini-omni-1.2-flash"
 NB3_MODEL_ID = DEFAULT_IMAGE_RESTORE_MODEL_ID  # Backward-compatible alias
 KEYCHAIN_GEMINI_API_KEY_SERVICE = "AGVS_GEMINI_API_KEY"
 
+DEFAULT_BIKE_COCKPIT_PROFILES: dict[str, dict[str, Any]] = {
+    "emonda_slr9_cestbon83": {
+        "label": "2021 Trek Émonda SLR 9 Di2",
+        "mount": "Cestbon 83mm Blendr",
+        "calibrated": True,
+        "season": "California / Palm Springs",
+    },
+    "domane_slr9_panmout": {
+        "label": "Trek Domane SLR 9",
+        "mount": "Panmout Extended Out-Front",
+        "calibrated": False,
+        "season": "Bay Area Winter",
+    },
+    "madone7_panmout": {
+        "label": "Trek Madone 7",
+        "mount": "Panmout Extended Out-Front",
+        "calibrated": False,
+        "season": "Mallorca Spring 2027",
+    },
+}
+
 
 def _find_studio_root() -> Path:
     """Discovers studio root via env var or by searching upward for studio.conf."""
@@ -57,7 +78,8 @@ def load_config() -> dict:
 
     defaults = {
         "studio_name": "Antigravity Video Studio",
-        "version": "3.3.0",
+        "version": "3.4.0",
+        "bike_cockpit_profiles": {k: dict(v) for k, v in DEFAULT_BIKE_COCKPIT_PROFILES.items()},
         "storage": {
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
@@ -70,12 +92,12 @@ def load_config() -> dict:
                 {
                     "folder": "2026/2026-09-Mallorca",
                     "start_date": "2026-09-24",
-                    "end_date": "2026-11-15",
+                    "end_date": "2026-11-25",
                     "keywords": ["Spain|Mallorca"],
                 },
                 {
                     "folder": "2026/2026-12-Palm_Springs",
-                    "start_date": "2026-11-28",
+                    "start_date": "2026-11-30",
                     "end_date": "2027-01-15",
                     "keywords": ["California|Palm Springs"],
                 },
@@ -115,6 +137,12 @@ def load_config() -> dict:
                 defaults["models"].update(user_conf["models"])
             if "performance" in user_conf and isinstance(user_conf["performance"], dict):
                 defaults.setdefault("performance", {}).update(user_conf["performance"])
+            if "bike_cockpit_profiles" in user_conf and isinstance(user_conf["bike_cockpit_profiles"], dict):
+                for bk_k, bk_v in user_conf["bike_cockpit_profiles"].items():
+                    if isinstance(bk_v, dict):
+                        merged_bk = dict(defaults["bike_cockpit_profiles"].get(bk_k, {}))
+                        merged_bk.update(bk_v)
+                        defaults["bike_cockpit_profiles"][bk_k] = merged_bk
             if "studio_name" in user_conf:
                 defaults["studio_name"] = user_conf["studio_name"]
             if "version" in user_conf:
@@ -1168,6 +1196,158 @@ def find_private_residence_pii_leaks(payload: Any) -> list[str]:
     return hits
 
 
+DEFAULT_HOME_GEOFENCE_RADIUS_M = 400.0
+_CACHED_OP_HOME_GEOFENCE_RAW: Optional[str] = None
+_OP_HOME_GEOFENCE_PROBED: bool = False
+
+
+def get_local_home_geofence_file() -> Path:
+    """Untracked local config file outside Git (`~/.config/antigravity_studio/home_geofence.json`)."""
+    override = os.environ.get("AGVS_HOME_GEOFENCE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".config" / "antigravity_studio" / "home_geofence.json").resolve()
+
+
+def _parse_home_geofence_payload(
+    raw: Any,
+    *,
+    default_radius_m: float = DEFAULT_HOME_GEOFENCE_RADIUS_M,
+) -> list[tuple[float, float, float]]:
+    """
+    Parse `(lat, lon, radius_m)` tuples (default `radius_m = 400.0`) from JSON dicts/lists or
+    compact `"lat,lon[,radius_m]"` semicolon-separated strings.
+    """
+    if raw is None:
+        return []
+    parsed_obj: Any = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s[0] in "[{":
+            try:
+                parsed_obj = json.loads(s)
+            except Exception:
+                return []
+        else:
+            out_str: list[tuple[float, float, float]] = []
+            for chunk in re.split(r"[;\n]+", s):
+                parts = [p.strip() for p in chunk.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    try:
+                        la = float(parts[0])
+                        lo = float(parts[1])
+                        rad = float(parts[2]) if len(parts) >= 3 else float(default_radius_m)
+                        if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and rad > 0.0:
+                            out_str.append((la, lo, rad))
+                    except ValueError:
+                        continue
+            return out_str
+
+    items: list[Any] = []
+    if isinstance(parsed_obj, dict):
+        if isinstance(parsed_obj.get("geofences"), list):
+            items = list(parsed_obj["geofences"])
+        elif "lat" in parsed_obj and ("lon" in parsed_obj or "lng" in parsed_obj):
+            items = [parsed_obj]
+    elif isinstance(parsed_obj, (list, tuple)):
+        if len(parsed_obj) in (2, 3) and all(isinstance(x, (int, float)) for x in parsed_obj):
+            items = [parsed_obj]
+        else:
+            items = list(parsed_obj)
+
+    fences: list[tuple[float, float, float]] = []
+    for it in items:
+        try:
+            if isinstance(it, dict):
+                la = float(it["lat"])
+                lo = float(it.get("lon", it.get("lng")))
+                rad = float(it.get("radius_m", default_radius_m))
+            elif isinstance(it, (list, tuple)) and len(it) >= 2:
+                la = float(it[0])
+                lo = float(it[1])
+                rad = float(it[2]) if len(it) >= 3 else float(default_radius_m)
+            else:
+                continue
+            if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and rad > 0.0:
+                fences.append((la, lo, rad))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return fences
+
+
+def get_home_privacy_geofences(
+    *,
+    geofence_file: Optional[Path] = None,
+    allow_op_fallback: bool = True,
+) -> list[tuple[float, float, float]]:
+    """
+    Load configured permanent home privacy geofence circles `[(lat, lon, radius_m), ...]`
+    (default `radius_m = 400.0`) from untracked `~/.config/antigravity_studio/home_geofence.json`
+    or 1Password/env `AGVS_HOME_GEOFENCE` — storing ZERO private coordinates in Git.
+    """
+    global _CACHED_OP_HOME_GEOFENCE_RAW, _OP_HOME_GEOFENCE_PROBED
+
+    if "AGVS_HOME_GEOFENCE" in os.environ:
+        return _parse_home_geofence_payload(os.environ.get("AGVS_HOME_GEOFENCE"))
+
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    eff_file = Path(geofence_file).expanduser().resolve() if geofence_file is not None else (
+        get_local_home_geofence_file() if (not in_pytest or "AGVS_HOME_GEOFENCE_FILE" in os.environ) else None
+    )
+    if eff_file is not None and eff_file.exists():
+        try:
+            return _parse_home_geofence_payload(eff_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    if not in_pytest:
+        env_file = STUDIO_ROOT / ".env"
+        if env_file.exists():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith("AGVS_HOME_GEOFENCE="):
+                        val = line.split("=", 1)[1].strip().strip("\"'")
+                        parsed = _parse_home_geofence_payload(val)
+                        if parsed:
+                            return parsed
+            except Exception:
+                pass
+
+    if allow_op_fallback and not in_pytest:
+        if not _OP_HOME_GEOFENCE_PROBED:
+            _OP_HOME_GEOFENCE_PROBED = True
+            op_bin = find_binary("op", required=False)
+            if op_bin:
+                try:
+                    res = subprocess.run(
+                        [
+                            op_bin,
+                            "item",
+                            "get",
+                            "envvar:AGVS_HOME_GEOFENCE",
+                            "--vault",
+                            "Private",
+                            "--fields",
+                            "credential",
+                            "--reveal",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        _CACHED_OP_HOME_GEOFENCE_RAW = res.stdout.strip()
+                except Exception:
+                    _CACHED_OP_HOME_GEOFENCE_RAW = None
+        if _CACHED_OP_HOME_GEOFENCE_RAW:
+            return _parse_home_geofence_payload(_CACHED_OP_HOME_GEOFENCE_RAW)
+
+    return []
+
+
 def assert_no_private_residence_pii(
     text_or_obj: Any,
     context: str = "",
@@ -1182,3 +1362,63 @@ def assert_no_private_residence_pii(
             f"Privacy Law Violation in {eff_ctx}: private residence/lodging identifier(s) {hits} "
             "must never appear in video cards, bookends, voice-over, subtitles, or published metadata."
         )
+
+
+def get_bike_cockpit_profiles() -> dict[str, dict[str, Any]]:
+    """Return configured multi-bike camera cockpit profiles (`emonda_slr9_cestbon83`, `domane_slr9_panmout`, `madone7_panmout`)."""
+    cfg = load_config()
+    raw = cfg.get("bike_cockpit_profiles") or {}
+    out: dict[str, dict[str, Any]] = {k: dict(v) for k, v in DEFAULT_BIKE_COCKPIT_PROFILES.items()}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                merged = dict(out.get(k, {}))
+                merged.update(v)
+                out[str(k)] = merged
+    return out
+
+
+def resolve_project_bike_cockpit_profile(
+    spec: Optional[dict[str, Any]] = None,
+    proj_dir: Optional[Union[Path, str]] = None,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """
+    Resolve `(profile_id, profile_dict)` for a project from `timeline_spec.json` (`bike_cockpit_profile` /
+    `bike_profile` / `bookends.steed_credit`) or `Storyboard.md` (`steed_credit`).
+    Returns `None` when no matching road-bike cockpit profile applies (e.g. off-bike walk, hike, or party).
+    """
+    profiles = get_bike_cockpit_profiles()
+    candidates: list[str] = []
+    if isinstance(spec, dict):
+        for key in ("bike_cockpit_profile", "bike_profile"):
+            val = str(spec.get(key) or "").strip()
+            if val:
+                candidates.append(val)
+        bk = spec.get("bookends")
+        if isinstance(bk, dict):
+            sc = str(bk.get("steed_credit") or "").strip()
+            if sc:
+                candidates.append(sc)
+
+    if proj_dir is not None and not candidates:
+        sb = Path(proj_dir) / "Storyboard.md"
+        if sb.exists():
+            try:
+                sb_txt = sb.read_text(encoding="utf-8")
+                m = re.search(r"steed_credit\s*:\s*([^\n]+)", sb_txt)
+                if m:
+                    candidates.append(m.group(1).strip().strip("\"'"))
+            except Exception:
+                pass
+
+    for cand in candidates:
+        low = cand.lower().strip()
+        if low in profiles:
+            return low, dict(profiles[low])
+        if "domane" in low and "domane_slr9_panmout" in profiles:
+            return "domane_slr9_panmout", dict(profiles["domane_slr9_panmout"])
+        if "madone" in low and "madone7_panmout" in profiles:
+            return "madone7_panmout", dict(profiles["madone7_panmout"])
+        if ("emonda" in low or "émonda" in low) and "emonda_slr9_cestbon83" in profiles:
+            return "emonda_slr9_cestbon83", dict(profiles["emonda_slr9_cestbon83"])
+    return None

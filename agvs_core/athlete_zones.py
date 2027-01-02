@@ -1452,6 +1452,33 @@ def render_edge1040_sprint_hud_frame(
     return canvas
 
 
+def _map_original_idx_to_privacy_trimmed(
+    gpx_points: list[dict[str, Any]],
+    *,
+    geofences: list[tuple[float, float, float]] | None = None,
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """
+    Trim `gpx_points` against configured home privacy geofences while returning an index mapping
+    `orig_to_trimmed[orig_idx] -> trimmed_idx` so `cur_idx_float` tracks smoothly and true total
+    distance (`gpx_points[-1]`) stays untouched.
+    """
+    from agvs_core.telemetry_gpx import trim_gpx_privacy_endpoints
+
+    trimmed = trim_gpx_privacy_endpoints(gpx_points, geofences=geofences, scrub_interior=True)
+    if len(trimmed) < 2:
+        # Fallback if synthetic 2-point test track is wholly inside a mock fence
+        return list(gpx_points), list(range(len(gpx_points)))
+
+    id_to_t_idx: dict[int, int] = {id(pt): t_idx for t_idx, pt in enumerate(trimmed)}
+    orig_to_trimmed: list[int] = []
+    last_seen = 0
+    for pt in gpx_points:
+        if id(pt) in id_to_t_idx:
+            last_seen = id_to_t_idx[id(pt)]
+        orig_to_trimmed.append(last_seen)
+    return trimmed, orig_to_trimmed
+
+
 def prepare_course_map_basemap(
     gpx_points: list[dict[str, Any]],
     vw: int,
@@ -1468,8 +1495,9 @@ def prepare_course_map_basemap(
         render_shaded_topo_relief_fallback,
     )
 
-    lats = [float(p["lat"]) for p in gpx_points]
-    lons = [float(p["lon"]) for p in gpx_points]
+    safe_pts, _ = _map_original_idx_to_privacy_trimmed(gpx_points)
+    lats = [float(p["lat"]) for p in safe_pts]
+    lons = [float(p["lon"]) for p in safe_pts]
     min_lat, max_lat = min(lats), max(lats)
     min_lon, max_lon = min(lons), max(lons)
     lat_span, lon_span = max(max_lat - min_lat, 0.008), max(max_lon - min_lon, 0.008)
@@ -1532,13 +1560,13 @@ def prepare_course_map_basemap(
         tint = Image.new("RGB", (vw, vh), (244, 236, 222))
         basemap = ImageChops.multiply(basemap.convert("RGB"), tint).convert("RGBA")
     else:
-        elev_samples = [(float(p["lat"]), float(p["lon"]), float(p.get("ele_m", float(p.get("ele", 0))))) for p in gpx_points]
+        elev_samples = [(float(p["lat"]), float(p["lon"]), float(p.get("ele_m", float(p.get("ele", 0))))) for p in safe_pts]
         basemap = render_shaded_topo_relief_fallback(
             vw, vh, min_lat=b_min_lat, max_lat=b_max_lat, min_lon=b_min_lon, max_lon=b_max_lon, elev_samples=elev_samples
         )
 
     raw_xy = [((_to_stitch(float(p["lat"]), float(p["lon"]))[0] - cx0) / cw_m * vw,
-               (_to_stitch(float(p["lat"]), float(p["lon"]))[1] - cy0) / ch_m * vh) for p in gpx_points]
+               (_to_stitch(float(p["lat"]), float(p["lon"]))[1] - cy0) / ch_m * vh) for p in safe_pts]
     min_rx, max_rx = min(q[0] for q in raw_xy), max(q[0] for q in raw_xy)
     min_ry, max_ry = min(q[1] for q in raw_xy), max(q[1] for q in raw_xy)
     fit_k = min(1.0, max(20.0, vw - 2 * inset_px) / max(1e-3, max_rx - min_rx), max(20.0, vh - 2 * inset_px) / max(1e-3, max_ry - min_ry))
@@ -1624,10 +1652,15 @@ def render_edge1040_course_map_frame(
     vx1, vy1 = sx1 - S(8), sy1 - S(8)
     vw, vh = vx1 - vx0, vy1 - vy0
 
-    if basemap_bundle is None:
-        basemap, proj_xy = prepare_course_map_basemap(gpx_points, vw, vh, S(22), allow_network_fetch=allow_network_fetch)
+    safe_pts, orig_to_trimmed = _map_original_idx_to_privacy_trimmed(gpx_points)
+    if basemap_bundle is None or len(basemap_bundle[1]) != len(safe_pts):
+        basemap, proj_xy = prepare_course_map_basemap(safe_pts, vw, vh, S(22), allow_network_fetch=allow_network_fetch)
     else:
         basemap, proj_xy = basemap_bundle
+
+    t_i0 = min(len(proj_xy) - 1, orig_to_trimmed[i0])
+    t_i1 = min(len(proj_xy) - 1, orig_to_trimmed[i1])
+    t_frac = frac if t_i1 != t_i0 else 0.0
 
     mask = Image.new("L", (vw, vh), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, vw - 1, vh - 1], radius=S(7), fill=int(round(255 * vis)))
@@ -1641,10 +1674,10 @@ def render_edge1040_course_map_frame(
         d.line(full_xy, fill=_scale_alpha((252, 249, 242, 235), vis), width=S(6), joint="curve")
         d.line(full_xy, fill=_scale_alpha((138, 124, 108, 210), vis), width=S(3.4), joint="curve")
 
-    px = vx0 + (proj_xy[i0][0] * (1.0 - frac) + proj_xy[i1][0] * frac)
-    py = vy0 + (proj_xy[i0][1] * (1.0 - frac) + proj_xy[i1][1] * frac)
-    done_stride = max(1, (i0 + 1) // 220)
-    done_xy = [(vx0 + proj_xy[k][0], vy0 + proj_xy[k][1]) for k in range(0, max(1, i0 + 1), done_stride)]
+    px = vx0 + (proj_xy[t_i0][0] * (1.0 - t_frac) + proj_xy[t_i1][0] * t_frac)
+    py = vy0 + (proj_xy[t_i0][1] * (1.0 - t_frac) + proj_xy[t_i1][1] * t_frac)
+    done_stride = max(1, (t_i0 + 1) // 220)
+    done_xy = [(vx0 + proj_xy[k][0], vy0 + proj_xy[k][1]) for k in range(0, max(1, t_i0 + 1), done_stride)]
     done_xy.append((px, py))
     if len(done_xy) >= 2:
         d.line(done_xy, fill=_scale_alpha((252, 249, 242, 245), vis), width=S(7), joint="curve")

@@ -41,6 +41,7 @@ ACCENT_COLORS_SRGB: dict[str, list[float]] = {
 
 VECTOR_ELIGIBLE_BADGE_KINDS = frozenset({
     "character_badge",
+    "landmark_badge",
     "context_card",
     "stat_callout",
     "flashback_badge",

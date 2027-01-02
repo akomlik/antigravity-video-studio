@@ -1,6 +1,6 @@
-# AGVS — Antigravity Video Studio v3.3 (`@akomlik`)
+# AGVS — Antigravity Video Studio v3.4 (`@akomlik`)
 
-Welcome to **AGVS v3.3 (Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine, an **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic`)**, **Zero-Bloat Storage Hygiene & Event-Grouped Lightroom Import (`agvs_core.storage_hygiene` / `agvs-hygiene`)**, and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS live-Polaroid bookends, mid-video slanted Polaroid snapshot pop-ins, climb/descent pure-music swells, and YouTube Publishing & Composite Thumbnail specs), rendering shaded GPX route maps & telemetry HUDs, synthesizing Studio-Dry voice-over (`EN` / `UA` / `RU`) into local build scratch (`~/Movies/Cache_And_Previews/build/`—keeping Google Drive `< 2 MB` per project), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), self-healing every timeline via `ffprobe` + a fresh-context **Gemini 4 Carbon** multimodal video critic until `P0 == 0` and `P1 == 0` (`qa_audit_report.md`), publishing localized 4K editions to YouTube and Flickr, importing keeper `.HEIC` stills into **Lightroom Classic** (`AGVS / Last Import — To Review`), archiving 4K masters to `/Volumes/Crucial-4T/Masters/`, and automatically reclaiming raw camera footage after release.
+Welcome to **AGVS v3.4 (`3.4.0` — Antigravity Video Studio)** — powered by the unified **`agvs_core/`** modular Python engine, an **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic`)**, the **2-Stage Side-Panel Multimedia Director Cockpit (`agvs-cockpit`)**, **3-Part Audience Toponym Storytelling & Publish-Hygiene Hardening**, **Zero-Bloat Storage Hygiene & All-Camera Lightroom Import (`agvs-hygiene`)**, and **Google AI Ultra (`Gemini 4 Carbon / Argon`)**! Open-source repository: [**`akomlik/antigravity-video-studio`**](https://github.com/akomlik/antigravity-video-studio). This guide walks you through your complete end-to-end autonomous video production workflow—from writing a 5-line rough draft and dropping raw camera files into `~/Movies/2026/`, to co-developing `Storyboard.md` (with signature AGVS live-Polaroid bookends, mid-video slanted Polaroid snapshot pop-ins, climb/descent pure-music swells, and YouTube Publishing & Composite Thumbnail specs), rendering `400 m`-geofenced shaded GPX route maps & Edge-1040 telemetry HUDs, synthesizing Studio-Dry voice-over (`EN` & `RU`; `EN`/`UA`/`RU` `.srt` CC) into local build scratch (`~/Movies/Cache_And_Previews/build/`—keeping Google Drive `< 2 MB` per project), building a broadcast-balanced 4-track timeline in **FilmCraft** (or **DaVinci Resolve**), self-healing every timeline via `ffprobe` + a fresh-context **Gemini 4 Carbon** multimodal video critic until `P0 == 0` and `P1 == 0` (`qa_audit_report.md`), publishing localized 4K editions to YouTube (`>= 24h` cross-movie cooldown & `84h` lane spacing) and Flickr, importing all camera stills (including `.HEIC`/RAW and BleeqUP Rover `.JPG`s) into **Lightroom Classic** (`AGVS / Last Import — To Review` $\rightarrow$ `lr_curated/`), archiving 4K masters to `/Volumes/Crucial-4T/Masters/`, and automatically reclaiming transient build artifacts after release.
 
 > **Environment Setup (Bring Your Own Env Manager):**
 > Set `GEMINI_API_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, and `FLICKR_*` credentials using whichever method you prefer (see [Section 9](#9-optional-zero-plaintext-secret-management-with-1password--direnv-alexanders-protocol) for Alexander's 1Password `envvar:*` protocol, or use `.zshrc` / local `.env`), then launch **Gemini** or **Antigravity** from that shell session so all skills and scripts inherit your environment variables automatically with zero wrapper dependencies:
@@ -43,7 +43,7 @@ Then run the streamlined workflow:
    - Enforces IDR-safe closed-GOP subclips (`0` datamosh smears) and strict `total_v1_ticks == max_audio_track_ticks` clamping (`0` trailing black EOF frames), builds the v3.2 4-track broadcast mix (`A1` camera speech with 4th-order `240 Hz` HPF + lexical-token `-12 dB` inter-word wind gate + `0.35s` J/L crossfades on `speed_mph >= 12` normalized to `-16 LUFS`, `A2` BGM with `2.5s` anti-pumping speech-merge ducking plateau + `-2.0 dB` @ `2.2 kHz` rock guitar dip under VO, `A3` `peak_ms`-aligned SFX, `A4` Studio-Dry VO at `-16 LUFS` with `< 30 ms` TTS vocal-fry tail audit + auto-retry), renders deterministic 4K Pillow PNG `V3` bilingual speech cards (`Line 1: 60pt Crimson` original + `Line 2: 76pt Espresso Bold` translation, `48` chars/page), and applies subject-aware full-bleed Ken Burns motion to photos.
    - **Autonomous Closed-Loop Multimodal QA Critic (`agvs_core.qa_critic.run_autonomous_timeline_qa`):** Before pausing for human review, automatically renders a fast `1280×720` (`h264_videotoolbox`) full-audio review proxy to `~/Movies/Cache_And_Previews/<project>_qa_proxy.mp4`, runs a `0`-token deterministic `ffprobe`/`ffmpeg` + manifest/spec audit, uploads the proxy to a fresh zero-history **Gemini 4 Carbon** multimodal Files API reviewer (`QAReport` Pydantic v2 schema checking for `90°` sideways/upside-down cameras, finger/gravel lens occlusion, `< 2.0s` pavement flash cuts, duplicate B-roll, missing bilingual cards, wind jumps, strained/windy solo `A1` effort mismatches, orphan out-of-context utterances, and VO-to-GPX sprint peak lag `> 3.0s`), and self-heals `timeline_spec.json` across up to `3` passes until **`P0 == 0` and `P1 == 0`** (`qa_audit_report.md` saved in the project catalog folder).
    - Once `P0 == 0` and `P1 == 0`, pauses at the FilmCraft pre-render human gate and exports clean 4K MP4 (`3840x2160`) with a `5.5s` `<= 6`-bullet `44–50pt` live-Polaroid outro (`>= 4.5s` legible hold + `<= 0.8s` `dip_to_black`).
-   - **4K Multi-Language Edition Export (`edition_visual_mode`):** Defaults to `"universal_4k_remux"` (`0.2s` lossless `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` into `~/Movies/Exports/YEAR/<project>_RU.mp4` & `_UA.mp4`), or `"localized_4k_render"` (full `3840x2160` 4K `filmcraft-cli` render when `live_hud_ru/` or `_4K_RU.mp4` localized bookends are active—never downscaling to `1080p`).
+   - **4K Multi-Language Edition Export (`edition_visual_mode`):** Defaults to `"universal_4k_remux"` (`0.2s` lossless `ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy` into `~/Movies/Exports/YEAR/<project>_RU.mp4`), or `"localized_4k_render"` (full `3840x2160` 4K `filmcraft-cli` render when `live_hud_ru/`, dual-anchor `_RU` landmark cards, or `_4K_RU.mp4` localized bookends are active—never downscaling to `1080p` on YouTube).
 3. **Stage 2: Headless YouTube & Flickr Publishing:**
    ```text
    /publish-youtube ~/Movies/2026/2026-11-02_Nina_Pollenca_Loop
@@ -54,7 +54,7 @@ Then run the streamlined workflow:
 
 ---
 
-## 2. End-to-End AGVS v3.3 Architecture Diagram (`agvs_core/`)
+## 2. End-to-End AGVS v3.4 Architecture Diagram (`agvs_core/`)
 
 > Architectural reference & v3 modular blueprint: [`docs/ARCHITECTURE_AUDIT_v3.md`](./docs/ARCHITECTURE_AUDIT_v3.md)
 
@@ -94,18 +94,19 @@ Then run the streamlined workflow:
 │ • SHA-256 caption hash caching: Skips captions.insert if unchanged (saves 1,200 quota units)  │
 │ • Generates localized 1920x1080 Composite Thumbnails (thumbnail.jpg, _ru.jpg) gated at P0 by  │
 │   Gemini 4 Carbon Vision (real Alexander + exact ride kit/helmet/bike; 0 AI riders/bad crops) │
-│ • Uploads via YouTube Data API v3 (default privacy: "unlisted"):                              │
-│   - option_a (Default): 1 English 4K YouTube video + confirmed 1080p <980MB Flickr _RU.mp4    │
-│   - option_b (Special Movies): Dual 4K YouTube (EN + RU, >=18h FIFO stagger; Flickr skipped)  │
+│ • Uploads via YouTube Data API v3 (default privacy: "unlisted", >=24h cross-movie floor):     │
+│   - option_a (Workouts): 1 English 4K YouTube video + confirmed <980MB Flickr _RU.mp4         │
+│   - option_b (Stories):  Dual 4K YouTube (EN + RU, >=18h FIFO stagger; opt-in Flickr _RU)     │
 │ • Cross-links Flickr _RU.mp4 release & prints copy-ready Facebook + Strava + WhatsApp boxes   │
 └───────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                 ▼
 ┌───────────────────────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 3: Zero-Bloat Storage Hygiene & Lightroom Review (agvs-hygiene -> storage_hygiene)      │
 │ • Recipe-Only GDrive (<2 MB/project): build scratch routed to ~/Movies/Cache_And_Previews/    │
-│ • Event/Trip Lightroom Import: copies keeper .HEIC/RAW camera masters (banning Rover stills!)  │
+│ • Event/Trip Lightroom Import: imports all camera stills (.HEIC/RAW + BleeqUP Rover .JPGs!)   │
 │   into ~/Pictures/YEAR/ (e.g. 2026-09-Mallorca, 2026-12-Palm_Springs), 0 presets, unflagged   │
-│   in 'AGVS / Last Import — To Review' (Green label + AGVS|Movies|<movie-name> + tombstones)   │
+│   in 'AGVS / Last Import — To Review' (Green label + AGVS|Movies|<movie-name> + tombstones);  │
+│   exports surviving curated stills to <raw_dir>/lr_curated/ (0 double-grading LUTs!)          │
 │ • Direct Delete Inside Collection: Cmd+Opt+Shift+Delete deletes junk straight from LR & disk  │
 │ • Post-Publish Lifecycle: archives ~1.5 GB 4K masters to /Volumes/Crucial-4T/Masters/YEAR/,   │
 │   keeps active event local for Best-Of re-mining, and symlinks whole folders on cold SSD      │
@@ -259,6 +260,21 @@ Because Google's server-side prompt KV-cache expires after **`~5 minutes` idle**
 | **`/clone-graphic-style`** | Graphics | Reverse-engineers broadcast graphic design tokens from screenshots/YouTube frames into `03_Style_Presets/*.json` for 30fps ProRes 4444 `V2` overlays. |
 | **`/roadtrip`** | Offline | Offline M5 Metal `whisper.cpp` EN/RU/UA transcription, Ollama `gemma3:12b` storyboard drafting, Esri GPX tile pre-caching, and verified YT+Flickr export cleanup. |
 
+### Studio CLI Entrypoints (`pyproject.toml` — All 10 Installed Commands in `./.venv/bin/`)
+
+| CLI Command | Module Entrypoint | Purpose |
+| :--- | :--- | :--- |
+| **`agvs-cockpit`** | `agvs_core.director_cockpit:main` | Renders zero-base64-in-LLM-context 2-Stage Side-Panel Multimedia Cockpit HTML (`--stage creative` & `--stage publish`). |
+| **`agvs-release-queue`** | `agvs_core.release_pacing:main` | `fcntl.flock`-serialized dual-lane (`EN`/`RU`) Priority-FIFO release gate (`>= 84h` same-lane, `>= 24h` cross-movie, `+18h` Option B sibling stagger, live YouTube uploads hydration, & Dry-Spell Reserve Vault). |
+| **`agvs-hygiene`** | `agvs_core.storage_hygiene:main` | Recipe-vs-scratch Google Drive audit, `evacuate-gdrive`, all-camera `import-stills --open-lr` (including Rover `.JPG`s), `best-of --mine-raw`, `offload-event`, `link-cold`, and `lifecycle --stage a|b|c`. |
+| **`agvs-semaphore`** | `agvs_core.concurrency:main` | OS-crash-safe cross-chat FIFO ticket semaphores (`gpu_render`, `network_upload`, `filmcraft_gui`, `lightroom_catalog`, `archive_ledger`). |
+| **`agvs-sync-titles`** | `agvs_core.title_sync:main` | 4-surface title & Spotlight synchronizer (`YouTube <= 65` ↔ `Strava <= 52` ↔ `Chat Sidebar <= 36` ↔ Finder `.webloc`). |
+| **`agvs-ride-map`** | `agvs_core.ride_map_backfill:main` | Generates `400 m`-geofenced interactive GPX/Street-View/chapter-synced GitHub Pages ride maps (`docs/ride-map/`). |
+| **`agvs-combine-rides`** | `agvs_core.ride_combiner:main` | Offline chronological combiner for `2..N` split Garmin `.fit`, `.tcx`, and `.gpx` files preserving 100% of laps & 1Hz `.FIT` `enhanced_speed` (with `400 m` home-privacy GPX endpoint clipping). |
+| **`agvs-restore`** | `agvs_core.restore_cli:main` | Archival B&W/color scan restoration, `16:9` outpainting, 2.5D parallax, Warm Vintage illustrations, and `AGVSRestore.lrplugin` installer. |
+| **`agvs-unison-vo`** | `unison_vo_studio.cli:main` | Local browser teleprompter & voice-recording studio (`human_vo/<lang>/<cue_id>.wav` takes priority over Gemini TTS). |
+| **`agvs-token-profiler`** | `agvs_core.token_profiler:main` | Zero-token Antigravity SQLite conversation & `4m 10s` KV-cache expiry monitor (`--days`, `--inspect`, `--watch`). |
+
 ---
 
 ## 6a. Archival Photo Restoration, Warm Vintage Story Illustrations & Lightroom Classic Plugin (`agvs-restore`)
@@ -283,14 +299,14 @@ Full architecture & Lightroom Classic guide: [**`docs/ARCHIVAL_RESTORE_AND_LIGHT
 
 ## 6a-2. Automated Lightroom Classic Still Import, Review & Direct-From-Collection Delete Guide (`agvs-hygiene import-stills`)
 
-Whenever AGVS imports original `.HEIC` / RAW camera masters from `~/Movies/YEAR/<project>/` into `~/Pictures/YEAR/<Trip_or_Event>/` (`./.venv/bin/agvs-hygiene import-stills --year 2026 --open-lr`), it replicates your exact manual **Previous Import** culling experience—without polluting flags or resurrecting deleted rejects:
+Whenever AGVS imports shot camera stills—including `.HEIC` / RAW camera masters **and BleeqUP Rover `.JPG` snapshots** (relaxed Dec 21, 2026)—from `~/Movies/YEAR/<project>/` into `~/Pictures/YEAR/<Trip_or_Event>/` (`./.venv/bin/agvs-hygiene import-stills --year 2026 --open-lr`), it replicates your exact manual **Previous Import** culling experience—without polluting flags, double-grading `lr_curated/` exports, or resurrecting deleted rejects:
 
 1. **Where to Review Fresh Imports (`Collections ▸ AGVS ▸ Last Import — To Review`):**
    - Because Adobe's Lightroom Lua Plugin SDK (`LrCatalog:addPhoto`) bypasses Lightroom's interactive Import dialog, Lightroom's built-in `Catalog ▸ Previous Import` row never updates on automated imports.
    - Instead, open the left **Library** sidebar, scroll below **Folders** to **Collections**, and click **`AGVS ▸ Last Import — To Review`**.
    - Every new `import-stills` run **auto-clears the prior batch** before staging the newly imported photos, so `AGVS ▸ Last Import — To Review` holds *only* the latest unreviewed batch (1:1 parity with `Previous Import`).
-2. **Color Labels, Movie Attribution & Zero Flag Pollution:**
-   - **BleeqUP Rover Snapshots Strictly Banned:** Low-res Rover glasses stills (`IMG_<epoch>.JPG`, `BleeqUp_*`), BigClock calibration shots, and movie-folder `.jpg` conversions never enter Lightroom.
+2. **All-Camera Curation (Including Rover `.JPG`s), `lr_curated/` Zero-Double-LUT Bypass, Color Labels & Zero Flag Pollution:**
+   - **All Real Camera Stills Imported (Dec 21, 2026 Flow):** Imports iPhone `.HEIC`/`.HEIF`, dedicated-camera RAW/JPEG, **and all BleeqUP Rover `.JPG` snapshots** (excluding only BigClock `calibration_clock_only` shots, `.HEIC`-derived duplicate `.jpg` conversions, and generated `thumbnail*` graphics, with same-camera `<= 2.5s` burst deduplication) so you cull (`⌘⌥⇧⌫`) and warm/mask shaded Rover stills directly in Lightroom. Surviving keepers exported via `lightroom` MCP `export_photos` into `<raw_dir>/lr_curated/` automatically bypass FilmCraft's camera auto-LUTs (`detect_camera_color_profile -> None`) so Lightroom grades are never double-applied.
    - **Event/Multi-Day Trip Folder Grouping:** Multi-week trips (including side excursions like the Mexico Dental leg during the Dec 2026 Palm Springs trip) group into unified folders (`~/Pictures/2026/2026-12-Palm_Springs`, `~/Pictures/2026/2026-09-Mallorca`), while standalone 1-day outings use named `<YYYY-MM-DD_Event>` folders (never bare `YYYY-MM-DD` date folders).
    - **Unflagged (`U`) + `Green` Color Label for Movie Stills:** Zero Develop presets are applied and all imported photos arrive **unflagged (`U`)**, keeping `P` (`Pick`) and `X` (`Reject`) 100% free for your review. Stills actually used in a movie carry a **`Green` Color Label** and are attributed in the right-hand **Keyword List** under **`AGVS ▸ Movies ▸ <movie-name>`** (covering both current-trip `.HEIC`s and historical flashbacks, so you can click any movie keyword to see every still used in that film).
 3. **Deleting Junk Directly From the Collection (Without Navigating to the Folder!):**

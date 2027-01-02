@@ -31,10 +31,10 @@ from pathlib import Path
 from typing import Any
 
 import agvs_core.youtube_pub as yp
+from agvs_core.config import get_home_privacy_geofences
 from agvs_core.ride_map import (
     DEFAULT_AGVS_RIDE_MAP_BASE_URL,
     RIDE_MAP_ROUTES_DIR,
-    _PERMANENT_HOME_PRIVACY_CENTERS,
     build_ride_map_payload_from_points,
     inject_ride_map_into_description,
 )
@@ -137,15 +137,23 @@ def load_points_for_match(
     return [], "none"
 
 
-def assert_payload_home_privacy_clean(payload: dict[str, Any], slug: str) -> None:
+def assert_payload_home_privacy_clean(
+    payload: dict[str, Any],
+    slug: str,
+    *,
+    geofences: list[tuple[float, float, float]] | None = None,
+) -> None:
     """Hard assertion that zero delta-decoded points fall inside permanent home exclusion zones."""
+    fences = get_home_privacy_geofences() if geofences is None else list(geofences)
+    if not fences:
+        return
     la, lo = 0, 0
     for d in payload.get("d") or []:
         la += int(d[0])
         lo += int(d[1])
         lat_f = la / 100_000.0
         lon_f = lo / 100_000.0
-        for h_lat, h_lon, h_rad in _PERMANENT_HOME_PRIVACY_CENTERS:
+        for h_lat, h_lon, h_rad in fences:
             dist = haversine_m(lat_f, lon_f, h_lat, h_lon)
             if dist < h_rad - 1.0:
                 raise AssertionError(f"Privacy violation in {slug}: point ({lat_f}, {lon_f}) is {dist:.1f}m from home zone!")

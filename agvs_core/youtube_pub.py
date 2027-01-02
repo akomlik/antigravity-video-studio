@@ -37,9 +37,15 @@ from agvs_core.release_pacing import (
     record_public_release,
 )
 from agvs_core.schemas.publishing import (
+    TOPONYM_GLOSSARY_RU_PREFIX,
+    EditorialChaptersViolationError,
     MobileTitleLengthViolationError,
     PlainHumanStorytellingViolationError,
+    RuToponymStorytellingViolationError,
+    assert_clean_ru_toponyms,
     assert_plain_human_storytelling,
+    format_toponym_glossary_ru,
+    inject_toponym_glossary_ru,
 )
 
 TICKS_PER_SEC = 254016000000
@@ -126,9 +132,294 @@ def fmt_srt_tc(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+MAX_EDITORIAL_CHAPTER_CHARS = 54
+MIN_EDITORIAL_CHAPTER_SPACING_S = 25.0
+MAX_EDITORIAL_CHAPTER_COUNT = 10
+
+_SPELLED_ONES: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_SPELLED_TENS: dict[str, int] = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_COMPOUND_TENS_RE = re.compile(
+    r"(?i)\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[-\s]+(one|two|three|four|five|six|seven|eight|nine)\b"
+)
+_SINGLE_NUM_BEFORE_UNIT_RE = re.compile(
+    r"(?i)\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|"
+    r"sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?=[-\s]+(?:mph|km/h|kph|w\b|watts?\b|mi\b|miles?\b|km\b|ft\b|feet\b|years?\b|clicks?\b|percent\b|%|sec(?:onds?)?\b|min(?:utes?)?\b|riders?\b|ravens?\b))"
+)
+_FIRST_PERSON_TRANSCRIPT_CHAPTER_RE = re.compile(
+    r"(?i)^(?:"
+    r"i['’]m\b|i\s+am\b|i['’]ve\b|i\s+have\b|i\s+was\b|i\s+just\b|i\s+think\b|i\s+decided\b|i\s+turn(?:ed)?\b"
+    r"|today\s+i\b|here\s+i\b|so\s+i\b|now\s+i\b|we['’]re\s+rolling\b|let['’]s\s+see\s+if\s+i\b"
+    r"|ну\s+вот\s+я\b|сегодня\s+я\b|сейчас\s+я\b|я\s+сейчас\b|я\s+еду\b|тут\s+я\b"
+    r")"
+)
+_LAB_BENCHMARK_CHAPTER_RE = re.compile(
+    r"(?i)(?:"
+    r"\bhorizon\s*balancing(?:\s+(?:test|vs|proof|benchmark))?\b"
+    r"|\brocks?teady\s+vs\b"
+    r"|\bbenchtop(?:\s+qs)?\s+proof\b"
+    r"|\b\d+\s*clicks?\s*=\s*c[123]\b"
+    r"|\bc[123]\s*=\s*(?:standard|wide|ultra[-\s]?wide)\b"
+    r"|\bqs\s+(?:preset|button)\s+(?:test|proof)\b"
+    r"|\bmic\s+mini\s+nc\s+test\b"
+    r"|\bfov\s+benchmark\b"
+    r")"
+)
+_INLINE_CROSS_LOCALE_HEADER_RE = re.compile(
+    r"(?m)^(?:🇪🇸\s*EN\s+ESPAÑOL|🇺🇦\s*УКРАЇНСЬКОЮ|🌐\s*ПО-РУССКИ)\s*$"
+)
+_STANDALONE_HASHTAG_TOKEN_RE = re.compile(r"(?<![/\w&])#[^\s#]+")
+
+
+def _replace_spelled_out_chapter_numbers(text: str) -> str:
+    def _sub_compound(m: re.Match[str]) -> str:
+        val = _SPELLED_TENS[m.group(1).lower()] + _SPELLED_ONES[m.group(2).lower()]
+        return str(val)
+
+    def _sub_single(m: re.Match[str]) -> str:
+        w = m.group(1).lower()
+        val = _SPELLED_TENS.get(w, _SPELLED_ONES.get(w, 0))
+        return str(val)
+
+    out = _COMPOUND_TENS_RE.sub(_sub_compound, text)
+    out = _SINGLE_NUM_BEFORE_UNIT_RE.sub(_sub_single, out)
+    out = re.sub(r"(?i)\b(\d+)\s+percent\b", r"\1%", out)
+    return out
+
+
+def normalize_editorial_chapter_label(label: str, *, max_chars: int = MAX_EDITORIAL_CHAPTER_CHARS) -> str:
+    """Normalize a chapter label into a concise `<= 54`-char editorial phrase using numerals instead of spelled-out TTS words."""
+    from agvs_core.strava_intel import _trim_at_word_boundary
+
+    s = str(label or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·•\-–—]\s*", "", s)
+    s = re.sub(r"^(?:Scene|Act)\s*[0-9IVX]+\s*[:\-–—]\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*\(`?\d{1,2}:\d{2}(?:\.\d+)?(?:\s*[–\-—]\s*\d{1,2}:\d{2}(?:\.\d+)?)?`?\)\s*$", "", s)
+    s = re.sub(r"[`*_]+", "", s)
+    s = _replace_spelled_out_chapter_numbers(s)
+    s = re.sub(r"\s+", " ", s).strip().rstrip(".")
+    if len(s) > max_chars:
+        for sep in (" — ", " – ", " · ", ": "):
+            if sep in s:
+                head = s.split(sep, 1)[0].strip()
+                if 8 <= len(head) <= max_chars:
+                    s = head
+                    break
+    if len(s) > max_chars:
+        s = _trim_at_word_boundary(s, max_chars).rstrip(" ,;:-—–.")
+    return s
+
+
+def build_editorial_chapters(
+    *,
+    spec_data: dict[str, Any] | None = None,
+    storyboard_text: str = "",
+    min_spacing_s: float = MIN_EDITORIAL_CHAPTER_SPACING_S,
+    max_chapters: int = MAX_EDITORIAL_CHAPTER_COUNT,
+) -> list[tuple[float, str]]:
+    """
+    Build YouTube `00:00` editorial chapters strictly from explicit `timeline_spec.json -> chapters`
+    or `Storyboard.md` scene headers (`>= 25s` spacing, `<= 54` chars, `<= 10` chapters, NEVER from `.fcproj` `caption_tracks`).
+    """
+    candidates: list[tuple[float, str]] = []
+    if isinstance(spec_data, dict) and isinstance(spec_data.get("chapters"), list):
+        for ch_it in spec_data["chapters"]:
+            if isinstance(ch_it, dict):
+                raw_lbl = str(ch_it.get("label") or ch_it.get("title") or "").strip()
+                if raw_lbl:
+                    st_val = float(ch_it.get("start_s", ch_it.get("start_sec", 0.0)) or 0.0)
+                    candidates.append((max(0.0, st_val), raw_lbl))
+
+    if not candidates and storyboard_text:
+        for sm in re.finditer(
+            r"^###\s*Scene\s*\d+:\s*([^\n]+?)\s*\(`?(\d+):(\d+(?:\.\d+)?)`?",
+            storyboard_text,
+            re.MULTILINE,
+        ):
+            sc_title = sm.group(1).strip()
+            sc_sec = int(sm.group(2)) * 60 + float(sm.group(3))
+            candidates.append((sc_sec, sc_title))
+
+        if not candidates:
+            for row in re.finditer(
+                r"\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*`?([0-9.]+)\s*[–-]\s*([0-9.]+)`?\*\*\s*\|\s*`?[0-9.]+s?`?\s*\|\s*([^\|]+)\|\s*([^\|]+)\|",
+                storyboard_text,
+            ):
+                candidates.append((float(row.group(2)), row.group(5).strip()))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda x: x[0])
+    spaced: list[tuple[float, str]] = []
+    for st, raw_lbl in candidates:
+        clean_lbl = normalize_editorial_chapter_label(raw_lbl)
+        if not clean_lbl:
+            continue
+        if not spaced:
+            spaced.append((0.0, clean_lbl))
+        elif st - spaced[-1][0] >= min_spacing_s:
+            spaced.append((round(st, 1), clean_lbl))
+
+    if len(spaced) > max_chapters and max_chapters >= 2:
+        # Subsample evenly while preserving `00:00` opening and final chapter anchor
+        picked_indices = [0]
+        inner_slots = max_chapters - 2
+        for i in range(1, inner_slots + 1):
+            idx = int(round(i * (len(spaced) - 1) / (inner_slots + 1)))
+            if idx not in picked_indices:
+                picked_indices.append(idx)
+        if (len(spaced) - 1) not in picked_indices:
+            picked_indices.append(len(spaced) - 1)
+        spaced = [spaced[idx] for idx in sorted(picked_indices)]
+
+    return spaced
+
+
+def _parse_mmss_to_seconds(tc: str) -> float | None:
+    parts = [p.strip() for p in str(tc or "").strip().split(":")]
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60.0 + float(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+    except Exception:
+        return None
+    return None
+
+
+def assert_clean_editorial_chapters(
+    chapters: list[Any] | None,
+    *,
+    release_tier: str = "main_feature",
+    context: str = "youtube_metadata.json",
+) -> None:
+    """
+    Validate YouTube `00:00` chapters against raw first-person VO transcript leaks (`MrFvwYcX5ls` bug),
+    over-dense / over-long chapter dumps, and engineering-lab chapter titles on `main_feature` releases.
+    """
+    if not chapters:
+        return
+    is_main_feature = str(release_tier or "main_feature").strip().lower() != "lab_exercise"
+    parsed: list[tuple[float | None, str]] = []
+    for item in chapters:
+        if isinstance(item, dict):
+            lbl = str(item.get("title") or item.get("label") or "").strip()
+            st = float(item["start_sec"]) if item.get("start_sec") is not None else (
+                float(item["start_s"]) if item.get("start_s") is not None else _parse_mmss_to_seconds(str(item.get("timecode") or ""))
+            )
+            parsed.append((st, lbl))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            st_raw, lbl_raw = item[0], item[1]
+            st = float(st_raw) if isinstance(st_raw, (int, float)) else _parse_mmss_to_seconds(str(st_raw))
+            parsed.append((st, str(lbl_raw).strip()))
+
+    if len(parsed) > 12:
+        raise EditorialChaptersViolationError(
+            f"Editorial Chapter Density Violation in {context}: {len(parsed)} chapters exceeds 10-chapter editorial ceiling "
+            "(likely raw `.fcproj` caption_tracks leak; author 4–10 concise editorial chapters instead)."
+        )
+
+    prev_st: float | None = None
+    for idx, (st, lbl) in enumerate(parsed):
+        if not lbl:
+            continue
+        if len(lbl) > MAX_EDITORIAL_CHAPTER_CHARS:
+            raise EditorialChaptersViolationError(
+                f"Editorial Chapter Length Violation in {context}: chapters[{idx}] ({len(lbl)} chars > {MAX_EDITORIAL_CHAPTER_CHARS}) "
+                f"{lbl!r}. Use a concise 2–6 word editorial label."
+            )
+        words = lbl.split()
+        if _FIRST_PERSON_TRANSCRIPT_CHAPTER_RE.search(lbl) or len(words) > 10 or (len(words) >= 7 and lbl.endswith((".", "?", "!"))):
+            raise EditorialChaptersViolationError(
+                f"Raw First-Person Transcript Chapter Leak in {context}: chapters[{idx}] {lbl!r}. "
+                "Replace raw spoken VO sentences with concise 2–6 word third-person editorial headers."
+            )
+        if is_main_feature and _LAB_BENCHMARK_CHAPTER_RE.search(lbl):
+            raise EditorialChaptersViolationError(
+                f"Engineering-Lab Chapter Label Blocked on main_feature in {context}: chapters[{idx}] {lbl!r}. "
+                "Either set `release_tier: 'lab_exercise'` or rewrite as an audience-facing story chapter."
+            )
+        if st is not None and prev_st is not None and (st - prev_st) < (MIN_EDITORIAL_CHAPTER_SPACING_S - 1e-3):
+            raise EditorialChaptersViolationError(
+                f"Editorial Chapter Spacing Violation in {context}: chapters[{idx}] ({lbl!r} @ {st:.1f}s) is only "
+                f"{st - prev_st:.1f}s after previous chapter (< {MIN_EDITORIAL_CHAPTER_SPACING_S:.0f}s minimum spacing)."
+            )
+        if st is not None:
+            prev_st = st
+
+
+def strip_inline_cross_locale_hashtags(description: str, *, primary_lang: str = "en") -> str:
+    """
+    Strip standalone `#Hashtag` tokens (preserving URL `#fragment` anchors like `ride-map/#slug`) from inline
+    `🇺🇦 УКРАЇНСЬКОЮ`, `🌐 ПО-РУССКИ`, and `🇪🇸 EN ESPAÑOL` sub-blocks inside primary descriptions so YouTube
+    never pins Cyrillic/foreign hashtags above the English watch-page title (`oQr4czJQjGs` fix).
+    """
+    if not description:
+        return ""
+    m_first = _INLINE_CROSS_LOCALE_HEADER_RE.search(description)
+    if not m_first:
+        return description
+
+    head_section = description[: m_first.start()]
+    tail_section = description[m_first.start() :]
+
+    # Preserve the final primary-locale hashtag footer line at the very bottom of the primary description
+    preserved_footer = ""
+    tail_lines = tail_section.rstrip().splitlines()
+    if tail_lines:
+        last_ln = tail_lines[-1].strip()
+        if last_ln.startswith("#"):
+            is_cyr_line = bool(re.search(r"[\u0400-\u04FF]", last_ln))
+            norm_prim = (primary_lang or "en").strip().lower()
+            if (norm_prim == "en" and not is_cyr_line) or (norm_prim in ("ru", "ua", "uk") and is_cyr_line):
+                preserved_footer = last_ln
+                tail_lines = tail_lines[:-1]
+                while tail_lines and not tail_lines[-1].strip():
+                    tail_lines.pop()
+
+    cleaned_inline_lines: list[str] = []
+    for ln in tail_lines:
+        scrubbed_ln = _STANDALONE_HASHTAG_TOKEN_RE.sub("", ln)
+        scrubbed_ln = re.sub(r"[ \t]{2,}", " ", scrubbed_ln).rstrip()
+        # Drop lines that consisted solely of hashtags
+        if ln.strip().startswith("#") and not scrubbed_ln.strip():
+            continue
+        cleaned_inline_lines.append(scrubbed_ln)
+
+    rebuilt_inline = "\n".join(cleaned_inline_lines)
+    rebuilt_inline = re.sub(r"\n{3,}", "\n\n", rebuilt_inline).rstrip()
+    out = f"{head_section}{rebuilt_inline}"
+    if preserved_footer:
+        out = f"{out.rstrip()}\n\n{preserved_footer}"
+    return out
+
+
 def extract_cues_and_chapters_from_fcproj(fcproj_path: Path) -> tuple[list[tuple[float, float, str]], list[tuple[float, str]], list[str]]:
+    proj_dir = fcproj_path.parent
+    spec_data: dict[str, Any] = {}
+    spec_json = proj_dir / "timeline_spec.json"
+    if spec_json.exists():
+        try:
+            spec_data = json.loads(spec_json.read_text(encoding="utf-8"))
+        except Exception:
+            spec_data = {}
+    sb_path = proj_dir / "Storyboard.md"
+    sb_text = sb_path.read_text(encoding="utf-8") if sb_path.exists() else ""
+    chapters = build_editorial_chapters(spec_data=spec_data, storyboard_text=sb_text)
+
     if not fcproj_path.exists():
-        return [], [(0.0, "Intro")], []
+        return [], chapters, []
 
     data = json.loads(fcproj_path.read_text(encoding="utf-8"))
     items = data.get("project", {}).get("items", {})
@@ -145,29 +436,16 @@ def extract_cues_and_chapters_from_fcproj(fcproj_path: Path) -> tuple[list[tuple
                 raw_cues.append((st, st + dur, txt))
     raw_cues.sort(key=lambda x: x[0])
 
-    chapters: list[tuple[float, str]] = []
-    for st, _end, txt in raw_cues:
-        clean_txt = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[·•-]\s*", "", txt)
-        if not chapters:
-            chapters.append((0.0, clean_txt))
-        elif st - chapters[-1][0] >= 10.0:
-            chapters.append((st, clean_txt))
-
     spec_bgm_by_name: dict[str, str] = {}
-    spec_json = fcproj_path.parent / "timeline_spec.json"
-    if spec_json.exists():
-        try:
-            spec_data = json.loads(spec_json.read_text(encoding="utf-8"))
-            spec_refs: list[str] = []
-            if spec_data.get("bgm_track"):
-                spec_refs.append(str(spec_data["bgm_track"]))
-            for bt in spec_data.get("bgm_tracks") or []:
-                if isinstance(bt, dict) and (bt.get("file") or bt.get("track")):
-                    spec_refs.append(str(bt.get("file") or bt.get("track")))
-            for ref in spec_refs:
-                spec_bgm_by_name[Path(ref).name] = ref
-        except Exception:
-            pass
+    if spec_data:
+        spec_refs: list[str] = []
+        if spec_data.get("bgm_track"):
+            spec_refs.append(str(spec_data["bgm_track"]))
+        for bt in spec_data.get("bgm_tracks") or []:
+            if isinstance(bt, dict) and (bt.get("file") or bt.get("track")):
+                spec_refs.append(str(bt.get("file") or bt.get("track")))
+        for ref in spec_refs:
+            spec_bgm_by_name[Path(ref).name] = ref
 
     music_tracks: list[str] = []
     audio_tracks = seq.get("audio_tracks", [])
@@ -554,9 +832,27 @@ def build_facebook_promo(
     date_str = date_match.group(1) if date_match else ""
     flickr_title = f"{date_str} · {ru_title}" if date_str and not ru_title.startswith(date_str) else ru_title
     ru_desc = locs.get("ru", {}).get("description", desc)
-    clean_ru_desc = "\n\n".join(
-        [p.strip() for p in ru_desc.split("\n\n") if p.strip() and not p.strip().startswith(("#", "http", "🎵", "🔊", "🧡", "━━━━━━━━"))][:4]
-    ) + strava_line_ru
+    ru_paras = [
+        p.strip()
+        for p in ru_desc.split("\n\n")
+        if p.strip()
+        and not p.strip().startswith(
+            ("#", "http", "🎵", "🔊", "🧡", "━━━━━━━━", TOPONYM_GLOSSARY_RU_PREFIX)
+        )
+    ][:4]
+    clean_ru_desc = "\n\n".join(ru_paras)
+    glossary_ru_items = (
+        [str(x) for x in meta.get("toponym_glossary_ru", []) if str(x).strip()]
+        if isinstance(meta.get("toponym_glossary_ru"), list)
+        else []
+    )
+    if not glossary_ru_items:
+        m_gl_ru = re.search(r"(?m)^📍\s*Места и маршрут:\s*(.+)$", ru_desc)
+        if m_gl_ru:
+            glossary_ru_items = [x.strip() for x in m_gl_ru.group(1).split("·") if x.strip()]
+    if glossary_ru_items:
+        clean_ru_desc = inject_toponym_glossary_ru(clean_ru_desc, glossary_ru_items)
+    clean_ru_desc = clean_ru_desc + strava_line_ru
 
     proj_yr = date_str[:4] if date_str else "2026"
     is_ps_promo = any(
@@ -994,6 +1290,41 @@ def parse_storyboard_thumbnail_cfg(storyboard_text: str) -> dict[str, str]:
     return cfg
 
 
+def parse_storyboard_toponym_glossary_ru(
+    storyboard_text: str,
+    *,
+    spec_data: dict[str, Any] | None = None,
+    existing_meta: dict[str, Any] | None = None,
+) -> list[str]:
+    """Parse optional `toponym_glossary_ru: list[str]` from `timeline_spec.json`, `Storyboard.md` Section 5, or existing metadata."""
+    items: list[str] = []
+    if isinstance(spec_data, dict) and isinstance(spec_data.get("toponym_glossary_ru"), list):
+        items = [str(x).strip() for x in spec_data["toponym_glossary_ru"] if str(x).strip()]
+    if not items and storyboard_text:
+        m_inline = re.search(r"toponym_glossary_ru\s*:\s*\[([^\]]+)\]", storyboard_text)
+        if m_inline:
+            for raw_tok in m_inline.group(1).split(","):
+                tok = raw_tok.strip().strip("\"'")
+                if tok:
+                    items.append(tok)
+        else:
+            m_block = re.search(r"toponym_glossary_ru\s*:\s*\n((?:\s*-\s+.*\n?)+)", storyboard_text)
+            if m_block:
+                for ln in m_block.group(1).splitlines():
+                    m_li = re.match(r"^\s*-\s+(.+?)\s*$", ln)
+                    if m_li:
+                        val = m_li.group(1).strip().strip("\"'")
+                        if val:
+                            items.append(val)
+        if not items:
+            m_line = re.search(r"(?m)^(?:[*•-]\s*)?(?:\*\*Toponym Glossary \(RU\):\*\*|📍\s*Места и маршрут:)\s*(.+)$", storyboard_text)
+            if m_line:
+                items = [x.strip().strip("`") for x in m_line.group(1).split("·") if x.strip()]
+    if not items and isinstance(existing_meta, dict) and isinstance(existing_meta.get("toponym_glossary_ru"), list):
+        items = [str(x).strip() for x in existing_meta["toponym_glossary_ru"] if str(x).strip()]
+    return [redact_private_residence_pii(x) for x in items if x and not find_private_residence_pii_leaks(x)]
+
+
 def _extract_backdrop_fallback(
     proj_dir: Path,
     mp4_path: Path,
@@ -1241,28 +1572,10 @@ def generate_project_youtube_metadata(
         if l_strip.startswith("**Primary Subjects:**"):
             ride_stats.append(f"👥 Companions: {l_strip.replace('**Primary Subjects:**', '').strip()}")
 
-    # Explicit declarative `chapters` in `timeline_spec.json` take highest priority (synced to exact cut timestamps)
-    spec_chapters: list[tuple[float, str]] = []
-    if isinstance(spec_data.get("chapters"), list):
-        for ch_it in spec_data["chapters"]:
-            if isinstance(ch_it, dict) and ch_it.get("label"):
-                spec_chapters.append((float(ch_it.get("start_s", 0.0) or 0.0), str(ch_it["label"]).strip()))
-    if len(spec_chapters) >= 3:
-        spec_chapters[0] = (0.0, spec_chapters[0][1])
-        chapters_en = spec_chapters
-    else:
-        scene_chapters: list[tuple[float, str]] = []
-        for sm in re.finditer(r"^###\s*Scene\s*\d+:\s*([^\n]+?)\s*\(`(\d+):(\d+(?:\.\d+)?)`", storyboard_text, re.MULTILINE):
-            sc_title = sm.group(1).strip()
-            sc_sec = int(sm.group(2)) * 60 + float(sm.group(3))
-            if not scene_chapters:
-                sc_sec = 0.0
-            scene_chapters.append((sc_sec, sc_title))
-        if len(scene_chapters) >= 3:
-            chapters_en = scene_chapters
-        elif not chapters_en:
-            for row in re.finditer(r"\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*`?([0-9.]+)\s*[–-]\s*([0-9.]+)`?\*\*\s*\|\s*`?[0-9.]+s?`?\s*\|\s*([^\|]+)\|\s*([^\|]+)\|", storyboard_text):
-                chapters_en.append((float(row.group(2)), f"Scene {row.group(1)}: {row.group(5).strip()[:40]}"))
+    # Build editorial chapters strictly from `timeline_spec.json -> chapters` or `Storyboard.md` scene headers
+    built_chapters = build_editorial_chapters(spec_data=spec_data, storyboard_text=storyboard_text)
+    if built_chapters:
+        chapters_en = built_chapters
 
     def parse_vo_parts_and_srt(text: str, header_regex: str) -> tuple[dict[str, str], list[tuple[float, float, str]]]:
         m_sec = re.search(header_regex + r".*?\n(.*?)(?=\n###|\n##|\Z)", text, re.DOTALL)
@@ -1419,6 +1732,7 @@ def generate_project_youtube_metadata(
     existing_url, existing_vid, existing_editions, existing_hashes, existing_flickr_url, existing_yt_editions = None, None, {}, {}, None, None
     existing_thumb_qa_hashes: dict[str, str] = {}
     existing_release_tier: str | None = None
+    existing_toponym_glossary_ru: list[str] = []
     if json_out.exists():
         try:
             old = json.loads(json_out.read_text(encoding="utf-8"))
@@ -1430,8 +1744,21 @@ def generate_project_youtube_metadata(
             existing_flickr_url = old.get("published_flickr_url")
             existing_yt_editions = old.get("youtube_editions")
             existing_release_tier = old.get("release_tier")
+            if isinstance(old.get("toponym_glossary_ru"), list):
+                existing_toponym_glossary_ru = [str(x) for x in old["toponym_glossary_ru"] if str(x).strip()]
         except Exception:
             pass
+
+    toponym_glossary_ru = parse_storyboard_toponym_glossary_ru(
+        storyboard_text,
+        spec_data=spec_data,
+        existing_meta={"toponym_glossary_ru": existing_toponym_glossary_ru},
+    )
+    if toponym_glossary_ru and localizations.get("ru") and isinstance(localizations["ru"].get("description"), str):
+        localizations["ru"]["description"] = inject_toponym_glossary_ru(
+            localizations["ru"]["description"],
+            toponym_glossary_ru,
+        )
 
     m_tier = re.search(r'release_tier:\s*["\']?(main_feature|lab_exercise)["\']?', storyboard_text, re.IGNORECASE)
     release_tier = (
@@ -1469,7 +1796,10 @@ def generate_project_youtube_metadata(
             desc_parts.extend([localizations["ru"]["title"], "", localizations["ru"]["description"].split("\n\n⏱️")[0]])
 
     desc_parts.extend(["", hashtags])
-    description_text = "\n".join(desc_parts)
+    description_text = strip_inline_cross_locale_hashtags(
+        "\n".join(desc_parts),
+        primary_lang="en",
+    )
 
     assert_no_private_residence_pii(
         {
@@ -1491,9 +1821,10 @@ def generate_project_youtube_metadata(
             "title": title_primary,
             "title_ua": title_ua_parsed if m_title_ua or ua_parts else None,
             "title_ru": title_ru_parsed if m_title_ru or ru_parts else None,
+            "release_tier": release_tier,
             "description": description_text,
             "localizations": localizations,
-            "chapters": [{"timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
+            "chapters": [{"start_sec": round(st, 1), "timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
             "narration_scripts": narration_scripts,
         },
         allow_long_title=allow_long_title,
@@ -1721,6 +2052,7 @@ def generate_project_youtube_metadata(
         "privacy_status": DEFAULT_YOUTUBE_PRIVACY_STATUS,
         "made_for_kids": False,
         "chapters": [{"start_sec": round(st, 1), "timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
+        "toponym_glossary_ru": toponym_glossary_ru,
         "music_credits": music_credits,
         "related_youtube_links": yt_links,
         "strava_activity_id": strava_info["activity_id"] if strava_info else None,
@@ -2046,8 +2378,11 @@ def sanitize_yt_numeric_hashtags(desc: str) -> str:
     return cleaned
 
 
-def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
-    cleaned = sanitize_yt_numeric_hashtags((desc or "").replace("<", "‹").replace(">", "›"))
+def sanitize_yt_description(desc: str, max_bytes: int = 4850, *, primary_lang: str = "en") -> str:
+    cleaned = strip_inline_cross_locale_hashtags(
+        sanitize_yt_numeric_hashtags((desc or "").replace("<", "‹").replace(">", "›")),
+        primary_lang=primary_lang,
+    )
     encoded = cleaned.encode("utf-8")
     if len(encoded) <= max_bytes:
         return cleaned
@@ -2056,6 +2391,9 @@ def sanitize_yt_description(desc: str, max_bytes: int = 4850) -> str:
     if last_nl > max_bytes // 2:
         truncated = truncated[:last_nl]
     return truncated.rstrip()
+
+
+_CHAPTER_LINE_AND_TC_RE = re.compile(r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s+(.+?)\s*$")
 
 
 _CHAPTER_LINE_RE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s+(.+?)\s*$")
@@ -2116,8 +2454,25 @@ def _assert_youtube_storytelling_and_title_preflight(
             lt = loc_obj.get("title")
             if isinstance(lt, str) and lt.strip():
                 assert_plain_human_storytelling(lt.strip(), field_name=f"{context}:localizations[{lang_k}].title")
+                if str(lang_k).lower() == "ru":
+                    assert_clean_ru_toponyms(lt.strip(), field_name=f"{context}:localizations[ru].title")
             ld = loc_obj.get("description")
             if isinstance(ld, str):
+                if str(lang_k).lower() == "ru":
+                    ru_opening_paras = [
+                        p.strip()
+                        for p in ld.split("\n\n")
+                        if p.strip()
+                        and not p.strip().startswith(("🗺️", "🔊", "📍", "#", "🎬", "⏱️", "━"))
+                    ]
+                    if ru_opening_paras:
+                        ru_hook_sents = re.split(r"(?<=[.!?])\s+", ru_opening_paras[0])
+                        ru_opening_hook = " ".join(ru_hook_sents[:2]).strip()
+                        if ru_opening_hook:
+                            assert_clean_ru_toponyms(
+                                ru_opening_hook,
+                                field_name=f"{context}:localizations[ru].description_opening_hook",
+                            )
                 for ln in ld.splitlines():
                     m_ch = _CHAPTER_LINE_RE.match(ln)
                     if m_ch:
@@ -2130,17 +2485,26 @@ def _assert_youtube_storytelling_and_title_preflight(
     if isinstance(flickr_title, str) and flickr_title.strip():
         assert_plain_human_storytelling(flickr_title.strip(), field_name=f"{context}:flickr.title")
 
+    eff_tier = str(meta.get("release_tier") or "main_feature").strip().lower()
     for idx, ch in enumerate(meta.get("chapters") or []):
         ch_title = ch.get("title") if isinstance(ch, dict) else (ch[1] if isinstance(ch, (list, tuple)) and len(ch) >= 2 else None)
         if isinstance(ch_title, str) and ch_title.strip():
             assert_plain_human_storytelling(ch_title.strip(), field_name=f"{context}:chapters[{idx}].title")
+    assert_clean_editorial_chapters(meta.get("chapters") or [], release_tier=eff_tier, context=f"{context}:chapters")
 
     desc_str = meta.get("description")
     if isinstance(desc_str, str):
+        desc_ch_rows: list[tuple[float | None, str]] = []
         for ln in desc_str.splitlines():
-            m_ch = _CHAPTER_LINE_RE.match(ln)
+            m_ch = _CHAPTER_LINE_AND_TC_RE.match(ln)
             if m_ch:
-                assert_plain_human_storytelling(m_ch.group(1), field_name=f"{context}:description.chapter")
+                assert_plain_human_storytelling(m_ch.group(2), field_name=f"{context}:description.chapter")
+                desc_ch_rows.append((_parse_mmss_to_seconds(m_ch.group(1)), m_ch.group(2)))
+        if desc_ch_rows:
+            assert_clean_editorial_chapters(desc_ch_rows, release_tier=eff_tier, context=f"{context}:description.chapters")
+
+    if isinstance(meta.get("title_ru"), str) and meta["title_ru"].strip():
+        assert_clean_ru_toponyms(meta["title_ru"].strip(), field_name=f"{context}:title_ru")
 
     ns_map = (meta.get("narration_scripts") or {}) if check_narration_scripts else {}
     if isinstance(ns_map, dict):
@@ -2152,6 +2516,11 @@ def _assert_youtube_storytelling_and_title_preflight(
                             cue_txt.strip(),
                             field_name=f"{context}:narration_scripts[{lang_k}][{cue_id}]",
                         )
+                        if str(lang_k).lower() == "ru":
+                            assert_clean_ru_toponyms(
+                                cue_txt.strip(),
+                                field_name=f"{context}:narration_scripts[ru][{cue_id}]",
+                            )
 
     is_lab = str(meta.get("release_tier") or "main_feature").strip().lower() == "lab_exercise"
     skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip" or (is_lab and not sync_strava)
@@ -2266,7 +2635,15 @@ def update_existing_video_via_api(
         context=ctx,
     )
     youtube = youtube or get_youtube_service()
-    localizations = meta.get("localizations", {})
+    localizations = copy_locs = {
+        k: dict(v) if isinstance(v, dict) else v
+        for k, v in (meta.get("localizations", {}) or {}).items()
+    }
+    if isinstance(copy_locs.get("ru"), dict) and isinstance(meta.get("toponym_glossary_ru"), list) and meta["toponym_glossary_ru"]:
+        copy_locs["ru"]["description"] = inject_toponym_glossary_ru(
+            str(copy_locs["ru"].get("description") or ""),
+            meta["toponym_glossary_ru"],
+        )
     rec_date_iso = infer_recording_date_iso(meta)
 
     wire_default_lang = to_youtube_bcp47_lang(
@@ -2276,7 +2653,7 @@ def update_existing_video_via_api(
         "id": vid_id,
         "snippet": {
             "title": meta["title"][:100],
-            "description": sanitize_yt_description(meta["description"]),
+            "description": sanitize_yt_description(meta["description"], primary_lang=wire_default_lang),
             "tags": meta.get("tags", []),
             "categoryId": str(meta.get("category_id", "17")),
             "defaultLanguage": wire_default_lang,
@@ -2288,7 +2665,7 @@ def update_existing_video_via_api(
         body["localizations"] = {
             to_youtube_bcp47_lang(lang): {
                 "title": loc["title"][:100],
-                "description": sanitize_yt_description(loc["description"]),
+                "description": sanitize_yt_description(loc["description"], primary_lang=lang),
             }
             for lang, loc in localizations.items()
         }
@@ -2368,7 +2745,7 @@ def upload_raw_video(
     body: dict[str, Any] = {
         "snippet": {
             "title": title[:100],
-            "description": sanitize_yt_description(description),
+            "description": sanitize_yt_description(description, primary_lang=wire_default_lang),
             "tags": tags or [],
             "categoryId": str(category_id),
             "defaultLanguage": wire_default_lang,
@@ -2384,7 +2761,7 @@ def upload_raw_video(
         body["localizations"] = {
             to_youtube_bcp47_lang(lang): {
                 "title": loc["title"][:100],
-                "description": sanitize_yt_description(loc["description"]),
+                "description": sanitize_yt_description(loc["description"], primary_lang=lang),
             }
             for lang, loc in localizations.items()
         }
@@ -2726,6 +3103,10 @@ def upload_option_b_multilingual(
     if "ru" in allowed_editions and prim_lang != "ru" and ru_mp4.exists() and not should_skip_video_insert_on_resume(meta, force_reupload=force_reupload, edition_key="ru"):
         ru_title = locs.get("ru", {}).get("title", f"{meta['title']} (Озвучка на русском)")
         ru_base_desc = locs.get("ru", {}).get("description", meta["description"])
+        if isinstance(meta.get("toponym_glossary_ru"), list) and meta["toponym_glossary_ru"]:
+            ru_base_desc = inject_toponym_glossary_ru(ru_base_desc, meta["toponym_glossary_ru"])
+            if isinstance(locs.get("ru"), dict):
+                locs["ru"]["description"] = ru_base_desc
         ru_desc = f"🌐 Версия с авторским закадровым голосом.\n\n{ru_base_desc}"
         ru_srts = dict(srt_files) if srt_files else {}
         ru_extra_tags = ["Майорка", "Русская озвучка"] if any("mallorca" in t.lower() for t in tags) else ["Русская озвучка"]
