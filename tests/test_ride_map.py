@@ -54,15 +54,20 @@ def test_3d_rdp_preserves_straight_road_elevation_crest() -> None:
     assert max_ele >= 158.0
 
 
-def test_privacy_trim_strips_start_end_and_permanent_home_zone() -> None:
+def test_privacy_trim_strips_start_end_and_permanent_home_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Synthetic mock geofence coordinate (zero real private coordinates stored in Git)
+    mock_lat, mock_lon = 37.4100, -122.0900
+    monkeypatch.setenv("AGVS_HOME_GEOFENCE", json.dumps([{"lat": mock_lat, "lon": mock_lon, "radius_m": 400.0}]))
     pts = []
     for i in range(60):
         frac = 1.0 - abs(i - 30) / 30.0
-        pts.append({"lat": 37.3072 + frac * 0.035, "lon": -121.9938 - frac * 0.02, "ele": 80.0})
+        pts.append({"lat": mock_lat + frac * 0.035, "lon": mock_lon - frac * 0.02, "ele": 80.0})
     trimmed = trim_gpx_for_public_privacy(pts, start_end_radius_m=420.0)
     assert len(trimmed) >= 10
+    from agvs_core.telemetry_gpx import haversine_m
+
     for p in trimmed:
-        assert abs(p["lat"] - 37.3072) > 0.003 or abs(p["lon"] - (-121.9938)) > 0.003
+        assert haversine_m(p["lat"], p["lon"], mock_lat, mock_lon) >= 400.0
 
     token = encode_payload_to_hash_token({"t": "Test Loop", "d": [[3380000, -11650000, 1200], [50, 40, 15]]})
     assert token.startswith("v1.")
@@ -177,11 +182,13 @@ def test_inject_ride_map_places_link_on_line1_and_cleans_ride_notes() -> None:
     assert cleaned.count("akomlik.github.io/antigravity-video-studio/ride-map/") == 1
 
 
-def test_build_ride_map_payload_from_points_enforces_privacy_and_chapters() -> None:
+def test_build_ride_map_payload_from_points_enforces_privacy_and_chapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    mock_lat, mock_lon = 37.4100, -122.0900
+    monkeypatch.setenv("AGVS_HOME_GEOFENCE", f"{mock_lat},{mock_lon},400.0")
     pts = []
     for i in range(80):
         frac = 1.0 - abs(i - 40) / 40.0
-        pts.append({"lat": 37.3072 + frac * 0.04, "lon": -121.9938 - frac * 0.025, "ele": 100.0 + frac * 420.0})
+        pts.append({"lat": mock_lat + frac * 0.04, "lon": mock_lon - frac * 0.025, "ele": 100.0 + frac * 420.0})
     desc = "Old Mallorca & Bay Area ride!\n\n00:00 — Rollout\n01:30 — Mt. Eden Climb\n03:45 — Summit Sprint\n"
     payload = build_ride_map_payload_from_points(
         pts,
@@ -197,12 +204,12 @@ def test_build_ride_map_payload_from_points_enforces_privacy_and_chapters() -> N
     assert payload["dur"] == 280.0
     assert len(payload["c"]) == 3
     assert payload["c"][1][2] == "Mt. Eden Climb"
-    # Verify decoded delta coordinates never enter 620 m permanent home privacy exclusion
+    # Verify decoded delta coordinates never enter 400 m permanent home privacy exclusion
     la, lo = 0, 0
     from agvs_core.telemetry_gpx import haversine_m
     for d in payload["d"]:
         la += d[0]
         lo += d[1]
-        assert haversine_m(la / 100_000.0, lo / 100_000.0, 37.3072, -121.9938) >= 620.0
+        assert haversine_m(la / 100_000.0, lo / 100_000.0, mock_lat, mock_lon) >= 399.0
 
 

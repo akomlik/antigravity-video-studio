@@ -1326,3 +1326,86 @@ def normalize_mallorca_toponyms(text: str, lang: str = "ru") -> str:
         rep = ua_rep if is_ua else ru_rep
         out = pat.sub(rep, out)
     return out
+
+
+def _extract_pt_lat_lon(pt: Any) -> tuple[float, float] | None:
+    if isinstance(pt, dict):
+        la = pt.get("lat")
+        lo = pt.get("lon", pt.get("lng"))
+        if la is not None and lo is not None:
+            return float(la), float(lo)
+        return None
+    if isinstance(pt, (list, tuple)) and len(pt) >= 2 and pt[0] is not None and pt[1] is not None:
+        return float(pt[0]), float(pt[1])
+    return None
+
+
+def is_point_in_home_geofence(
+    lat: float,
+    lon: float,
+    geofences: Optional[list[tuple[float, float, float]]] = None,
+) -> bool:
+    """Return True if `(lat, lon)` lies strictly inside any configured home privacy geofence circle."""
+    from agvs_core.config import get_home_privacy_geofences
+
+    fences = get_home_privacy_geofences() if geofences is None else list(geofences)
+    if not fences:
+        return False
+    la_f, lo_f = float(lat), float(lon)
+    return any(haversine_m(la_f, lo_f, float(h_lat), float(h_lon)) < float(h_rad) for h_lat, h_lon, h_rad in fences)
+
+
+def was_home_start_masked(
+    pts: list[Any],
+    geofences: Optional[list[tuple[float, float, float]]] = None,
+) -> bool:
+    """Return True if `pts` begins inside a configured home privacy geofence circle."""
+    if not pts:
+        return False
+    ll = _extract_pt_lat_lon(pts[0])
+    if ll is None:
+        return False
+    return is_point_in_home_geofence(ll[0], ll[1], geofences=geofences)
+
+
+def trim_gpx_privacy_endpoints(
+    pts: list[Any],
+    geofences: Optional[list[tuple[float, float, float]]] = None,
+    *,
+    scrub_interior: bool = True,
+) -> list[Any]:
+    """
+    Clip start/end trackpoints (and optional mid-ride pass-through points) falling inside any configured
+    home geofence circle (`~/.config/antigravity_studio/home_geofence.json` or `AGVS_HOME_GEOFENCE`).
+    Supports both dict trackpoints (`{"lat": ..., "lon": ...}`) and `(lat, lon, ele)` tuples.
+    """
+    from agvs_core.config import get_home_privacy_geofences
+
+    if not pts:
+        return []
+    fences = get_home_privacy_geofences() if geofences is None else list(geofences)
+    if not fences:
+        return list(pts)
+
+    def _inside(pt_item: Any) -> bool:
+        ll = _extract_pt_lat_lon(pt_item)
+        if ll is None:
+            return False
+        return any(
+            haversine_m(ll[0], ll[1], float(h_lat), float(h_lon)) < float(h_rad)
+            for h_lat, h_lon, h_rad in fences
+        )
+
+    i_lo = 0
+    n = len(pts)
+    while i_lo < n and _inside(pts[i_lo]):
+        i_lo += 1
+    i_hi = n - 1
+    while i_hi >= i_lo and _inside(pts[i_hi]):
+        i_hi -= 1
+    if i_lo > i_hi:
+        return []
+    sliced = pts[i_lo : i_hi + 1]
+    if scrub_interior:
+        return [p for p in sliced if not _inside(p)]
+    return list(sliced)

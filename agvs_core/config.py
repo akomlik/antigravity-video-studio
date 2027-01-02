@@ -1168,6 +1168,158 @@ def find_private_residence_pii_leaks(payload: Any) -> list[str]:
     return hits
 
 
+DEFAULT_HOME_GEOFENCE_RADIUS_M = 400.0
+_CACHED_OP_HOME_GEOFENCE_RAW: Optional[str] = None
+_OP_HOME_GEOFENCE_PROBED: bool = False
+
+
+def get_local_home_geofence_file() -> Path:
+    """Untracked local config file outside Git (`~/.config/antigravity_studio/home_geofence.json`)."""
+    override = os.environ.get("AGVS_HOME_GEOFENCE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / ".config" / "antigravity_studio" / "home_geofence.json").resolve()
+
+
+def _parse_home_geofence_payload(
+    raw: Any,
+    *,
+    default_radius_m: float = DEFAULT_HOME_GEOFENCE_RADIUS_M,
+) -> list[tuple[float, float, float]]:
+    """
+    Parse `(lat, lon, radius_m)` tuples (default `radius_m = 400.0`) from JSON dicts/lists or
+    compact `"lat,lon[,radius_m]"` semicolon-separated strings.
+    """
+    if raw is None:
+        return []
+    parsed_obj: Any = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s[0] in "[{":
+            try:
+                parsed_obj = json.loads(s)
+            except Exception:
+                return []
+        else:
+            out_str: list[tuple[float, float, float]] = []
+            for chunk in re.split(r"[;\n]+", s):
+                parts = [p.strip() for p in chunk.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    try:
+                        la = float(parts[0])
+                        lo = float(parts[1])
+                        rad = float(parts[2]) if len(parts) >= 3 else float(default_radius_m)
+                        if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and rad > 0.0:
+                            out_str.append((la, lo, rad))
+                    except ValueError:
+                        continue
+            return out_str
+
+    items: list[Any] = []
+    if isinstance(parsed_obj, dict):
+        if isinstance(parsed_obj.get("geofences"), list):
+            items = list(parsed_obj["geofences"])
+        elif "lat" in parsed_obj and ("lon" in parsed_obj or "lng" in parsed_obj):
+            items = [parsed_obj]
+    elif isinstance(parsed_obj, (list, tuple)):
+        if len(parsed_obj) in (2, 3) and all(isinstance(x, (int, float)) for x in parsed_obj):
+            items = [parsed_obj]
+        else:
+            items = list(parsed_obj)
+
+    fences: list[tuple[float, float, float]] = []
+    for it in items:
+        try:
+            if isinstance(it, dict):
+                la = float(it["lat"])
+                lo = float(it.get("lon", it.get("lng")))
+                rad = float(it.get("radius_m", default_radius_m))
+            elif isinstance(it, (list, tuple)) and len(it) >= 2:
+                la = float(it[0])
+                lo = float(it[1])
+                rad = float(it[2]) if len(it) >= 3 else float(default_radius_m)
+            else:
+                continue
+            if -90.0 <= la <= 90.0 and -180.0 <= lo <= 180.0 and rad > 0.0:
+                fences.append((la, lo, rad))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return fences
+
+
+def get_home_privacy_geofences(
+    *,
+    geofence_file: Optional[Path] = None,
+    allow_op_fallback: bool = True,
+) -> list[tuple[float, float, float]]:
+    """
+    Load configured permanent home privacy geofence circles `[(lat, lon, radius_m), ...]`
+    (default `radius_m = 400.0`) from untracked `~/.config/antigravity_studio/home_geofence.json`
+    or 1Password/env `AGVS_HOME_GEOFENCE` — storing ZERO private coordinates in Git.
+    """
+    global _CACHED_OP_HOME_GEOFENCE_RAW, _OP_HOME_GEOFENCE_PROBED
+
+    if "AGVS_HOME_GEOFENCE" in os.environ:
+        return _parse_home_geofence_payload(os.environ.get("AGVS_HOME_GEOFENCE"))
+
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    eff_file = Path(geofence_file).expanduser().resolve() if geofence_file is not None else (
+        get_local_home_geofence_file() if (not in_pytest or "AGVS_HOME_GEOFENCE_FILE" in os.environ) else None
+    )
+    if eff_file is not None and eff_file.exists():
+        try:
+            return _parse_home_geofence_payload(eff_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    if not in_pytest:
+        env_file = STUDIO_ROOT / ".env"
+        if env_file.exists():
+            try:
+                for line in env_file.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if line.startswith("AGVS_HOME_GEOFENCE="):
+                        val = line.split("=", 1)[1].strip().strip("\"'")
+                        parsed = _parse_home_geofence_payload(val)
+                        if parsed:
+                            return parsed
+            except Exception:
+                pass
+
+    if allow_op_fallback and not in_pytest:
+        if not _OP_HOME_GEOFENCE_PROBED:
+            _OP_HOME_GEOFENCE_PROBED = True
+            op_bin = find_binary("op", required=False)
+            if op_bin:
+                try:
+                    res = subprocess.run(
+                        [
+                            op_bin,
+                            "item",
+                            "get",
+                            "envvar:AGVS_HOME_GEOFENCE",
+                            "--vault",
+                            "Private",
+                            "--fields",
+                            "credential",
+                            "--reveal",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=6,
+                    )
+                    if res.returncode == 0 and res.stdout.strip():
+                        _CACHED_OP_HOME_GEOFENCE_RAW = res.stdout.strip()
+                except Exception:
+                    _CACHED_OP_HOME_GEOFENCE_RAW = None
+        if _CACHED_OP_HOME_GEOFENCE_RAW:
+            return _parse_home_geofence_payload(_CACHED_OP_HOME_GEOFENCE_RAW)
+
+    return []
+
+
 def assert_no_private_residence_pii(
     text_or_obj: Any,
     context: str = "",

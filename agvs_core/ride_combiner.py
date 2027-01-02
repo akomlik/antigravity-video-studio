@@ -872,12 +872,21 @@ def write_combined_gpx(
     out_gpx_path: Path,
     *,
     title: Optional[str] = None,
+    privacy_trim: bool = True,
+    geofences: Optional[list[tuple[float, float, float]]] = None,
 ) -> Path:
     """
     Writes a rich Garmin/Cluetrust GPX 1.1 file containing 1Hz `<power>`, `<speed>`,
     `<gpxtpx:TrackPointExtension>` (`atemp`, `hr`, `cad`, `speed`), and `<gpxdata:lap>` summaries.
+    When `privacy_trim=True` (default), automatically clips `<trkpt>` endpoints & lap pins falling
+    inside any configured home privacy geofence while preserving full true ride/lap distance & elevation summaries.
     """
-    records: list[dict[str, Any]] = bundle["records"]
+    from agvs_core.telemetry_gpx import is_point_in_home_geofence, trim_gpx_privacy_endpoints
+
+    raw_records: list[dict[str, Any]] = bundle["records"]
+    records: list[dict[str, Any]] = (
+        trim_gpx_privacy_endpoints(raw_records, geofences=geofences) if privacy_trim else list(raw_records)
+    )
     laps: list[dict[str, Any]] = bundle["laps"]
     start_utc: dt.datetime = bundle["start_time_utc"]
     eff_title = title or bundle.get("title") or f"Combined Ride ({start_utc.strftime('%Y-%m-%d')})"
@@ -936,9 +945,17 @@ def write_combined_gpx(
         for idx_l, lp in enumerate(laps, 1):
             lines.append("    <gpxdata:lap>")
             lines.append(f"      <gpxdata:index>{idx_l}</gpxdata:index>")
-            if lp.get("start_lat") is not None and lp.get("start_lon") is not None:
+            if (
+                lp.get("start_lat") is not None
+                and lp.get("start_lon") is not None
+                and not (privacy_trim and is_point_in_home_geofence(float(lp["start_lat"]), float(lp["start_lon"]), geofences=geofences))
+            ):
                 lines.append(f'      <gpxdata:startPoint lat="{float(lp["start_lat"]):.7f}" lon="{float(lp["start_lon"]):.7f}"/>')
-            if lp.get("end_lat") is not None and lp.get("end_lon") is not None:
+            if (
+                lp.get("end_lat") is not None
+                and lp.get("end_lon") is not None
+                and not (privacy_trim and is_point_in_home_geofence(float(lp["end_lat"]), float(lp["end_lon"]), geofences=geofences))
+            ):
                 lines.append(f'      <gpxdata:endPoint lat="{float(lp["end_lat"]):.7f}" lon="{float(lp["end_lon"]):.7f}"/>')
             lines.append(f'      <gpxdata:startTime>{_ensure_utc(lp["start_time_utc"]).strftime("%Y-%m-%dT%H:%M:%SZ")}</gpxdata:startTime>')
             lines.append(f'      <gpxdata:elapsedTime>{float(lp["timer_time_s"]):.2f}</gpxdata:elapsedTime>')

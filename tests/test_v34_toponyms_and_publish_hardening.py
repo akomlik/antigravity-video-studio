@@ -599,4 +599,157 @@ def test_cross_lane_24h_global_cooldown_live_hydration_and_option_ab_defaults(tm
     )
 
 
+def test_spatial_400m_home_privacy_geofence_across_all_4_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+    import xml.etree.ElementTree as ET
+
+    from agvs_core.athlete_zones import _map_original_idx_to_privacy_trimmed, render_edge1040_course_map_frame
+    from agvs_core.bookends import render_intro_canvas_4k
+    from agvs_core.config import get_home_privacy_geofences, get_studio_root
+    from agvs_core.ride_combiner import write_combined_gpx
+    from agvs_core.ride_map import build_ride_map_payload_from_points
+    from agvs_core.ride_map_backfill import assert_payload_home_privacy_clean
+    from agvs_core.telemetry_gpx import haversine_m, trim_gpx_privacy_endpoints
+
+    # 0. Verify ZERO hardcoded permanent home coordinates remain in Git (`agvs_core/` & `tests/`)
+    root = get_studio_root()
+    legacy_sym = "_PERMANENT_HOME_" + "PRIVACY_CENTERS"
+    legacy_lat_str = "37." + "3072"
+    for py_p in list((root / "agvs_core").rglob("*.py")) + list((root / "tests").rglob("*.py")):
+        txt = py_p.read_text(encoding="utf-8")
+        assert legacy_sym not in txt, f"Hardcoded symbol {legacy_sym} found in {py_p}"
+        assert legacy_lat_str not in txt, f"Hardcoded coordinate found in {py_p}"
+
+    # 1. Load synthetic 400m home geofence from untracked JSON file (default radius_m = 400.0 when omitted)
+    gf_file = tmp_path / "home_geofence.json"
+    mock_home_lat, mock_home_lon = 37.3500, -122.0500
+    gf_file.write_text(json.dumps({"lat": mock_home_lat, "lon": mock_home_lon}), encoding="utf-8")
+    monkeypatch.delenv("AGVS_HOME_GEOFENCE", raising=False)
+    monkeypatch.setenv("AGVS_HOME_GEOFENCE_FILE", str(gf_file))
+    fences = get_home_privacy_geofences()
+    assert fences == [(mock_home_lat, mock_home_lon, 400.0)]
+
+    # Build a synthetic out-and-back loop starting & ending right inside the 400m geofence
+    t0 = dt.datetime(2027, 1, 2, 17, 0, tzinfo=dt.timezone.utc)
+    pts: list[dict] = []
+    cum_m = 0.0
+    for i in range(61):
+        frac = 1.0 - abs(i - 30) / 30.0
+        la = mock_home_lat + frac * 0.030  # up to ~3.3 km away
+        lo = mock_home_lon - frac * 0.020
+        if i > 0:
+            cum_m += haversine_m(pts[-1]["lat"], pts[-1]["lon"], la, lo)
+        pts.append(
+            {
+                "lat": la,
+                "lon": lo,
+                "ele": 60.0 + frac * 180.0,
+                "ele_m": 60.0 + frac * 180.0,
+                "utc": t0 + dt.timedelta(seconds=i * 20),
+                "dist_m": cum_m,
+                "dist_km": cum_m / 1000.0,
+                "dist_mi": cum_m / 1609.344,
+                "speed_mps": 8.0,
+                "power": 185,
+            }
+        )
+    true_total_mi = round(cum_m / 1609.344, 2)
+
+    clipped = trim_gpx_privacy_endpoints(pts)
+    assert len(clipped) < len(pts)
+    assert all(haversine_m(p["lat"], p["lon"], mock_home_lat, mock_home_lon) >= 400.0 for p in clipped)
+
+    # Surface 1: `agvs-ride-map` / `ride_map_backfill` trims track while preserving true total distance!
+    payload = build_ride_map_payload_from_points(pts, title="West SJ Morning Loop")
+    assert payload is not None
+    assert payload["mi"] == pytest.approx(true_total_mi, abs=0.05)
+    assert_payload_home_privacy_clean(payload, "2027-01-02_West_SJ_Loop")
+
+    # Surface 2: `agvs-combine-rides` public GPX trims `<trkpt>` & home lap pins while preserving lap distance
+    out_gpx = tmp_path / "combined.gpx"
+    bundle = {
+        "records": pts,
+        "laps": [
+            {
+                "start_lat": mock_home_lat,
+                "start_lon": mock_home_lon,
+                "end_lat": mock_home_lat,
+                "end_lon": mock_home_lon,
+                "start_time_utc": t0,
+                "end_time_utc": t0 + dt.timedelta(seconds=1200),
+                "timer_time_s": 1200.0,
+                "distance_m": cum_m,
+                "avg_speed_mps": 8.0,
+                "max_speed_mps": 11.5,
+                "avg_power_w": 185,
+                "max_power_w": 420,
+                "lap_trigger": "manual",
+            }
+        ],
+        "start_time_utc": t0,
+        "title": "West SJ Split Ride",
+    }
+    write_combined_gpx(bundle, out_gpx)
+    gpx_xml = out_gpx.read_text(encoding="utf-8")
+    assert "<gpxdata:startPoint" not in gpx_xml
+    assert "<gpxdata:endPoint" not in gpx_xml
+    assert f"<gpxdata:distance>{cum_m:.2f}</gpxdata:distance>" in gpx_xml
+    root_el = ET.fromstring(gpx_xml)
+    for trkpt in root_el.iter("{http://www.topografix.com/GPX/1/1}trkpt"):
+        assert haversine_m(float(trkpt.attrib["lat"]), float(trkpt.attrib["lon"]), mock_home_lat, mock_home_lon) >= 400.0
+
+    # Surface 3: `V3` Edge-1040 `animated_course_map` trims polyline while rendering full distance header
+    safe_map_pts, idx_map = _map_original_idx_to_privacy_trimmed(pts)
+    assert len(safe_map_pts) == len(clipped)
+    assert idx_map[0] == 0 and idx_map[-1] == len(safe_map_pts) - 1
+    frame_im = render_edge1040_course_map_frame(
+        canvas_size=(960, 540),
+        gpx_points=pts,
+        cur_idx_float=30.0,
+        scene_label="Saratoga Ave",
+        is_metric=False,
+        allow_network_fetch=False,
+    )
+    assert frame_im.size == (960, 540)
+
+    # Surface 4: `bookends.py` masks start pin to `START: WEST SAN JOSE` / `СТАРТ: ЗАПАДНЫЙ САН-ХОСЕ` & preserves distance
+    bk_en = render_intro_canvas_4k(
+        {
+            "place_name": "SILICON VALLEY",
+            "route_subtitle": "WEST SAN JOSE -> SARATOGA",
+            "short_title": "WINTER FOOTHILLS SPIN",
+            "distance_mi": 28.4,
+            "elevation_ft": 1420,
+            "waypoints": [(p["lat"], p["lon"], p["ele"]) for p in pts],
+            "allow_network_fetch": False,
+        },
+        out_png=None,
+        return_layout_meta=True,
+    )
+    assert bk_en["home_start_masked"] is True
+    assert bk_en["start_label_rendered"] == "START: WEST SAN JOSE"
+    assert bk_en["plotted_points_count"] == len(clipped)
+    assert "28.4 MI" in bk_en["ticket_line_rendered"]
+
+    bk_ru = render_intro_canvas_4k(
+        {
+            "lang": "ru",
+            "place_name": "КРЕМНИЕВАЯ ДОЛИНА",
+            "route_subtitle": "ЗАПАДНЫЙ САН-ХОСЕ -> САРАТОГА",
+            "short_title": "ЗИМНИЙ ВЫЕЗД В ПРЕДГОРЬЯ",
+            "distance_mi": 28.4,
+            "elevation_ft": 1420,
+            "waypoints": [(p["lat"], p["lon"], p["ele"]) for p in pts],
+            "allow_network_fetch": False,
+        },
+        out_png=None,
+        return_layout_meta=True,
+    )
+    assert bk_ru["start_label_rendered"] == "СТАРТ: ЗАПАДНЫЙ САН-ХОСЕ"
+    assert "45.7 КМ" in bk_ru["ticket_line_rendered"]
+
+
+
 
