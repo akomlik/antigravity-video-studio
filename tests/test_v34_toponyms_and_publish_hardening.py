@@ -751,5 +751,98 @@ def test_spatial_400m_home_privacy_geofence_across_all_4_surfaces(
     assert "45.7 КМ" in bk_ru["ticket_line_rendered"]
 
 
+def test_multi_bike_cockpit_profiles_and_v340_lockstep_version_bump(tmp_path: Path) -> None:
+    import tomllib
+
+    import agvs_core
+    from agvs_core.config import (
+        STUDIO_ROOT,
+        get_bike_cockpit_profiles,
+        load_config,
+        resolve_project_bike_cockpit_profile,
+    )
+    from agvs_core.qa_critic import _build_cold_eyes_critic_prompt, run_deterministic_qa_audit
+
+    # 1. Multi-bike cockpit profiles (`emonda_slr9_cestbon83`, `domane_slr9_panmout`, `madone7_panmout`)
+    profiles = get_bike_cockpit_profiles()
+    assert profiles["emonda_slr9_cestbon83"]["calibrated"] is True
+    assert profiles["domane_slr9_panmout"]["calibrated"] is False
+    assert profiles["madone7_panmout"]["calibrated"] is False
+
+    assert resolve_project_bike_cockpit_profile({"bookends": {"steed_credit": "2021 Trek Émonda SLR 9 Di2"}})[0] == "emonda_slr9_cestbon83"
+    assert resolve_project_bike_cockpit_profile({"bookends": {"steed_credit": "Trek Domane SLR 9 (Bay Area Winter)"}})[0] == "domane_slr9_panmout"
+    assert resolve_project_bike_cockpit_profile({"bike_profile": "madone7_panmout"})[0] == "madone7_panmout"
+    assert resolve_project_bike_cockpit_profile({"bookends": {"steed_credit": ""}}) is None
+
+    # 2. First-ride `P1` `uncalibrated_bike_cockpit_clearance_check` on uncalibrated Domane / Madone 7
+    proj = tmp_path / "2027-01-04_Domane_Bay_Area_Ride"
+    proj.mkdir()
+    base_spec = {
+        "primary_language": "en",
+        "cuts": [{"cut_num": 1, "source": "DJI_0001.MP4", "src_in": 0.0, "dur": 6.0}],
+        "bookends": {"enabled": False, "steed_credit": "Trek Domane SLR 9"},
+        "overlays": [],
+        "vo_cues": [],
+        "bgm_tracks": [],
+    }
+    (proj / "timeline_spec.json").write_text(json.dumps(base_spec), encoding="utf-8")
+    defects_domane = run_deterministic_qa_audit(proj, run_media_probes=False)
+    assert any(
+        d.severity == "P1" and d.defect_type == "uncalibrated_bike_cockpit_clearance_check"
+        for d in defects_domane
+    )
+    prompt_txt = _build_cold_eyes_critic_prompt(
+        proj.name,
+        "en",
+        [{"cut_num": 1, "start_s": 0.0, "end_s": 6.0, "dur": 6.0, "source": "DJI_0001.MP4"}],
+        base_spec,
+        project_dir=proj,
+    )
+    assert "UNCALIBRATED BIKE COCKPIT ALERT ('domane_slr9_panmout'" in prompt_txt
+
+    # Suppressed once operator verifies clearance (`cockpit_clearance_verified: true`) or on calibrated Émonda
+    verified_spec = dict(base_spec, cockpit_clearance_verified=True)
+    (proj / "timeline_spec.json").write_text(json.dumps(verified_spec), encoding="utf-8")
+    defects_verified = run_deterministic_qa_audit(proj, run_media_probes=False)
+    assert not any(d.defect_type == "uncalibrated_bike_cockpit_clearance_check" for d in defects_verified)
+
+    emonda_spec = dict(base_spec, bookends={"enabled": False, "steed_credit": "2021 Trek Émonda SLR 9 Di2"})
+    (proj / "timeline_spec.json").write_text(json.dumps(emonda_spec), encoding="utf-8")
+    defects_emonda = run_deterministic_qa_audit(proj, run_media_probes=False)
+    assert not any(d.defect_type == "uncalibrated_bike_cockpit_clearance_check" for d in defects_emonda)
+
+    # 3. Synced `lightroom_trip_folders` dates & all 10 `pyproject.toml` CLI entrypoints
+    cfg = load_config()
+    trip_by_folder = {t["folder"]: t for t in cfg["storage"]["lightroom_trip_folders"]}
+    assert trip_by_folder["2026/2026-09-Mallorca"]["end_date"] == "2026-11-25"
+    assert trip_by_folder["2026/2026-12-Palm_Springs"]["start_date"] == "2026-11-30"
+
+    pyproj = tomllib.loads((STUDIO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    expected_scripts = {
+        "agvs-restore",
+        "agvs-release-queue",
+        "agvs-hygiene",
+        "agvs-semaphore",
+        "agvs-token-profiler",
+        "agvs-cockpit",
+        "agvs-sync-titles",
+        "agvs-ride-map",
+        "agvs-combine-rides",
+        "agvs-unison-vo",
+    }
+    assert set(pyproj["project"]["scripts"].keys()) == expected_scripts
+
+    # 4. Article XXII.2 Lockstep `3.4.0` version bump across configs & docs
+    studio_conf = json.loads((STUDIO_ROOT / "studio.conf").read_text(encoding="utf-8"))
+    assert agvs_core.__version__ == "3.4.0"
+    assert cfg["version"] == "3.4.0"
+    assert studio_conf["version"] == "3.4.0"
+    assert pyproj["project"]["version"] == "3.4.0"
+    for doc_name in ("GEMINI.md", "editing_constitution.md", "README.md", "STUDIO_EVOLUTION_ROADMAP.md"):
+        doc_txt = (STUDIO_ROOT / doc_name).read_text(encoding="utf-8")
+        assert "3.4" in doc_txt, f"Expected v3.4 / 3.4.0 reference in {doc_name}"
+
+
+
 
 

@@ -27,6 +27,27 @@ DEFAULT_VIDEO_GENERATION_MODEL_ID = "gemini-omni-1.2-flash"
 NB3_MODEL_ID = DEFAULT_IMAGE_RESTORE_MODEL_ID  # Backward-compatible alias
 KEYCHAIN_GEMINI_API_KEY_SERVICE = "AGVS_GEMINI_API_KEY"
 
+DEFAULT_BIKE_COCKPIT_PROFILES: dict[str, dict[str, Any]] = {
+    "emonda_slr9_cestbon83": {
+        "label": "2021 Trek Émonda SLR 9 Di2",
+        "mount": "Cestbon 83mm Blendr",
+        "calibrated": True,
+        "season": "California / Palm Springs",
+    },
+    "domane_slr9_panmout": {
+        "label": "Trek Domane SLR 9",
+        "mount": "Panmout Extended Out-Front",
+        "calibrated": False,
+        "season": "Bay Area Winter",
+    },
+    "madone7_panmout": {
+        "label": "Trek Madone 7",
+        "mount": "Panmout Extended Out-Front",
+        "calibrated": False,
+        "season": "Mallorca Spring 2027",
+    },
+}
+
 
 def _find_studio_root() -> Path:
     """Discovers studio root via env var or by searching upward for studio.conf."""
@@ -57,7 +78,8 @@ def load_config() -> dict:
 
     defaults = {
         "studio_name": "Antigravity Video Studio",
-        "version": "3.3.0",
+        "version": "3.4.0",
+        "bike_cockpit_profiles": {k: dict(v) for k, v in DEFAULT_BIKE_COCKPIT_PROFILES.items()},
         "storage": {
             "studio_root": ".",
             "hot_media_dir": "~/Movies",
@@ -70,12 +92,12 @@ def load_config() -> dict:
                 {
                     "folder": "2026/2026-09-Mallorca",
                     "start_date": "2026-09-24",
-                    "end_date": "2026-11-15",
+                    "end_date": "2026-11-25",
                     "keywords": ["Spain|Mallorca"],
                 },
                 {
                     "folder": "2026/2026-12-Palm_Springs",
-                    "start_date": "2026-11-28",
+                    "start_date": "2026-11-30",
                     "end_date": "2027-01-15",
                     "keywords": ["California|Palm Springs"],
                 },
@@ -115,6 +137,12 @@ def load_config() -> dict:
                 defaults["models"].update(user_conf["models"])
             if "performance" in user_conf and isinstance(user_conf["performance"], dict):
                 defaults.setdefault("performance", {}).update(user_conf["performance"])
+            if "bike_cockpit_profiles" in user_conf and isinstance(user_conf["bike_cockpit_profiles"], dict):
+                for bk_k, bk_v in user_conf["bike_cockpit_profiles"].items():
+                    if isinstance(bk_v, dict):
+                        merged_bk = dict(defaults["bike_cockpit_profiles"].get(bk_k, {}))
+                        merged_bk.update(bk_v)
+                        defaults["bike_cockpit_profiles"][bk_k] = merged_bk
             if "studio_name" in user_conf:
                 defaults["studio_name"] = user_conf["studio_name"]
             if "version" in user_conf:
@@ -1334,3 +1362,63 @@ def assert_no_private_residence_pii(
             f"Privacy Law Violation in {eff_ctx}: private residence/lodging identifier(s) {hits} "
             "must never appear in video cards, bookends, voice-over, subtitles, or published metadata."
         )
+
+
+def get_bike_cockpit_profiles() -> dict[str, dict[str, Any]]:
+    """Return configured multi-bike camera cockpit profiles (`emonda_slr9_cestbon83`, `domane_slr9_panmout`, `madone7_panmout`)."""
+    cfg = load_config()
+    raw = cfg.get("bike_cockpit_profiles") or {}
+    out: dict[str, dict[str, Any]] = {k: dict(v) for k, v in DEFAULT_BIKE_COCKPIT_PROFILES.items()}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                merged = dict(out.get(k, {}))
+                merged.update(v)
+                out[str(k)] = merged
+    return out
+
+
+def resolve_project_bike_cockpit_profile(
+    spec: Optional[dict[str, Any]] = None,
+    proj_dir: Optional[Union[Path, str]] = None,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """
+    Resolve `(profile_id, profile_dict)` for a project from `timeline_spec.json` (`bike_cockpit_profile` /
+    `bike_profile` / `bookends.steed_credit`) or `Storyboard.md` (`steed_credit`).
+    Returns `None` when no matching road-bike cockpit profile applies (e.g. off-bike walk, hike, or party).
+    """
+    profiles = get_bike_cockpit_profiles()
+    candidates: list[str] = []
+    if isinstance(spec, dict):
+        for key in ("bike_cockpit_profile", "bike_profile"):
+            val = str(spec.get(key) or "").strip()
+            if val:
+                candidates.append(val)
+        bk = spec.get("bookends")
+        if isinstance(bk, dict):
+            sc = str(bk.get("steed_credit") or "").strip()
+            if sc:
+                candidates.append(sc)
+
+    if proj_dir is not None and not candidates:
+        sb = Path(proj_dir) / "Storyboard.md"
+        if sb.exists():
+            try:
+                sb_txt = sb.read_text(encoding="utf-8")
+                m = re.search(r"steed_credit\s*:\s*([^\n]+)", sb_txt)
+                if m:
+                    candidates.append(m.group(1).strip().strip("\"'"))
+            except Exception:
+                pass
+
+    for cand in candidates:
+        low = cand.lower().strip()
+        if low in profiles:
+            return low, dict(profiles[low])
+        if "domane" in low and "domane_slr9_panmout" in profiles:
+            return "domane_slr9_panmout", dict(profiles["domane_slr9_panmout"])
+        if "madone" in low and "madone7_panmout" in profiles:
+            return "madone7_panmout", dict(profiles["madone7_panmout"])
+        if ("emonda" in low or "émonda" in low) and "emonda_slr9_cestbon83" in profiles:
+            return "emonda_slr9_cestbon83", dict(profiles["emonda_slr9_cestbon83"])
+    return None

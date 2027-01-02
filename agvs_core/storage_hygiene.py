@@ -1849,7 +1849,7 @@ class _LightroomMCPBatchSession:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "agvs-hygiene-batch", "version": "3.3.0"},
+                "clientInfo": {"name": "agvs-hygiene-batch", "version": "3.4.0"},
             },
         }
         self._proc.stdin.write(json.dumps(init_req) + "\n")
