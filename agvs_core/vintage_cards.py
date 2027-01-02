@@ -3380,7 +3380,7 @@ def render_declarative_overlays(
                     rolling_power_w=best_pt.get("pwr", 0.0),
                     grade_pct=best_pt.get("grad_pct", 0.0),
                     mode=eff_hud_mode,
-                    speed_threshold_mph=2.0 if is_edge1040_theme else None,
+                    speed_threshold_mph=None if str(eff_hud_mode or "auto").strip().lower() == "auto" else (2.0 if is_edge1040_theme else None),
                 ):
                     continue
 

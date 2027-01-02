@@ -1240,12 +1240,14 @@ def should_show_telemetry_hud(
     speed_threshold_mph: Optional[float] = None,
     rolling_power_w: Optional[float] = None,
     grade_pct: Optional[float] = None,
+    disable_hysteresis: bool = False,
 ) -> bool:
     """
     Evaluates whether the Telemetry HUD should be visible on a clip.
-    In `"auto"` mode for cycling rides, applies low-speed walk-stop hysteresis so walking the bike
-    at a stop (`2.1 mph`, `0W`) never flashes the HUD: requires `rolling_speed_mph >= 4.0` OR
-    `(rolling_speed_mph >= 2.2 and (rolling_power_w >= 75.0 or abs(grade_pct) >= 3.0))`.
+    In `"auto"` mode for cycling rides, ALWAYS applies low-speed walk-stop hysteresis unless
+    `disable_hysteresis=True` is explicitly passed, so walking the bike at a stop (`2.4 mph`, `0W`)
+    never flashes the HUD even when `speed_threshold_mph` is set: requires `rolling_speed_mph >= 4.0`
+    OR `(rolling_speed_mph >= 2.2 and (rolling_power_w >= 75.0 or abs(grade_pct) >= 3.0))`.
     """
     if clip_name.lower().endswith((".jpg", ".jpeg", ".png", ".heic")):
         return False
@@ -1257,7 +1259,11 @@ def should_show_telemetry_hud(
         return True
 
     act_key = (activity_type or "cycling_ride").strip().lower()
-    is_cycling_auto = speed_threshold_mph is None and act_key in ("cycling_ride", "cycling", "ride")
+    is_cycling_auto = (
+        (not disable_hysteresis)
+        and mode_clean == "auto"
+        and act_key in ("cycling_ride", "cycling", "ride")
+    )
     eff_threshold = (
         float(speed_threshold_mph)
         if speed_threshold_mph is not None

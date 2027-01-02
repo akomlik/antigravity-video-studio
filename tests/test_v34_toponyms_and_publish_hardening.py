@@ -222,3 +222,86 @@ toponym_glossary_ru:
         d.severity == "P1" and d.defect_type == "toponym_parenthetical_calque_or_dead_translit"
         for d in defects
     )
+
+
+def test_edge1040_walk_stop_hysteresis_enforced_in_auto_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import agvs_core.vintage_cards as vc
+    from agvs_core.telemetry_gpx import should_show_telemetry_hud
+
+    # 1. Direct unit checks (even if caller passes `speed_threshold_mph=2.0`, hysteresis runs unless `disable_hysteresis=True`)
+    assert (
+        should_show_telemetry_hud(
+            "DJI_0001.MP4",
+            rolling_speed_mph=2.4,
+            rolling_power_w=0.0,
+            grade_pct=0.5,
+            mode="auto",
+            speed_threshold_mph=2.0,
+        )
+        is False
+    )
+    assert (
+        should_show_telemetry_hud(
+            "DJI_0001.MP4",
+            rolling_speed_mph=2.5,
+            rolling_power_w=110.0,
+            grade_pct=4.2,
+            mode="auto",
+            speed_threshold_mph=2.0,
+        )
+        is True
+    )
+    assert (
+        should_show_telemetry_hud(
+            "DJI_0001.MP4",
+            rolling_speed_mph=2.4,
+            rolling_power_w=0.0,
+            grade_pct=0.5,
+            mode="auto",
+            speed_threshold_mph=2.0,
+            disable_hysteresis=True,
+        )
+        is True
+    )
+
+    # 2. End-to-end `render_declarative_overlays(..., hud_theme="edge1040", hud_mode="auto")` verification
+    import datetime as dt
+
+    raw_dir = tmp_path / "raw_ride"
+    raw_dir.mkdir()
+    clip_p = raw_dir / "DJI_0001.MP4"
+    clip_p.write_bytes(b"stub")
+    gpx_p = raw_dir / "ride.gpx"
+    gpx_p.write_text("<gpx/>", encoding="utf-8")
+    t0 = dt.datetime(2026, 12, 22, 18, 0, 0, tzinfo=dt.timezone.utc)
+    (raw_dir / "project_manifest.json").write_text(
+        json.dumps(
+            {
+                "media_inventory": [
+                    {"filename": "DJI_0001.MP4", "creation_time_utc": t0.isoformat()},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_pts = [
+        {"time": t0 + dt.timedelta(seconds=0), "lat": 33.8, "lon": -116.5, "ele": 150.0, "spd_mph": 2.4, "pwr": 0.0, "grad_pct": 0.5, "xert_mpa_w": 900.0},
+        {"time": t0 + dt.timedelta(seconds=1), "lat": 33.8002, "lon": -116.5, "ele": 151.0, "spd_mph": 2.5, "pwr": 110.0, "grad_pct": 4.2, "xert_mpa_w": 900.0},
+    ]
+    monkeypatch.setattr(vc, "select_primary_ride_gpx", lambda _rd: (gpx_p, []))
+    monkeypatch.setattr(vc, "load_gpx_stream", lambda _gp: list(fake_pts))
+
+    rendered = render_declarative_overlays(
+        [],
+        tmp_path / "ov_hud",
+        raw_dir=raw_dir,
+        skip_render=True,
+        cuts_spec=[{"source": "DJI_0001.MP4", "src_in": 0.0, "dur": 2.0}],
+        hud_mode="auto",
+        hud_theme="edge1040",
+    )
+    v4_starts = [round(float(it["start_s"]), 2) for it in rendered["en"] if it.get("track") == "V4"]
+    # Second 0 (`2.4 mph, 0 W, 0.5%` walk-stop) is suppressed; Second 1 (`2.5 mph, 110 W, 4.2%` steep grind) is active!
+    assert v4_starts == [1.0]
+
