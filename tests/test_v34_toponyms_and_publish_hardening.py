@@ -305,3 +305,107 @@ def test_edge1040_walk_stop_hysteresis_enforced_in_auto_mode(tmp_path: Path, mon
     # Second 0 (`2.4 mph, 0 W, 0.5%` walk-stop) is suppressed; Second 1 (`2.5 mph, 110 W, 4.2%` steep grind) is active!
     assert v4_starts == [1.0]
 
+
+def test_decouple_fcproj_caption_chapters_and_isolate_cross_locale_hashtags(tmp_path: Path) -> None:
+    from agvs_core.schemas.publishing import EditorialChaptersViolationError
+    from agvs_core.youtube_pub import (
+        TICKS_PER_SEC,
+        assert_clean_editorial_chapters,
+        build_editorial_chapters,
+        extract_cues_and_chapters_from_fcproj,
+        sanitize_yt_description,
+        strip_inline_cross_locale_hashtags,
+    )
+
+    # 1. `extract_cues_and_chapters_from_fcproj` never leaks 20+ `.fcproj` `caption_tracks` VO lines into chapters
+    proj = tmp_path / "2026-12-22_CV_Link_Tailwind"
+    proj.mkdir()
+    fcproj = proj / f"{proj.name}.fcproj"
+    captions = [
+        {
+            "start": int(i * 11 * TICKS_PER_SEC),
+            "duration": int(3.5 * TICKS_PER_SEC),
+            "text": f"I'm rolling down the levee at {20 + i} mph in this crazy tailwind sentence {i}.",
+        }
+        for i in range(22)
+    ]
+    fcproj.write_text(
+        json.dumps(
+            {
+                "view": {"active_sequence": 98},
+                "project": {
+                    "items": {
+                        "98": {
+                            "kind": {
+                                "Sequence": {
+                                    "caption_tracks": [{"captions": captions}],
+                                    "audio_tracks": [],
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cues_only, chapters_empty, _ = extract_cues_and_chapters_from_fcproj(fcproj)
+    assert len(cues_only) == 22
+    assert chapters_empty == []
+
+    # 2. Explicit `timeline_spec.json -> chapters` or `Storyboard.md` scene headers build clean >=25s, <=54-char chapters with numerals
+    (proj / "Storyboard.md").write_text(
+        "# Storyboard\n"
+        "### Scene 01: Desert Rollout & AI Coach Bet (`00:00`)\n"
+        "### Scene 02: Too Close Micro Beat (`00:12`)\n"
+        "### Scene 03: Thirty-Five MPH Rifles Tailwind Chute (`00:45`)\n"
+        "### Scene 04: Twenty-Two Years of Desert Lore (`01:30`)\n"
+        "### Scene 05: Palm Springs Oasis Finish (`02:15`)\n",
+        encoding="utf-8",
+    )
+    _, built_ch, _ = extract_cues_and_chapters_from_fcproj(fcproj)
+    assert built_ch == [
+        (0.0, "Desert Rollout & AI Coach Bet"),
+        (45.0, "35 MPH Rifles Tailwind Chute"),
+        (90.0, "22 Years of Desert Lore"),
+        (135.0, "Palm Springs Oasis Finish"),
+    ]
+    assert_clean_editorial_chapters(built_ch, release_tier="main_feature")
+
+    # 3. `assert_clean_editorial_chapters` rejects first-person transcript leaks & lab labels on `main_feature`
+    with pytest.raises(EditorialChaptersViolationError, match="First-Person Transcript"):
+        assert_clean_editorial_chapters([(0.0, "I'm rolling out onto the path today")], release_tier="main_feature")
+    for lab_lbl in ("HorizonBalancing Test", "Benchtop QS Proof", "1 Click = C1"):
+        with pytest.raises(EditorialChaptersViolationError, match="Engineering-Lab"):
+            assert_clean_editorial_chapters([(0.0, lab_lbl)], release_tier="main_feature")
+        # Allowed when `release_tier == "lab_exercise"`
+        assert_clean_editorial_chapters([(0.0, lab_lbl)], release_tier="lab_exercise")
+
+    assert build_editorial_chapters(
+        spec_data={"chapters": [{"start_s": 0.0, "label": "Fourteen Percent Stone Wall"}]}
+    ) == [(0.0, "14% Stone Wall")]
+
+    # 4. Primary-locale hashtag isolation strips Cyrillic/Spanish hashtags from inline blocks while keeping URL `#slug` & EN footer
+    raw_primary_desc = (
+        "🗺️ Interactive Map, Street View & Synced Video: https://akomlik.github.io/antigravity-video-studio/ride-map/#2026-12-10_Indian_Canyon\n"
+        "Chasing a PR up Andreas Hill in Indian Canyons.\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🇺🇦 УКРАЇНСЬКОЮ\n"
+        "Рекорд на Андреас-Гілл в Індіанських каньйонах.\n\n"
+        "🗺️ Інтерактивна карта: https://akomlik.github.io/antigravity-video-studio/ride-map/#2026-12-10_Indian_Canyon\n"
+        "#ПалмСпрінгс #Каліфорнія #Велоспорт\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🌐 ПО-РУССКИ\n"
+        "Рекорд на подъёме Андреас-Хилл в Индейских каньонах.\n\n"
+        "#ПалмСпрингс #Калифорния #Велоспорт\n\n"
+        "#PalmSprings #IndianCanyons #CoachellaValley #RoadCycling"
+    )
+    isolated = strip_inline_cross_locale_hashtags(raw_primary_desc, primary_lang="en")
+    assert "#Велоспорт" not in isolated
+    assert "#ПалмСпрінгс" not in isolated
+    assert "#ПалмСпрингс" not in isolated
+    assert "ride-map/#2026-12-10_Indian_Canyon" in isolated
+    assert isolated.rstrip().endswith("#PalmSprings #IndianCanyons #CoachellaValley #RoadCycling")
+    assert "#Велоспорт" not in sanitize_yt_description(raw_primary_desc)
+
+

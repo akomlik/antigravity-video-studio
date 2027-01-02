@@ -75,6 +75,10 @@ class RuToponymStorytellingViolationError(ValueError):
     """Raised when `_RU` titles, hooks, or VO contain parenthetical dictionary calques, coined city nouns, or dead landform transliterations."""
 
 
+class EditorialChaptersViolationError(ValueError):
+    """Raised when YouTube `00:00` chapters leak raw VO transcript sentences, >54-char/tightly-spaced dumps, or `lab_exercise` chapter labels on `main_feature`."""
+
+
 def format_toponym_glossary_ru(entries: list[str] | None) -> str:
     """Render `toponym_glossary_ru` items into a clean single-block footer line (`📍 Места и маршрут: A · B · C`)."""
     if not entries:

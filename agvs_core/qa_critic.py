@@ -2743,6 +2743,60 @@ def run_deterministic_qa_audit(
             ),
         ))
 
+    # e6d. Editorial YouTube chapters & primary-locale hashtag isolation check (`P1`)
+    from agvs_core.schemas.publishing import EditorialChaptersViolationError
+    from agvs_core.youtube_pub import assert_clean_editorial_chapters, strip_inline_cross_locale_hashtags
+
+    eff_spec_tier = str(spec.get("release_tier") or "main_feature").strip().lower()
+    if isinstance(spec.get("chapters"), list) and spec["chapters"]:
+        try:
+            assert_clean_editorial_chapters(spec["chapters"], release_tier=eff_spec_tier, context="timeline_spec.chapters")
+        except EditorialChaptersViolationError as ch_exc:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                defect_type="editorial_chapters_violation",
+                description=str(ch_exc),
+                recommended_spec_patch=QASpecPatch(
+                    action="none",
+                    reason="Replace raw transcript / tightly-spaced / lab chapter labels with 4-10 concise 2-6 word editorial chapters (>= 25s spacing, <= 54 chars)",
+                ),
+            ))
+    if meta_json_p.exists():
+        try:
+            ym_ch = json.loads(meta_json_p.read_text(encoding="utf-8"))
+            ym_tier = str(ym_ch.get("release_tier") or eff_spec_tier).strip().lower()
+            assert_clean_editorial_chapters(ym_ch.get("chapters") or [], release_tier=ym_tier, context="youtube_metadata.chapters")
+            ym_desc = str(ym_ch.get("description") or "")
+            ym_prim = str(ym_ch.get("default_language") or ym_ch.get("primary_language") or "en")
+            if ym_desc and strip_inline_cross_locale_hashtags(ym_desc, primary_lang=ym_prim) != ym_desc:
+                defects.append(QADefect(
+                    severity="P1",
+                    start_s=0.0,
+                    end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                    defect_type="cross_locale_inline_hashtag_leak",
+                    description="Primary YouTube description leaks foreign `#Hashtag` tokens inside inline localized (`🇺🇦`/`🌐`/`🇪🇸`) sub-blocks.",
+                    recommended_spec_patch=QASpecPatch(
+                        action="none",
+                        reason="Strip `#Hashtags` from inline localized sub-blocks inside primary description so YouTube pins only primary-locale hashtags",
+                    ),
+                ))
+        except EditorialChaptersViolationError as ym_ch_exc:
+            defects.append(QADefect(
+                severity="P1",
+                start_s=0.0,
+                end_s=min(5.0, max(1.0, total_v1_dur_s)),
+                defect_type="editorial_chapters_violation",
+                description=str(ym_ch_exc),
+                recommended_spec_patch=QASpecPatch(
+                    action="none",
+                    reason="Use 4-10 concise editorial chapters (>= 25s spacing, <= 54 chars, zero lab labels on main_feature)",
+                ),
+            ))
+        except Exception:
+            pass
+
     # e7. Post-ride / off-bike epilogue chronology reversal (cutting backward from village/dinner wrap-up to daytime highway hammering)
     from agvs_core.timeline_builder import _parse_iso_utc as _qa_parse_utc
 
