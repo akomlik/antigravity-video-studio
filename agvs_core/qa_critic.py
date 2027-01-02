@@ -2660,6 +2660,89 @@ def run_deterministic_qa_audit(
             ),
         ))
 
+    # e6c. v3.4 Russian Toponym & Venue Meaning System audit (`toponym_parenthetical_calque_or_dead_translit` — `P1`)
+    from agvs_core.schemas.publishing import find_ru_toponym_violations
+
+    ru_topo_violations: list[dict[str, str]] = []
+    meta_json_p = proj_dir / "youtube_metadata.json"
+    if meta_json_p.exists():
+        try:
+            ym = json.loads(meta_json_p.read_text(encoding="utf-8"))
+            if isinstance(ym.get("title_ru"), str) and ym["title_ru"].strip():
+                ru_topo_violations.extend(find_ru_toponym_violations(ym["title_ru"], field_name="youtube_metadata.title_ru"))
+            loc_ru = (ym.get("localizations") or {}).get("ru") or {}
+            if isinstance(loc_ru.get("title"), str) and loc_ru["title"].strip():
+                ru_topo_violations.extend(
+                    find_ru_toponym_violations(loc_ru["title"], field_name="youtube_metadata.localizations.ru.title")
+                )
+            if isinstance(loc_ru.get("description"), str) and loc_ru["description"].strip():
+                ru_paras = [
+                    p.strip()
+                    for p in loc_ru["description"].split("\n\n")
+                    if p.strip() and not p.strip().startswith(("🗺️", "🔊", "📍", "#", "🎬", "⏱️", "━"))
+                ]
+                if ru_paras:
+                    hook_2s = " ".join(re.split(r"(?<=[.!?])\s+", ru_paras[0])[:2]).strip()
+                    if hook_2s:
+                        ru_topo_violations.extend(
+                            find_ru_toponym_violations(
+                                hook_2s,
+                                field_name="youtube_metadata.localizations.ru.description_hook",
+                            )
+                        )
+        except Exception:
+            pass
+
+    ns_ru_map: dict[str, Any] = {}
+    ns_json_p = proj_dir / "narration_scripts.json"
+    if ns_json_p.exists():
+        try:
+            ns_disk_obj = json.loads(ns_json_p.read_text(encoding="utf-8"))
+            if isinstance(ns_disk_obj.get("ru"), dict):
+                ns_ru_map.update(ns_disk_obj["ru"])
+        except Exception:
+            pass
+    if isinstance((spec.get("narration_scripts") or {}).get("ru"), dict):
+        ns_ru_map.update(spec["narration_scripts"]["ru"])
+    for cue_k, cue_v in ns_ru_map.items():
+        if isinstance(cue_v, str) and cue_v.strip():
+            ru_topo_violations.extend(
+                find_ru_toponym_violations(cue_v, field_name=f"narration_scripts.ru.{cue_k}")
+            )
+    for vc_idx, vc in enumerate(spec.get("vo_cues") or []):
+        if isinstance(vc, dict) and isinstance(vc.get("text_ru"), str) and vc["text_ru"].strip():
+            ru_topo_violations.extend(
+                find_ru_toponym_violations(
+                    vc["text_ru"],
+                    field_name=f"vo_cues[{vc.get('id') or vc_idx}].text_ru",
+                )
+            )
+    for ov_i, ov_d in enumerate(spec.get("overlays") or []):
+        if not isinstance(ov_d, dict) or str(ov_d.get("kind") or "") == "translation_subtitle":
+            continue
+        for ru_k in ("title_ru", "subtitle_ru", "detail_ru", "caption_ru", "scene_label_ru"):
+            if isinstance(ov_d.get(ru_k), str) and ov_d[ru_k].strip():
+                ru_topo_violations.extend(
+                    find_ru_toponym_violations(ov_d[ru_k], field_name=f"overlays[{ov_i}].{ru_k}")
+                )
+
+    if ru_topo_violations:
+        first_tv = ru_topo_violations[0]
+        defects.append(QADefect(
+            severity="P1",
+            start_s=0.0,
+            end_s=min(5.0, max(1.0, total_v1_dur_s)),
+            defect_type="toponym_parenthetical_calque_or_dead_translit",
+            description=(
+                f"Found {len(ru_topo_violations)} Russian toponym/venue storytelling violation(s) "
+                f"(e.g. {first_tv['message']})."
+            ),
+            recommended_spec_patch=QASpecPatch(
+                action="none",
+                reason="Replace dictionary brackets, coined Slavic city calques, and dead landform transliterations with Dual-Anchor V2 cards, Storyteller's Micro-Bridge prose, and toponym_glossary_ru",
+            ),
+        ))
+
     # e7. Post-ride / off-bike epilogue chronology reversal (cutting backward from village/dinner wrap-up to daytime highway hammering)
     from agvs_core.timeline_builder import _parse_iso_utc as _qa_parse_utc
 

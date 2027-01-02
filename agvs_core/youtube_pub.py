@@ -37,9 +37,14 @@ from agvs_core.release_pacing import (
     record_public_release,
 )
 from agvs_core.schemas.publishing import (
+    TOPONYM_GLOSSARY_RU_PREFIX,
     MobileTitleLengthViolationError,
     PlainHumanStorytellingViolationError,
+    RuToponymStorytellingViolationError,
+    assert_clean_ru_toponyms,
     assert_plain_human_storytelling,
+    format_toponym_glossary_ru,
+    inject_toponym_glossary_ru,
 )
 
 TICKS_PER_SEC = 254016000000
@@ -554,9 +559,27 @@ def build_facebook_promo(
     date_str = date_match.group(1) if date_match else ""
     flickr_title = f"{date_str} · {ru_title}" if date_str and not ru_title.startswith(date_str) else ru_title
     ru_desc = locs.get("ru", {}).get("description", desc)
-    clean_ru_desc = "\n\n".join(
-        [p.strip() for p in ru_desc.split("\n\n") if p.strip() and not p.strip().startswith(("#", "http", "🎵", "🔊", "🧡", "━━━━━━━━"))][:4]
-    ) + strava_line_ru
+    ru_paras = [
+        p.strip()
+        for p in ru_desc.split("\n\n")
+        if p.strip()
+        and not p.strip().startswith(
+            ("#", "http", "🎵", "🔊", "🧡", "━━━━━━━━", TOPONYM_GLOSSARY_RU_PREFIX)
+        )
+    ][:4]
+    clean_ru_desc = "\n\n".join(ru_paras)
+    glossary_ru_items = (
+        [str(x) for x in meta.get("toponym_glossary_ru", []) if str(x).strip()]
+        if isinstance(meta.get("toponym_glossary_ru"), list)
+        else []
+    )
+    if not glossary_ru_items:
+        m_gl_ru = re.search(r"(?m)^📍\s*Места и маршрут:\s*(.+)$", ru_desc)
+        if m_gl_ru:
+            glossary_ru_items = [x.strip() for x in m_gl_ru.group(1).split("·") if x.strip()]
+    if glossary_ru_items:
+        clean_ru_desc = inject_toponym_glossary_ru(clean_ru_desc, glossary_ru_items)
+    clean_ru_desc = clean_ru_desc + strava_line_ru
 
     proj_yr = date_str[:4] if date_str else "2026"
     is_ps_promo = any(
@@ -994,6 +1017,41 @@ def parse_storyboard_thumbnail_cfg(storyboard_text: str) -> dict[str, str]:
     return cfg
 
 
+def parse_storyboard_toponym_glossary_ru(
+    storyboard_text: str,
+    *,
+    spec_data: dict[str, Any] | None = None,
+    existing_meta: dict[str, Any] | None = None,
+) -> list[str]:
+    """Parse optional `toponym_glossary_ru: list[str]` from `timeline_spec.json`, `Storyboard.md` Section 5, or existing metadata."""
+    items: list[str] = []
+    if isinstance(spec_data, dict) and isinstance(spec_data.get("toponym_glossary_ru"), list):
+        items = [str(x).strip() for x in spec_data["toponym_glossary_ru"] if str(x).strip()]
+    if not items and storyboard_text:
+        m_inline = re.search(r"toponym_glossary_ru\s*:\s*\[([^\]]+)\]", storyboard_text)
+        if m_inline:
+            for raw_tok in m_inline.group(1).split(","):
+                tok = raw_tok.strip().strip("\"'")
+                if tok:
+                    items.append(tok)
+        else:
+            m_block = re.search(r"toponym_glossary_ru\s*:\s*\n((?:\s*-\s+.*\n?)+)", storyboard_text)
+            if m_block:
+                for ln in m_block.group(1).splitlines():
+                    m_li = re.match(r"^\s*-\s+(.+?)\s*$", ln)
+                    if m_li:
+                        val = m_li.group(1).strip().strip("\"'")
+                        if val:
+                            items.append(val)
+        if not items:
+            m_line = re.search(r"(?m)^(?:[*•-]\s*)?(?:\*\*Toponym Glossary \(RU\):\*\*|📍\s*Места и маршрут:)\s*(.+)$", storyboard_text)
+            if m_line:
+                items = [x.strip().strip("`") for x in m_line.group(1).split("·") if x.strip()]
+    if not items and isinstance(existing_meta, dict) and isinstance(existing_meta.get("toponym_glossary_ru"), list):
+        items = [str(x).strip() for x in existing_meta["toponym_glossary_ru"] if str(x).strip()]
+    return [redact_private_residence_pii(x) for x in items if x and not find_private_residence_pii_leaks(x)]
+
+
 def _extract_backdrop_fallback(
     proj_dir: Path,
     mp4_path: Path,
@@ -1419,6 +1477,7 @@ def generate_project_youtube_metadata(
     existing_url, existing_vid, existing_editions, existing_hashes, existing_flickr_url, existing_yt_editions = None, None, {}, {}, None, None
     existing_thumb_qa_hashes: dict[str, str] = {}
     existing_release_tier: str | None = None
+    existing_toponym_glossary_ru: list[str] = []
     if json_out.exists():
         try:
             old = json.loads(json_out.read_text(encoding="utf-8"))
@@ -1430,8 +1489,21 @@ def generate_project_youtube_metadata(
             existing_flickr_url = old.get("published_flickr_url")
             existing_yt_editions = old.get("youtube_editions")
             existing_release_tier = old.get("release_tier")
+            if isinstance(old.get("toponym_glossary_ru"), list):
+                existing_toponym_glossary_ru = [str(x) for x in old["toponym_glossary_ru"] if str(x).strip()]
         except Exception:
             pass
+
+    toponym_glossary_ru = parse_storyboard_toponym_glossary_ru(
+        storyboard_text,
+        spec_data=spec_data,
+        existing_meta={"toponym_glossary_ru": existing_toponym_glossary_ru},
+    )
+    if toponym_glossary_ru and localizations.get("ru") and isinstance(localizations["ru"].get("description"), str):
+        localizations["ru"]["description"] = inject_toponym_glossary_ru(
+            localizations["ru"]["description"],
+            toponym_glossary_ru,
+        )
 
     m_tier = re.search(r'release_tier:\s*["\']?(main_feature|lab_exercise)["\']?', storyboard_text, re.IGNORECASE)
     release_tier = (
@@ -1721,6 +1793,7 @@ def generate_project_youtube_metadata(
         "privacy_status": DEFAULT_YOUTUBE_PRIVACY_STATUS,
         "made_for_kids": False,
         "chapters": [{"start_sec": round(st, 1), "timecode": fmt_mmss(st), "title": lbl} for st, lbl in chapters_en],
+        "toponym_glossary_ru": toponym_glossary_ru,
         "music_credits": music_credits,
         "related_youtube_links": yt_links,
         "strava_activity_id": strava_info["activity_id"] if strava_info else None,
@@ -2116,8 +2189,25 @@ def _assert_youtube_storytelling_and_title_preflight(
             lt = loc_obj.get("title")
             if isinstance(lt, str) and lt.strip():
                 assert_plain_human_storytelling(lt.strip(), field_name=f"{context}:localizations[{lang_k}].title")
+                if str(lang_k).lower() == "ru":
+                    assert_clean_ru_toponyms(lt.strip(), field_name=f"{context}:localizations[ru].title")
             ld = loc_obj.get("description")
             if isinstance(ld, str):
+                if str(lang_k).lower() == "ru":
+                    ru_opening_paras = [
+                        p.strip()
+                        for p in ld.split("\n\n")
+                        if p.strip()
+                        and not p.strip().startswith(("🗺️", "🔊", "📍", "#", "🎬", "⏱️", "━"))
+                    ]
+                    if ru_opening_paras:
+                        ru_hook_sents = re.split(r"(?<=[.!?])\s+", ru_opening_paras[0])
+                        ru_opening_hook = " ".join(ru_hook_sents[:2]).strip()
+                        if ru_opening_hook:
+                            assert_clean_ru_toponyms(
+                                ru_opening_hook,
+                                field_name=f"{context}:localizations[ru].description_opening_hook",
+                            )
                 for ln in ld.splitlines():
                     m_ch = _CHAPTER_LINE_RE.match(ln)
                     if m_ch:
@@ -2142,6 +2232,9 @@ def _assert_youtube_storytelling_and_title_preflight(
             if m_ch:
                 assert_plain_human_storytelling(m_ch.group(1), field_name=f"{context}:description.chapter")
 
+    if isinstance(meta.get("title_ru"), str) and meta["title_ru"].strip():
+        assert_clean_ru_toponyms(meta["title_ru"].strip(), field_name=f"{context}:title_ru")
+
     ns_map = (meta.get("narration_scripts") or {}) if check_narration_scripts else {}
     if isinstance(ns_map, dict):
         for lang_k, cues in ns_map.items():
@@ -2152,6 +2245,11 @@ def _assert_youtube_storytelling_and_title_preflight(
                             cue_txt.strip(),
                             field_name=f"{context}:narration_scripts[{lang_k}][{cue_id}]",
                         )
+                        if str(lang_k).lower() == "ru":
+                            assert_clean_ru_toponyms(
+                                cue_txt.strip(),
+                                field_name=f"{context}:narration_scripts[ru][{cue_id}]",
+                            )
 
     is_lab = str(meta.get("release_tier") or "main_feature").strip().lower() == "lab_exercise"
     skip_strava = str(meta.get("strava_publishing", "")).strip().lower() == "skip" or (is_lab and not sync_strava)
@@ -2266,7 +2364,15 @@ def update_existing_video_via_api(
         context=ctx,
     )
     youtube = youtube or get_youtube_service()
-    localizations = meta.get("localizations", {})
+    localizations = copy_locs = {
+        k: dict(v) if isinstance(v, dict) else v
+        for k, v in (meta.get("localizations", {}) or {}).items()
+    }
+    if isinstance(copy_locs.get("ru"), dict) and isinstance(meta.get("toponym_glossary_ru"), list) and meta["toponym_glossary_ru"]:
+        copy_locs["ru"]["description"] = inject_toponym_glossary_ru(
+            str(copy_locs["ru"].get("description") or ""),
+            meta["toponym_glossary_ru"],
+        )
     rec_date_iso = infer_recording_date_iso(meta)
 
     wire_default_lang = to_youtube_bcp47_lang(
@@ -2726,6 +2832,10 @@ def upload_option_b_multilingual(
     if "ru" in allowed_editions and prim_lang != "ru" and ru_mp4.exists() and not should_skip_video_insert_on_resume(meta, force_reupload=force_reupload, edition_key="ru"):
         ru_title = locs.get("ru", {}).get("title", f"{meta['title']} (Озвучка на русском)")
         ru_base_desc = locs.get("ru", {}).get("description", meta["description"])
+        if isinstance(meta.get("toponym_glossary_ru"), list) and meta["toponym_glossary_ru"]:
+            ru_base_desc = inject_toponym_glossary_ru(ru_base_desc, meta["toponym_glossary_ru"])
+            if isinstance(locs.get("ru"), dict):
+                locs["ru"]["description"] = ru_base_desc
         ru_desc = f"🌐 Версия с авторским закадровым голосом.\n\n{ru_base_desc}"
         ru_srts = dict(srt_files) if srt_files else {}
         ru_extra_tags = ["Майорка", "Русская озвучка"] if any("mallorca" in t.lower() for t in tags) else ["Русская озвучка"]

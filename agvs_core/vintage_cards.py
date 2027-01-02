@@ -1484,6 +1484,85 @@ def sanitize_v2_badge_text(raw_text: str) -> str:
     return re.sub(r"\s{2,}", " ", s).strip(" ·•|,:;")
 
 
+_DUAL_ANCHOR_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_DUAL_ANCHOR_CYR_CHAR_RE = re.compile(r"[\u0400-\u04FF]")
+_DUAL_ANCHOR_PAREN_QUOTED_RE = re.compile(r"^(.*?)\s*\(\s*([«„\"'][^()«»\"']+[»“\"'])\s*\)\s*$")
+_DUAL_ANCHOR_CALQUE_LATIN_PAREN_RE = re.compile(
+    r"^(.*?[«„\"'][А-ЯЁа-яё0-9\s\-]{2,48}[»“\"'])\s*\(\s*([A-Z][A-Za-z0-9'’&\s\.\-]{2,48})\s*\)\s*$"
+)
+
+
+def resolve_dual_anchor_ru_card_lines(ov: dict[str, Any]) -> tuple[str, str]:
+    """
+    Enforce v3.4 Strategy A Dual-Anchor 2-line layout on `_RU` `landmark_badge` and `pointer_callout` cards:
+      - Line 1 (`title_ru` — Street Sign & Map Anchor): Preserves the recognizable on-screen road/venue sign
+        or Google Maps / `agvs-ride-map` anchor (`PALM CANYON · INDIAN CANYONS`, `STEEL GYM · PALM SPRINGS`,
+        `FORN CAN RAFEL`).
+      - Line 2 (`subtitle_ru` — Idiomatic Russian Meaning & Story Context): Conveys the living Russian meaning
+        and scene role (`Пальмовое ущелье в Индейских каньонах`, `«Стальной зал» · 22 года новогодней зумбы`,
+        `Деревенская пекарня «У Рафеля»`).
+    """
+    en_title = sanitize_v2_badge_text(str(ov.get("title") or "").strip())
+    en_sub = sanitize_v2_badge_text(str(ov.get("subtitle") or "").strip())
+    raw_ru_title = sanitize_v2_badge_text(str(ov.get("title_ru") or "").strip())
+    raw_ru_sub = sanitize_v2_badge_text(
+        str(
+            ov.get("subtitle_ru")
+            if ov.get("subtitle_ru") is not None
+            else (ov.get("detail_ru") or "")
+        ).strip()
+    )
+
+    extracted_gloss = ""
+    if raw_ru_title:
+        m_rev = _DUAL_ANCHOR_CALQUE_LATIN_PAREN_RE.match(raw_ru_title)
+        if m_rev:
+            extracted_gloss = m_rev.group(1).strip()
+            raw_ru_title = en_title if (en_title and _DUAL_ANCHOR_LATIN_CHAR_RE.search(en_title)) else m_rev.group(2).strip().upper()
+        else:
+            m_fwd = _DUAL_ANCHOR_PAREN_QUOTED_RE.match(raw_ru_title)
+            if m_fwd:
+                head_anchor = m_fwd.group(1).strip()
+                extracted_gloss = m_fwd.group(2).strip()
+                raw_ru_title = (
+                    head_anchor
+                    if _DUAL_ANCHOR_LATIN_CHAR_RE.search(head_anchor)
+                    else (en_title or head_anchor)
+                )
+
+    en_has_latin = bool(_DUAL_ANCHOR_LATIN_CHAR_RE.search(en_title))
+    ru_has_latin = bool(_DUAL_ANCHOR_LATIN_CHAR_RE.search(raw_ru_title))
+
+    if not raw_ru_title:
+        line1 = en_title
+        line2 = raw_ru_sub or extracted_gloss or en_sub
+    elif en_has_latin and not ru_has_latin:
+        # `title_ru` replaced the real on-screen Latin sign with pure Cyrillic: keep Latin anchor on Line 1
+        # and move the Russian meaning onto Line 2.
+        line1 = en_title
+        moved = raw_ru_title
+        if extracted_gloss and extracted_gloss.lower() not in moved.lower():
+            moved = f"{moved} · {extracted_gloss}"
+        if not raw_ru_sub or raw_ru_sub == en_sub:
+            line2 = moved
+        elif moved.lower() not in raw_ru_sub.lower():
+            line2 = f"{moved} · {raw_ru_sub}"
+        else:
+            line2 = raw_ru_sub
+    else:
+        line1 = raw_ru_title
+        if raw_ru_sub:
+            line2 = (
+                f"{extracted_gloss} · {raw_ru_sub}"
+                if (extracted_gloss and extracted_gloss.lower() not in raw_ru_sub.lower())
+                else raw_ru_sub
+            )
+        else:
+            line2 = extracted_gloss or en_sub
+
+    return line1, line2
+
+
 def render_character_callout_badge(
     name_line: str,
     role_line: str,
@@ -3009,30 +3088,48 @@ def render_pointer_callout_badge(
     sc = cw / 3840.0
 
     clean_kicker = strip_unicode_emojis(kicker)
-    clean_title = strip_unicode_emojis(title)
-    clean_sub = strip_unicode_emojis(subtitle)
+    clean_title = sanitize_v2_badge_text(strip_unicode_emojis(title))
+    clean_sub = sanitize_v2_badge_text(strip_unicode_emojis(subtitle))
 
+    title_pt = max(22, int(round(48 * sc)))
+    sub_pt = max(18, int(round(38 * sc)))
     f_kick = load_apple_font("section_header", max(18, int(round(34 * sc))), text=clean_kicker) if clean_kicker else None
-    f_title = _load_font(max(22, int(round(48 * sc))), bold=True, text=clean_title)
-    f_sub = _load_font(max(18, int(round(38 * sc))), bold=False, text=clean_sub) if clean_sub else None
+    f_title = _load_font(title_pt, bold=True, text=clean_title)
+    f_sub = _load_font(sub_pt, bold=False, text=clean_sub) if clean_sub else None
 
     canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
 
+    margin_x = int(round(108 * sc))
+    margin_y = int(round(96 * sc))
     pad_x = int(round(44 * sc))
     stripe_w = max(8, int(round(16 * sc)))
+    max_bw = max(int(round(920 * sc)), min(int(round(2360 * sc)), cw - 2 * margin_x))
+    max_text_w = max(240, max_bw - (pad_x * 2 + stripe_w + int(round(18 * sc))))
+
+    while title_pt > max(18, int(round(32 * sc))) and d.textlength(clean_title, font=f_title) > max_text_w:
+        title_pt -= 2
+        f_title = _load_font(title_pt, bold=True, text=clean_title)
+
+    sub_lines: list[str] = []
+    if f_sub and clean_sub:
+        while sub_pt > max(16, int(round(30 * sc))) and d.textlength(clean_sub, font=f_sub) > max_text_w * 1.45:
+            sub_pt -= 2
+            f_sub = _load_font(sub_pt, bold=False, text=clean_sub)
+        sub_lines = _wrap_balanced_card_lines(clean_sub, f_sub, d, max_text_w) or [clean_sub]
+
     widths = [d.textlength(clean_title, font=f_title)]
     if f_kick and clean_kicker:
         widths.append(d.textlength(clean_kicker, font=f_kick))
-    if f_sub and clean_sub:
-        widths.append(d.textlength(clean_sub, font=f_sub))
+    if f_sub and sub_lines:
+        widths.extend(d.textlength(ln, font=f_sub) for ln in sub_lines)
 
-    bw = int(round(max(widths) + pad_x * 2 + stripe_w + 18 * sc))
-    bh = int(round((224 if (f_kick and f_sub) else (176 if (f_kick or f_sub) else 126)) * sc))
+    bw = min(max_bw, int(round(max(widths) + pad_x * 2 + stripe_w + 18 * sc)))
+    base_bh = 224 if (f_kick and sub_lines) else (176 if (f_kick or sub_lines) else 126)
+    extra_sub_h = max(0, len(sub_lines) - 1) * 46
+    bh = int(round((base_bh + extra_sub_h) * sc))
 
     pos_norm = (position or "top_left").strip().lower()
-    margin_x = int(round(108 * sc))
-    margin_y = int(round(96 * sc))
     bx = (cw - bw - margin_x) if "right" in pos_norm else margin_x
     by = (ch - bh - int(round(260 * sc))) if "bottom" in pos_norm else margin_y
 
@@ -3098,8 +3195,10 @@ def render_pointer_callout_badge(
         cy_text += int(round(52 * sc))
     d.text((tx_text, cy_text), clean_title, font=f_title, fill=COLOR_ESPRESSO_INK)
     cy_text += int(round(64 * sc))
-    if f_sub and clean_sub:
-        d.text((tx_text, cy_text), clean_sub, font=f_sub, fill=COLOR_UMBER_INK)
+    if f_sub and sub_lines:
+        for s_ln in sub_lines:
+            d.text((tx_text, cy_text), s_ln, font=f_sub, fill=COLOR_UMBER_INK)
+            cy_text += int(round(46 * sc))
 
     canvas.save(out_p, "PNG")
     return out_p
@@ -3679,7 +3778,7 @@ def render_declarative_overlays(
 
         has_ru_text = (
             any(k.endswith("_ru") for k in ov.keys())
-            or kind in ("corner_map", "lap_summary_card")
+            or kind in ("corner_map", "lap_summary_card", "landmark_badge", "pointer_callout")
             or (kind == "polaroid_popin" and bool(ov.get("caption_ru")))
             or is_animated_mov
         )
@@ -3758,9 +3857,10 @@ def render_declarative_overlays(
                     kicker=str(ov.get("kicker") or ""),
                     canvas_size=canvas_size,
                 )
+                ptr_title_ru, ptr_sub_ru = resolve_dual_anchor_ru_card_lines(ov)
                 render_pointer_callout_badge(
-                    ov.get("title_ru") or ov["title"],
-                    ov.get("subtitle_ru") if "subtitle_ru" in ov else ov.get("subtitle", ""),
+                    ptr_title_ru,
+                    ptr_sub_ru,
                     out_png_ru,
                     target_xy=txy,
                     position=pos,
@@ -3792,8 +3892,11 @@ def render_declarative_overlays(
                     accent_color=accent_col,
                     canvas_size=canvas_size,
                 )
-                title_ru = ov.get("title_ru") or ov["title"]
-                sub_ru = ov.get("subtitle_ru") or ov["subtitle"]
+                if kind == "landmark_badge":
+                    title_ru, sub_ru = resolve_dual_anchor_ru_card_lines(ov)
+                else:
+                    title_ru = ov.get("title_ru") or ov["title"]
+                    sub_ru = ov.get("subtitle_ru") or ov["subtitle"]
                 render_character_callout_badge(
                     title_ru,
                     sub_ru,
@@ -4150,6 +4253,11 @@ def render_declarative_overlays(
                 if kind == "flashback_badge"
                 else (ov.get("subtitle_es") if "subtitle_es" in ov else sub_en)
             )
+            if kind == "landmark_badge":
+                vg_title_ru, vg_sub_ru = resolve_dual_anchor_ru_card_lines(ov)
+            else:
+                vg_title_ru = ov.get("title_ru") or ov.get("title", "")
+                vg_sub_ru = sub_ru
             item_en["vector_graphic"] = {
                 "kind": "badge",
                 "badge_kind": kind,
@@ -4163,8 +4271,8 @@ def render_declarative_overlays(
             item_ru["vector_graphic"] = {
                 "kind": "badge",
                 "badge_kind": kind,
-                "title": ov.get("title_ru") or ov.get("title", ""),
-                "subtitle": sub_ru,
+                "title": vg_title_ru,
+                "subtitle": vg_sub_ru,
                 "pill_text": pill_ru,
                 "position": pos,
                 "accent": accent_name,
