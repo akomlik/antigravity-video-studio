@@ -1223,6 +1223,8 @@ def _parse_home_geofence_payload(
     parsed_obj: Any = raw
     if isinstance(raw, str):
         s = raw.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ("\"", "'"):
+            s = s[1:-1].strip()
         if not s:
             return []
         if s[0] in "[{":
@@ -1233,7 +1235,7 @@ def _parse_home_geofence_payload(
         else:
             out_str: list[tuple[float, float, float]] = []
             for chunk in re.split(r"[;\n]+", s):
-                parts = [p.strip() for p in chunk.split(",") if p.strip()]
+                parts = [p.strip().strip("\"'") for p in chunk.split(",") if p.strip()]
                 if len(parts) >= 2:
                     try:
                         la = float(parts[0])

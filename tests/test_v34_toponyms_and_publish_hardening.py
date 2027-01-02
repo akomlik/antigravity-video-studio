@@ -607,7 +607,7 @@ def test_spatial_400m_home_privacy_geofence_across_all_4_surfaces(
 
     from agvs_core.athlete_zones import _map_original_idx_to_privacy_trimmed, render_edge1040_course_map_frame
     from agvs_core.bookends import render_intro_canvas_4k
-    from agvs_core.config import get_home_privacy_geofences, get_studio_root
+    from agvs_core.config import _parse_home_geofence_payload, get_home_privacy_geofences, get_studio_root
     from agvs_core.ride_combiner import write_combined_gpx
     from agvs_core.ride_map import build_ride_map_payload_from_points
     from agvs_core.ride_map_backfill import assert_payload_home_privacy_clean
@@ -630,6 +630,10 @@ def test_spatial_400m_home_privacy_geofence_across_all_4_surfaces(
     monkeypatch.setenv("AGVS_HOME_GEOFENCE_FILE", str(gf_file))
     fences = get_home_privacy_geofences()
     assert fences == [(mock_home_lat, mock_home_lon, 400.0)]
+    # `op item get --fields credential --reveal` wraps comma-separated strings in CSV double quotes
+    assert _parse_home_geofence_payload(f'"{mock_home_lat},{mock_home_lon},400.0"') == [
+        (mock_home_lat, mock_home_lon, 400.0)
+    ]
 
     # Build a synthetic out-and-back loop starting & ending right inside the 400m geofence
     t0 = dt.datetime(2027, 1, 2, 17, 0, tzinfo=dt.timezone.utc)
