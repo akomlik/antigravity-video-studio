@@ -31,6 +31,7 @@ import argparse
 import base64
 import concurrent.futures
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -368,11 +369,51 @@ class CockpitPackagingSpec(BaseModel):
     thumbnails: list[CockpitThumbnailPreview] = Field(default_factory=list)
 
 
+_OPTION_B_AUDIENCE_KEYWORDS_RE = re.compile(
+    r"(?i)(?:"
+    r"\bwith[\s_]+nina\b|\bw[\s_]+nina\b|\bnina\b|\banniversary\b|\bcouples?\b|\bwedding\b|\bfamily\b"
+    r"|\barchitecture\b|\bmodernism\b|\bmid[-\s]?century\b|\bmuseum\b|\bhistor(?:y|ical)\b|\barchive\b|\breunion\b"
+    r"|\bcircus\b|\bcaballero\b|\bzumba\b|\bdance\b|\bparty\b|\bdinner\b|\bceviche\b|\brestaurant\b|\bconcert\b|\bshow\b"
+    r"|\btravelogue\b|\bexcursion\b|\bsightseeing\b|\bold[\s_]+town\b|\bcathedral\b|\bcastle\b|\bruins\b"
+    r")"
+)
+_OPTION_A_ATHLETIC_WORKOUT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bworkout\b|\btraining\b|\binterval(?:s)?\b|\bftp\b|\bwatts?\b|\bsprint\b|\bsegment\b|\bpr\b|\bkom\b"
+    r"|\bclimb(?:ing)?\b|\bdescent\b|\btailwind\b|\bheadwind\b|\bcadence\b|\bzone[\s_]*[1-6]\b|\blap(?:s)?\b"
+    r")"
+)
+
+
+def infer_audience_publishing_mode(
+    *,
+    project_name: str = "",
+    title: str = "",
+    subtitle: str = "",
+    controlling_idea: str = "",
+    has_strava_activity: Optional[bool] = None,
+) -> Literal["option_a", "option_b"]:
+    """
+    Audience-Matched Publishing Mode Selector (v3.4):
+      - Couples (`with Nina`), cultural, architecture, history, circus/Zumba, dinner/party, and travelogue
+        stories default to `option_b` (Dual 4K YouTube `EN` + `RU`, with Flickr `_RU` exposed as an opt-in toggle).
+      - Pure athletic / segment-PR cycling workouts default to `option_a` (`4K EN` YouTube + `<980MB RU` Flickr).
+    """
+    hay = f"{project_name}\n{title}\n{subtitle}\n{controlling_idea}"
+    if _OPTION_B_AUDIENCE_KEYWORDS_RE.search(hay):
+        return "option_b"
+    if has_strava_activity is False and not _OPTION_A_ATHLETIC_WORKOUT_RE.search(hay):
+        return "option_b"
+    return "option_a"
+
+
 def default_platform_columns(
     next_en_slot: str = "",
     next_ru_slot: str = "",
     duration_s: float = 0.0,
     actual_4k_size_mb: Optional[float] = None,
+    publishing_mode: Literal["option_a", "option_b"] = "option_a",
+    enable_flickr_on_option_b: bool = False,
 ) -> list[CockpitPlatformColumn]:
     yt_vis = [
         PlatformVisibilityOption(value="unlisted", label="Unlisted (Default staging)"),
@@ -391,6 +432,7 @@ def default_platform_columns(
         if can_fit_clean_4k_within_cap(duration_s, FLICKR_SAFE_MAX_SIZE_MB, actual_4k_size_mb=actual_4k_size_mb)
         else "1080p_hd"
     )
+    is_opt_b = str(publishing_mode or "option_a").strip().lower() == "option_b"
     return [
         CockpitPlatformColumn(
             platform_id="youtube_en",
@@ -410,7 +452,7 @@ def default_platform_columns(
             platform_id="youtube_ru",
             label="YouTube (RU)",
             icon_badge="YT · RU",
-            enabled=False,
+            enabled=is_opt_b,
             audio_track="ru",
             resolution="4k_uhd",
             visibility="unlisted",
@@ -424,7 +466,7 @@ def default_platform_columns(
             platform_id="flickr",
             label="Flickr",
             icon_badge="FLICKR",
-            enabled=True,
+            enabled=(bool(enable_flickr_on_option_b) if is_opt_b else True),
             audio_track="ru",
             resolution=flickr_res,
             max_size_mb=FLICKR_SAFE_MAX_SIZE_MB,
@@ -462,6 +504,21 @@ class CockpitSpec(BaseModel):
     def _sync_dynamic_platform_defaults(self) -> "CockpitSpec":
         if self.actual_4k_size_mb and not self.packaging.actual_4k_size_mb:
             self.packaging.actual_4k_size_mb = float(self.actual_4k_size_mb)
+        if "platforms" not in self.model_fields_set:
+            rec_mode = infer_audience_publishing_mode(
+                project_name=self.project_name,
+                title=self.title,
+                subtitle=self.subtitle,
+                controlling_idea=self.controlling_idea,
+                has_strava_activity=self.packaging.has_strava_activity,
+            )
+            eff_dur = _infer_spec_projected_duration_s(self)
+            self.platforms = default_platform_columns(
+                duration_s=eff_dur,
+                actual_4k_size_mb=self.packaging.actual_4k_size_mb,
+                publishing_mode=rec_mode,
+                enable_flickr_on_option_b=False,
+            )
         _sync_spec_auto_platform_resolutions(self)
         return self
 
@@ -1032,9 +1089,14 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- 6. ORTHOGONAL MULTI-PLATFORM PUBLISHING MATRIX (COLUMNS = PLATFORMS) -->
     <div id="sec-platforms" class="bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden hidden">
       <div class="p-4 border-b border-[var(--card-border)] flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 class="text-sm font-semibold">Multi-Platform Publishing Matrix — Independent Per-Platform Columns</h2>
-          <p class="text-xs text-[var(--muted-foreground)]">No rigid "Option A / B" bundles — enable any combination of platforms and pick Audio Edition, Resolution, Visibility, Public-Flip Policy, and Priority per column.</p>
+        <div class="space-y-1.5">
+          <h2 class="text-sm font-semibold">Multi-Platform Publishing Matrix — Audience-Matched Presets &amp; Per-Platform Columns</h2>
+          <p class="text-xs text-[var(--muted-foreground)]">Pure cycling workouts default to <strong>Option A</strong> (<code class="text-[var(--code-foreground)]">YT EN 4K + Flickr RU &lt;980MB</code>); couples, cultural, architecture, history &amp; travelogues default to <strong>Option B</strong> (<code class="text-[var(--code-foreground)]">Dual 4K YT EN + RU</code>, with <strong>Flickr _RU</strong> available as an explicit opt-in toggle).</p>
+          <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
+            <button type="button" onclick="applyPublishingPreset('option_a')" class="px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium">🚴 Option A (Workout: YT EN + Flickr RU)</button>
+            <button type="button" onclick="applyPublishingPreset('option_b')" class="px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium">🎭 Option B (Story/Couples: Dual 4K YT EN+RU)</button>
+            <button type="button" id="btnToggleFlickrOptIn" onclick="toggleFlickrRuOptIn()" class="px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-mono">+ Opt-In Flickr _RU (&lt;980MB)</button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
           <select id="selAddPlatformPreset" onchange="onAddPlatformPresetChange()" class="rounded-md border border-[var(--border)] bg-[var(--background)] px-2.5 py-1.5 text-xs">
@@ -2472,8 +2534,43 @@ _COCKPIT_HTML_TEMPLATE = """<!DOCTYPE html>
       updateSummaryAndRecipe();
     }
 
+    function applyPublishingPreset(mode) {
+      const ytEn = PLATFORMS.find(p => p.platform_id === "youtube_en");
+      const ytRu = PLATFORMS.find(p => p.platform_id === "youtube_ru");
+      const fl = PLATFORMS.find(p => p.platform_id === "flickr");
+      if (ytEn) ytEn.enabled = true;
+      if (mode === "option_b") {
+        if (ytRu) { ytRu.enabled = true; ytRu.audio_track = "ru"; }
+        if (fl) fl.enabled = false;
+      } else {
+        if (ytRu) ytRu.enabled = false;
+        if (fl) { fl.enabled = true; fl.audio_track = "ru"; }
+      }
+      renderSubtitleBars();
+      renderExtraLocalizedTitles();
+      renderPlatforms();
+      updateSummaryAndRecipe();
+    }
+
+    function toggleFlickrRuOptIn() {
+      const fl = PLATFORMS.find(p => p.platform_id === "flickr");
+      if (!fl) return;
+      fl.enabled = !fl.enabled;
+      if (fl.enabled && !fl.audio_track) fl.audio_track = "ru";
+      renderPlatforms();
+      updateSummaryAndRecipe();
+    }
+
     function renderPlatforms() {
       syncAutoPlatformResolutions();
+      const flCol = PLATFORMS.find(p => p.platform_id === "flickr");
+      const flBtn = document.getElementById("btnToggleFlickrOptIn");
+      if (flBtn && flCol) {
+        flBtn.textContent = `${flCol.enabled ? "✓ Flickr _RU Enabled" : "+ Opt-In Flickr _RU"} (<${flCol.max_size_mb || 980}MB)`;
+        flBtn.className = flCol.enabled
+          ? "px-2.5 py-1 rounded-md border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] font-mono font-semibold"
+          : "px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-mono";
+      }
       const thead = document.getElementById("platHead");
       const tbody = document.getElementById("platBody");
       if (!thead || !tbody || PLATFORMS.length === 0) return;

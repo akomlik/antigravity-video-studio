@@ -30,6 +30,7 @@ import plistlib
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -37,9 +38,13 @@ from agvs_core.config import get_hot_media_dir, get_project_catalog_root, get_st
 
 LAB_EXERCISE_PLAYLIST_TITLE = "AGVS Filmmaking & Gear Lab"
 SAME_LANGUAGE_MIN_SPACING_HOURS = 84.0
+GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS = 24.0
 OPTION_B_SIBLING_MIN_SPACING_HOURS = 12.0
 OPTION_B_RECOMMENDED_STAGGER_HOURS = 18.0
 DAILY_CAP_WINDOW_HOURS = 24.0
+LIVE_UPLOADS_HYDRATE_MAX_RESULTS = 12
+
+_LOCK_TLS = threading.local()
 
 RELEASE_PRIORITY_RANKS: dict[str, int] = {
     "high": 0,
@@ -97,6 +102,22 @@ def _norm_lang(lang: str | None) -> str:
 
 def _norm_tier(tier: str | None) -> str:
     return "lab_exercise" if str(tier or "main_feature").strip().lower() == "lab_exercise" else "main_feature"
+
+
+def _normalize_project_slug(project_name: str | None) -> str:
+    raw = str(project_name or "").strip().lower()
+    if not raw or raw.startswith("__probe_"):
+        return ""
+    norm = re.sub(r"[\s\-]+", "_", raw)
+    norm = re.sub(r"_(?:ru|en|ua|uk|es)$", "", norm)
+    return norm
+
+
+def is_same_project_sibling(proj_a: str | None, proj_b: str | None) -> bool:
+    """Return True iff `proj_a` and `proj_b` refer to editions of the exact same project (`Option B` siblings)."""
+    sa = _normalize_project_slug(proj_a)
+    sb = _normalize_project_slug(proj_b)
+    return bool(sa and sb and sa == sb)
 
 
 def _utc_now() -> dt.datetime:
@@ -230,14 +251,28 @@ def release_gate_lock(
     """
     Acquire an exclusive POSIX `fcntl.flock` across all Antigravity chat threads, CLI processes,
     and the background `launchd` daemon before mutating or allocating FIFO release slots.
+    Re-entrant within the same thread so nested `hydrate_public_release_ledger` calls never self-deadlock.
     """
     lp = get_release_gate_lock_path(queue_path=queue_path, ledger_path=ledger_path)
+    lp_key = str(lp)
+    held: dict[str, int] = getattr(_LOCK_TLS, "held_counts", None) or {}
+    _LOCK_TLS.held_counts = held
+    if held.get(lp_key, 0) > 0:
+        held[lp_key] += 1
+        try:
+            yield lp
+        finally:
+            held[lp_key] -= 1
+        return
+
     lp.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        held[lp_key] = 1
         yield lp
     finally:
+        held.pop(lp_key, None)
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
@@ -319,107 +354,167 @@ def record_public_release(
     return new_row
 
 
+def _build_non_interactive_youtube_service_for_hydration() -> Any | None:
+    """
+    Build a read-only YouTube Data API client from cached token/env WITHOUT ever opening an interactive
+    OAuth browser window, and strictly disabled during `pytest` or `AGVS_OFFLINE_MODE=1`.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("AGVS_OFFLINE_MODE") == "1":
+        return None
+    try:
+        from agvs_core.youtube_pub import SCOPES, TOKEN_FILE, load_dotenv_if_needed
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+        from googleapiclient.discovery import build
+
+        load_dotenv_if_needed()
+        client_id = os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
+        client_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET")
+        refresh_token = os.environ.get("GOOGLE_OAUTH_REFRESH_TOKEN") or os.environ.get("YOUTUBE_OAUTH_REFRESH_TOKEN")
+        creds = None
+        if refresh_token and client_id and client_secret:
+            creds = Credentials(
+                None,
+                refresh_token=refresh_token,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=SCOPES,
+            )
+            creds.refresh(Request())
+        elif TOKEN_FILE.exists():
+            creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+            if creds and creds.expired and creds.refresh_token:
+                creds.refresh(Request())
+        if not creds or not creds.valid:
+            return None
+        return build("youtube", "v3", credentials=creds, cache_discovery=False)
+    except Exception:
+        return None
+
+
 def hydrate_public_release_ledger(
     *,
     catalog_root: Path | None = None,
     youtube: Any | None = None,
     ledger_path: Path | None = None,
     persist: bool = True,
+    max_results: int = LIVE_UPLOADS_HYDRATE_MAX_RESULTS,
+    auto_live_youtube: bool = True,
 ) -> list[dict[str, Any]]:
     """
-    Hydrate the public release ledger from existing `public_release_ledger.json`,
-    `04_Project_Catalog/*/*/youtube_metadata.json` (`privacy_status == "public"`),
-    and optional live YouTube channel uploads (`youtube` service).
+    Under `fcntl.flock`, hydrate `public_release_ledger.json` from disk ledger,
+    `04_Project_Catalog/*/*/youtube_metadata.json`, and the live YouTube Data API uploads playlist
+    (`maxResults=12`) whenever network & OAuth credentials are reachable so manual Studio flips
+    and parallel chats are never missed.
     """
-    by_vid: dict[str, dict[str, Any]] = {
-        str(r["video_id"]): dict(r) for r in load_public_release_ledger(ledger_path)
-    }
+    with release_gate_lock(ledger_path=ledger_path):
+        by_vid: dict[str, dict[str, Any]] = {
+            str(r["video_id"]): dict(r) for r in load_public_release_ledger(ledger_path)
+        }
+        catalog_vid_index: dict[str, tuple[str, str, str]] = {}
 
-    cat_dir = Path(catalog_root).expanduser().resolve() if catalog_root is not None else get_project_catalog_root()
-    if cat_dir.exists():
-        for meta_p in sorted(cat_dir.glob("*/*/youtube_metadata.json")):
-            try:
-                meta = json.loads(meta_p.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            proj_name = str(meta.get("project_name") or meta_p.parent.name)
-            tier = _norm_tier(meta.get("release_tier"))
-            prim_lang = _norm_lang(meta.get("default_language") or meta.get("primary_language") or "en")
-            priv = str(meta.get("privacy_status") or "unlisted").strip().lower()
-            vid = extract_video_id(meta.get("published_video_id") or meta.get("published_youtube_url"))
-            ts_hint = (
-                meta.get("went_public_at_utc")
-                or meta.get("en_flipped_public_at")
-                or meta.get("published_at_utc")
-                or meta.get("strava_crosslinked_at")
-            )
-            if not ts_hint:
-                ts_hint = format_utc_iso(dt.datetime.fromtimestamp(meta_p.stat().st_mtime, tz=dt.timezone.utc))
-            if vid and priv == "public" and vid not in by_vid:
-                by_vid[vid] = {
-                    "video_id": vid,
-                    "project_name": proj_name,
-                    "lang": prim_lang,
-                    "release_tier": tier,
-                    "went_public_at_utc": format_utc_iso(parse_utc_iso(ts_hint)),
-                }
-            ed_priv = str(meta.get("privacy_editions") or "").strip().lower()
-            for ed_lang, ed_url in (meta.get("edition_urls") or {}).items():
-                ed_vid = extract_video_id(ed_url)
-                if ed_vid and ed_priv == "public" and ed_vid not in by_vid:
-                    by_vid[ed_vid] = {
-                        "video_id": ed_vid,
+        cat_dir = Path(catalog_root).expanduser().resolve() if catalog_root is not None else get_project_catalog_root()
+        if cat_dir.exists():
+            for meta_p in sorted(cat_dir.glob("*/*/youtube_metadata.json")):
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                proj_name = str(meta.get("project_name") or meta_p.parent.name)
+                tier = _norm_tier(meta.get("release_tier"))
+                prim_lang = _norm_lang(meta.get("default_language") or meta.get("primary_language") or "en")
+                priv = str(meta.get("privacy_status") or "unlisted").strip().lower()
+                vid = extract_video_id(meta.get("published_video_id") or meta.get("published_youtube_url"))
+                if vid:
+                    catalog_vid_index[vid] = (proj_name, prim_lang, tier)
+                ts_hint = (
+                    meta.get("went_public_at_utc")
+                    or meta.get("en_flipped_public_at")
+                    or meta.get("published_at_utc")
+                    or meta.get("strava_crosslinked_at")
+                )
+                if not ts_hint:
+                    ts_hint = format_utc_iso(dt.datetime.fromtimestamp(meta_p.stat().st_mtime, tz=dt.timezone.utc))
+                if vid and priv == "public" and vid not in by_vid:
+                    by_vid[vid] = {
+                        "video_id": vid,
                         "project_name": proj_name,
-                        "lang": _norm_lang(ed_lang),
+                        "lang": prim_lang,
                         "release_tier": tier,
                         "went_public_at_utc": format_utc_iso(parse_utc_iso(ts_hint)),
                     }
+                ed_priv = str(meta.get("privacy_editions") or "").strip().lower()
+                for ed_lang, ed_url in (meta.get("edition_urls") or {}).items():
+                    ed_vid = extract_video_id(ed_url)
+                    if ed_vid:
+                        catalog_vid_index[ed_vid] = (proj_name, _norm_lang(ed_lang), tier)
+                    if ed_vid and ed_priv == "public" and ed_vid not in by_vid:
+                        by_vid[ed_vid] = {
+                            "video_id": ed_vid,
+                            "project_name": proj_name,
+                            "lang": _norm_lang(ed_lang),
+                            "release_tier": tier,
+                            "went_public_at_utc": format_utc_iso(parse_utc_iso(ts_hint)),
+                        }
 
-    if youtube is not None:
-        try:
-            ch_resp = youtube.channels().list(part="contentDetails", mine=True).execute()
-            uploads_pl = (
-                ((ch_resp.get("items") or [{}])[0].get("contentDetails") or {})
-                .get("relatedPlaylists", {})
-                .get("uploads")
-            )
-            if uploads_pl:
-                pl_items = (
-                    youtube.playlistItems()
-                    .list(part="contentDetails", playlistId=uploads_pl, maxResults=25)
-                    .execute()
-                    .get("items", [])
+        yt_client = youtube
+        if yt_client is None and auto_live_youtube and (ledger_path is None or youtube is not None):
+            yt_client = _build_non_interactive_youtube_service_for_hydration()
+
+        if yt_client is not None:
+            try:
+                ch_resp = yt_client.channels().list(part="contentDetails", mine=True).execute()
+                uploads_pl = (
+                    ((ch_resp.get("items") or [{}])[0].get("contentDetails") or {})
+                    .get("relatedPlaylists", {})
+                    .get("uploads")
                 )
-                vids = [
-                    it.get("contentDetails", {}).get("videoId")
-                    for it in pl_items
-                    if it.get("contentDetails", {}).get("videoId")
-                ]
-                if vids:
-                    v_resp = youtube.videos().list(part="snippet,status", id=",".join(vids)).execute()
-                    for v_it in v_resp.get("items", []):
-                        vid = str(v_it.get("id") or "")
-                        status = v_it.get("status") or {}
-                        snippet = v_it.get("snippet") or {}
-                        if vid and status.get("privacyStatus") == "public" and vid not in by_vid:
-                            pub_at = snippet.get("publishedAt")
-                            if pub_at:
+                if uploads_pl:
+                    pl_items = (
+                        yt_client.playlistItems()
+                        .list(part="contentDetails", playlistId=uploads_pl, maxResults=int(max_results))
+                        .execute()
+                        .get("items", [])
+                    )
+                    vids = [
+                        it.get("contentDetails", {}).get("videoId")
+                        for it in pl_items
+                        if it.get("contentDetails", {}).get("videoId")
+                    ]
+                    if vids:
+                        v_resp = yt_client.videos().list(part="snippet,status", id=",".join(vids)).execute()
+                        for v_it in v_resp.get("items", []):
+                            vid = str(v_it.get("id") or "")
+                            status = v_it.get("status") or {}
+                            snippet = v_it.get("snippet") or {}
+                            if vid and status.get("privacyStatus") == "public":
+                                cat_match = catalog_vid_index.get(vid)
                                 raw_lang = snippet.get("defaultAudioLanguage") or snippet.get("defaultLanguage") or "en"
-                                by_vid[vid] = {
-                                    "video_id": vid,
-                                    "project_name": str(snippet.get("title") or vid)[:65],
-                                    "lang": _norm_lang(str(raw_lang).split("-")[0]),
-                                    "release_tier": "main_feature",
-                                    "went_public_at_utc": format_utc_iso(parse_utc_iso(pub_at)),
-                                }
-        except Exception:
-            pass
+                                resolved_proj = cat_match[0] if cat_match else str(snippet.get("title") or vid)[:65]
+                                resolved_lang = cat_match[1] if cat_match else _norm_lang(str(raw_lang).split("-")[0])
+                                resolved_tier = cat_match[2] if cat_match else "main_feature"
+                                if vid not in by_vid:
+                                    pub_at = snippet.get("publishedAt")
+                                    if pub_at:
+                                        by_vid[vid] = {
+                                            "video_id": vid,
+                                            "project_name": resolved_proj,
+                                            "lang": resolved_lang,
+                                            "release_tier": resolved_tier,
+                                            "went_public_at_utc": format_utc_iso(parse_utc_iso(pub_at)),
+                                        }
+                                elif cat_match and by_vid[vid].get("project_name") != resolved_proj:
+                                    by_vid[vid]["project_name"] = resolved_proj
+                                    by_vid[vid]["lang"] = resolved_lang
+                                    by_vid[vid]["release_tier"] = resolved_tier
+            except Exception:
+                pass
 
-    merged = sorted(by_vid.values(), key=lambda x: x["went_public_at_utc"])
-    if persist and (merged or get_public_release_ledger_path(ledger_path).exists()):
-        with release_gate_lock(ledger_path=ledger_path):
+        merged = sorted(by_vid.values(), key=lambda x: x["went_public_at_utc"])
+        if persist and (merged or get_public_release_ledger_path(ledger_path).exists()):
             save_public_release_ledger(merged, ledger_path=ledger_path)
-    return merged
+        return merged
 
 
 # ---------------------------------------------------------------------------
@@ -520,14 +615,16 @@ def compute_next_fifo_slot_utc(
     pend_raw = pending_queue_entries if pending_queue_entries is not None else load_release_queue(eff_q_path)
     virt_pending = _pending_queue_as_virtual_ledger(pend_raw, exclude_video_id=eff_vid)
 
-    # Strict FIFO lane ordering: never leapfrog an already-queued item in the same language lane
+    # Strict FIFO lane ordering: never leapfrog an already-queued item in the same language lane,
+    # enforce >= 18h between same-project Option B siblings, and >= 24h global cross-movie cooldown across unrelated films!
     eff_sibling_h = max(OPTION_B_SIBLING_MIN_SPACING_HOURS, float(sibling_stagger_hours))
     pad = dt.timedelta(minutes=1)
     for vp in virt_pending:
         vp_ts = parse_utc_iso(vp["went_public_at_utc"])
+        same_proj = is_same_project_sibling(project_name, vp.get("project_name"))
         if vp["release_tier"] == "main_feature" and vp["lang"] == norm_lang:
             cand = max(cand, vp_ts + dt.timedelta(hours=SAME_LANGUAGE_MIN_SPACING_HOURS) + pad)
-        if project_name and vp["project_name"] == project_name and vp["lang"] != norm_lang:
+        elif same_proj and vp["lang"] != norm_lang:
             cand = max(cand, vp_ts + dt.timedelta(hours=eff_sibling_h) + pad)
 
     combined: list[dict[str, Any]] = [
@@ -548,21 +645,24 @@ def compute_next_fifo_slot_utc(
             r_lang = _norm_lang(row.get("lang"))
             r_proj = str(row.get("project_name") or "")
             r_tier = _norm_tier(row.get("release_tier"))
+            same_proj = is_same_project_sibling(project_name, r_proj)
 
-            # (a) Same-language 36h rule (both backward and forward against pinned reservations)
-            if r_tier == "main_feature" and r_lang == norm_lang:
+            # (a) Same-language 84h rule (both backward and forward against pinned reservations)
+            if norm_tier == "main_feature" and r_tier == "main_feature" and r_lang == norm_lang:
                 gap_s = abs((cand - r_ts).total_seconds())
                 if gap_s < SAME_LANGUAGE_MIN_SPACING_HOURS * 3600.0:
                     cand = max(cand, r_ts + dt.timedelta(hours=SAME_LANGUAGE_MIN_SPACING_HOURS) + pad)
 
-            # (b) Same-project Option B sibling stagger
-            if project_name and r_proj == project_name and r_lang != norm_lang:
+            # (b) Same-project Option B sibling stagger (`12-24h`, `+18h` default) vs Global `>= 24h` Cross-Movie Floor
+            if same_proj and r_lang != norm_lang:
                 req_h = eff_sibling_h if row.get("_is_pending_queue") else max(OPTION_B_SIBLING_MIN_SPACING_HOURS, eff_sibling_h)
-                # Against historical sibling releases, enforce at least 12h hard floor (18h when auto-scheduling)
                 if not row.get("_is_pending_queue"):
                     req_h = eff_sibling_h
                 if abs((cand - r_ts).total_seconds()) < req_h * 3600.0:
                     cand = max(cand, r_ts + dt.timedelta(hours=req_h) + pad)
+            elif norm_tier == "main_feature" and r_tier == "main_feature" and not same_proj:
+                if abs((cand - r_ts).total_seconds()) < GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS * 3600.0:
+                    cand = max(cand, r_ts + dt.timedelta(hours=GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS) + pad)
 
         # (c) Rolling 24h cap: at most 1 EN, 1 RU, and 2 total releases in (cand - 24h, cand + 24h)
         win_rows: list[tuple[dt.datetime, str]] = []
@@ -672,6 +772,7 @@ def check_public_release_cadence(
         r_lang = _norm_lang(row.get("lang"))
         r_proj = str(row.get("project_name") or "")
         r_tier = _norm_tier(row.get("release_tier"))
+        same_proj = is_same_project_sibling(project_name, r_proj)
 
         # (a) Same-Language Collision (< 84h) between main_feature releases
         if norm_tier == "main_feature" and r_tier == "main_feature" and r_lang == norm_lang and gap_h < SAME_LANGUAGE_MIN_SPACING_HOURS:
@@ -682,8 +783,8 @@ def check_public_release_cadence(
             )
             recommended_offset = f"+{int(SAME_LANGUAGE_MIN_SPACING_HOURS)}h"
 
-        # (b) Same-Project Option B Sibling Collision (< 12h)
-        if r_proj and r_proj == project_name and r_lang != norm_lang and gap_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
+        # (b) Same-Project Option B Sibling Collision (< 12h) vs Global Cross-Movie Cooldown (< 24h across ANY language lanes!)
+        if same_proj and r_lang != norm_lang and gap_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
             reasons.append(
                 f"[Same-Project Option B Sibling Collision (< {OPTION_B_SIBLING_MIN_SPACING_HOURS:.0f}h)] "
                 f"Counterpart {r_lang.upper()} edition (video_id={r_vid or '?'}) of '{project_name}' went public "
@@ -691,6 +792,20 @@ def check_public_release_cadence(
             )
             if not recommended_offset.startswith("+84"):
                 recommended_offset = "+18h"
+        elif (
+            norm_tier == "main_feature"
+            and r_tier == "main_feature"
+            and not same_proj
+            and gap_h < GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS
+        ):
+            reasons.append(
+                f"[Global Cross-Movie Cooldown (< {GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS:.0f}h)] "
+                f"Unrelated {r_lang.upper()} main_feature ('{r_proj}', video_id={r_vid or '?'}) went public "
+                f"{gap_h:.1f}h ago at {format_utc_iso(r_ts)} ({format_local_human(r_ts)}). "
+                "The 12-24h stagger window is reserved strictly for same-project Option B EN/RU siblings."
+            )
+            if not recommended_offset.startswith("+84"):
+                recommended_offset = "+24h"
 
         if gap_h < DAILY_CAP_WINDOW_HOURS:
             lang_counts_24h[r_lang] = lang_counts_24h.get(r_lang, 0) + 1
@@ -725,6 +840,7 @@ def check_public_release_cadence(
         except Exception:
             continue
         gap_pq_h = abs((pq_due - eval_now).total_seconds()) / 3600.0
+        same_pq_proj = is_same_project_sibling(project_name, pq_proj)
         if norm_tier == "main_feature" and pq_tier == "main_feature" and pq_lang == norm_lang and pq_rank <= eval_rank:
             reasons.append(
                 f"[Cross-Chat FIFO Queue Ahead] Another chat already queued {pq_lang.upper()} main_feature "
@@ -733,10 +849,23 @@ def check_public_release_cadence(
                 "Do not jump the FIFO lane (use `--priority high` if this video should go ahead) or create custom launchd jobs."
             )
             recommended_offset = f"+{int(SAME_LANGUAGE_MIN_SPACING_HOURS)}h"
-        elif pq_proj and pq_proj == project_name and pq_lang != norm_lang and gap_pq_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
+        elif same_pq_proj and pq_lang != norm_lang and gap_pq_h < OPTION_B_SIBLING_MIN_SPACING_HOURS:
             reasons.append(
                 f"[Cross-Chat FIFO Sibling Collision] Counterpart {pq_lang.upper()} edition of '{project_name}' "
                 f"(video_id={pq_vid}) is already scheduled within {gap_pq_h:.1f}h at {format_utc_iso(pq_due)}."
+            )
+        elif (
+            norm_tier == "main_feature"
+            and pq_tier == "main_feature"
+            and not same_pq_proj
+            and pq_lang != norm_lang
+            and pq_rank <= eval_rank
+            and gap_pq_h < GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS
+        ):
+            reasons.append(
+                f"[Global Cross-Movie Cooldown (< {GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS:.0f}h)] "
+                f"Unrelated {pq_lang.upper()} main_feature '{pq_proj}' (video_id={pq_vid}) is already scheduled within "
+                f"{gap_pq_h:.1f}h at {format_utc_iso(pq_due)}."
             )
 
     if reasons:
@@ -863,7 +992,10 @@ def rebalance_fifo_release_queue(
     base_now = parse_utc_iso(now_utc) if now_utc is not None else _utc_now()
     with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
         items = load_release_queue(queue_path)
-        ledger = load_public_release_ledger(ledger_path)
+        if ledger_path is None and not os.environ.get("AGVS_PUBLIC_RELEASE_LEDGER"):
+            ledger = hydrate_public_release_ledger(persist=True, auto_live_youtube=True)
+        else:
+            ledger = load_public_release_ledger(ledger_path)
         updated = _rebalance_pending_items_unlocked(
             items,
             ledger_entries=ledger,
@@ -923,7 +1055,10 @@ def enqueue_public_release(
 
     with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
         items = load_release_queue(queue_path)
-        ledger = load_public_release_ledger(ledger_path)
+        if ledger_path is None and not os.environ.get("AGVS_PUBLIC_RELEASE_LEDGER"):
+            ledger = hydrate_public_release_ledger(persist=True, auto_live_youtube=True)
+        else:
+            ledger = load_public_release_ledger(ledger_path)
 
         existing_pending = [it for it in items if it.get("status") == "pending" and it.get("video_id") != eff_vid]
         max_seq = max((int(it.get("fifo_seq") or idx) for idx, it in enumerate(existing_pending, 1)), default=0)
@@ -1400,7 +1535,14 @@ def run_due_release_queue(
 
     with release_gate_lock(queue_path=queue_path, ledger_path=ledger_path):
         items = load_release_queue(queue_path)
-        ledger = load_public_release_ledger(ledger_path)
+        if ledger_path is None and not os.environ.get("AGVS_PUBLIC_RELEASE_LEDGER"):
+            ledger = hydrate_public_release_ledger(
+                catalog_root=catalog_root,
+                persist=not dry_run,
+                auto_live_youtube=not dry_run,
+            )
+        else:
+            ledger = load_public_release_ledger(ledger_path)
         still_pending_ahead: list[dict[str, Any]] = []
 
         # 1. Evaluate active pending items in Priority + FIFO / scheduled order
@@ -1889,7 +2031,10 @@ def main(argv: list[str] | None = None) -> int:
 
     now = _utc_now()
     queue_items = load_release_queue(q_path)
-    ledger_items = load_public_release_ledger(l_path)
+    if l_path is None and not os.environ.get("AGVS_PUBLIC_RELEASE_LEDGER"):
+        ledger_items = hydrate_public_release_ledger(persist=True, auto_live_youtube=True)
+    else:
+        ledger_items = load_public_release_ledger(l_path)
     pending_items = [it for it in queue_items if it.get("status") == "pending"]
     suspended_items = [it for it in queue_items if it.get("status") == "suspended"]
     enriched: list[dict[str, Any]] = []
@@ -1952,6 +2097,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ledger_file": str(get_public_release_ledger_path(l_path)),
                 "cadence_policy": {
                     "same_language_min_spacing_hours": SAME_LANGUAGE_MIN_SPACING_HOURS,
+                    "global_cross_movie_min_spacing_hours": GLOBAL_CROSS_MOVIE_MIN_SPACING_HOURS,
                     "option_b_sibling_stagger_hours": OPTION_B_RECOMMENDED_STAGGER_HOURS,
                     "daily_cap_window_hours": DAILY_CAP_WINDOW_HOURS,
                 },

@@ -409,3 +409,194 @@ def test_decouple_fcproj_caption_chapters_and_isolate_cross_locale_hashtags(tmp_
     assert "#Велоспорт" not in sanitize_yt_description(raw_primary_desc)
 
 
+def test_cross_lane_24h_global_cooldown_live_hydration_and_option_ab_defaults(tmp_path: Path) -> None:
+    import datetime as dt
+    from unittest.mock import MagicMock
+
+    from agvs_core.director_cockpit import CockpitSpec, default_platform_columns, infer_audience_publishing_mode
+    from agvs_core.release_pacing import (
+        ReleaseCadenceChallengeError,
+        check_public_release_cadence,
+        compute_next_fifo_slot_utc,
+        hydrate_public_release_ledger,
+        load_release_queue,
+        parse_utc_iso,
+        run_due_release_queue,
+        save_public_release_ledger,
+        save_release_queue,
+    )
+    from agvs_core.schemas.publishing import YoutubeMetadataSpec, check_directors_cut_title_warnings
+
+    # 1. Live YouTube uploads hydration (`maxResults=12`) under `fcntl.flock`, resolving project slug from catalog
+    cat_root = tmp_path / "04_Project_Catalog"
+    proj_cat = cat_root / "2026" / "2026-12-22_Nina_Zumba"
+    proj_cat.mkdir(parents=True)
+    (proj_cat / "youtube_metadata.json").write_text(
+        json.dumps(
+            {
+                "project_name": "2026-12-22_Nina_Zumba",
+                "published_video_id": "0t0pOmF9Sp4",
+                "edition_urls": {"ru": "https://youtu.be/y8O_Gp3ofJU"},
+                "privacy_status": "unlisted",
+                "release_tier": "main_feature",
+            }
+        ),
+        encoding="utf-8",
+    )
+    mock_yt = MagicMock()
+    mock_yt.channels().list().execute.return_value = {
+        "items": [{"contentDetails": {"relatedPlaylists": {"uploads": "UU_MOCK_12"}}}]
+    }
+    mock_yt.playlistItems().list.return_value.execute.return_value = {
+        "items": [{"contentDetails": {"videoId": "y8O_Gp3ofJU"}}]
+    }
+    mock_yt.videos().list().execute.return_value = {
+        "items": [
+            {
+                "id": "y8O_Gp3ofJU",
+                "status": {"privacyStatus": "public"},
+                "snippet": {"publishedAt": "2027-01-01T17:00:00Z", "defaultAudioLanguage": "ru", "title": "Zumba RU"},
+            }
+        ]
+    }
+    ledger_p = tmp_path / "ledger.json"
+    hydrated = hydrate_public_release_ledger(
+        catalog_root=cat_root,
+        youtube=mock_yt,
+        ledger_path=ledger_p,
+        persist=True,
+    )
+    mock_yt.playlistItems().list.assert_called_with(part="contentDetails", playlistId="UU_MOCK_12", maxResults=12)
+    assert len(hydrated) == 1
+    assert hydrated[0]["video_id"] == "y8O_Gp3ofJU"
+    assert hydrated[0]["project_name"] == "2026-12-22_Nina_Zumba"
+    assert hydrated[0]["lang"] == "ru"
+
+    # 2. Global >= 24h Cross-Movie Cooldown blocks unrelated EN vs RU flips within < 24h while allowing Option B siblings (+18h)
+    t0 = dt.datetime(2027, 1, 1, 17, 0, tzinfo=dt.timezone.utc)
+    save_public_release_ledger(
+        [
+            {
+                "video_id": "-68OoYwbY_M",
+                "project_name": "2026-12-28_Sky_Valley_Tailwind",
+                "lang": "en",
+                "release_tier": "main_feature",
+                "went_public_at_utc": "2027-01-01T17:00:00Z",
+            }
+        ],
+        ledger_path=ledger_p,
+    )
+    # Unrelated RU movie 2 minutes (or 18 hours) after EN movie -> BLOCKED (< 24h Global Cross-Movie Cooldown!)
+    with pytest.raises(ReleaseCadenceChallengeError, match="Global Cross-Movie Cooldown"):
+        check_public_release_cadence(
+            project_name="2026-12-22_Nina_Zumba",
+            lang="ru",
+            release_tier="main_feature",
+            target_privacy="public",
+            now_utc=t0 + dt.timedelta(hours=18),
+            ledger_path=ledger_p,
+        )
+    # Same-project Option B RU sibling at +18h -> ALLOWED!
+    check_public_release_cadence(
+        project_name="2026-12-28_Sky_Valley_Tailwind",
+        lang="ru",
+        release_tier="main_feature",
+        target_privacy="public",
+        now_utc=t0 + dt.timedelta(hours=18),
+        ledger_path=ledger_p,
+    )
+    # Slot allocator advances unrelated RU movie >= 24h after EN movie
+    unrelated_slot = compute_next_fifo_slot_utc(
+        project_name="2026-12-22_Nina_Zumba",
+        lang="ru",
+        now_utc=t0,
+        ledger_path=ledger_p,
+        snap_daytime=False,
+    )
+    assert (unrelated_slot - t0).total_seconds() >= 24.0 * 3600.0
+
+    # Same-tick daemon `run`: EN flips, unrelated RU on the exact same tick is deferred >= 24h!
+    queue_p = tmp_path / "queue.json"
+    save_public_release_ledger([], ledger_path=ledger_p)
+    save_release_queue(
+        [
+            {
+                "fifo_seq": 1,
+                "priority": "normal",
+                "video_id": "-68OoYwbY_M",
+                "project_name": "2026-12-28_Sky_Valley_Tailwind",
+                "lang": "en",
+                "release_tier": "main_feature",
+                "publish_after_utc": "2027-01-01T17:00:00Z",
+                "status": "pending",
+            },
+            {
+                "fifo_seq": 2,
+                "priority": "normal",
+                "video_id": "y8O_Gp3ofJU",
+                "project_name": "2026-12-22_Nina_Zumba",
+                "lang": "ru",
+                "release_tier": "main_feature",
+                "publish_after_utc": "2027-01-01T17:01:00Z",
+                "status": "pending",
+            },
+        ],
+        queue_path=queue_p,
+    )
+    flipped_ids: list[str] = []
+    run_res = run_due_release_queue(
+        now_utc=t0 + dt.timedelta(minutes=2),
+        queue_path=queue_p,
+        ledger_path=ledger_p,
+        flip_fn=lambda vid: flipped_ids.append(vid),
+        check_unreleased_folders=False,
+    )
+    assert flipped_ids == ["-68OoYwbY_M"]
+    assert len(run_res["deferred"]) == 1 and run_res["deferred"][0]["video_id"] == "y8O_Gp3ofJU"
+    rem_q = [it for it in load_release_queue(queue_p) if it.get("status") == "pending"]
+    assert (parse_utc_iso(rem_q[0]["publish_after_utc"]) - (t0 + dt.timedelta(minutes=2))).total_seconds() >= 24.0 * 3600.0
+
+    # 3. Audience-matched Option A (athletic workout) vs Option B (couples/Zumba/architecture/travelogue) Cockpit defaults
+    assert infer_audience_publishing_mode(project_name="2026-12-22_CV_Link_Tailwind", title="35 MPH Tailwind PR") == "option_a"
+    assert infer_audience_publishing_mode(project_name="2026-12-22_Nina_Zumba", title="22 Years of Zumba at Steel Gym") == "option_b"
+    assert infer_audience_publishing_mode(project_name="2026-12-24_Mid_Century_Architecture", title="Palm Springs Modernism") == "option_b"
+
+    workout_spec = CockpitSpec(project_name="2026-12-22_CV_Link_Tailwind", title="35 MPH Tailwind Workout")
+    w_cols = {c.platform_id: c for c in workout_spec.platforms}
+    assert (w_cols["youtube_en"].enabled, w_cols["youtube_ru"].enabled, w_cols["flickr"].enabled) == (True, False, True)
+
+    story_spec = CockpitSpec(project_name="2026-12-22_Nina_Zumba", title="22 Years of Zumba Joy at Steel Gym")
+    s_cols = {c.platform_id: c for c in story_spec.platforms}
+    # Option B: Dual 4K YouTube EN + RU enabled; Flickr _RU present as explicit opt-in toggle (disabled by default)
+    assert (s_cols["youtube_en"].enabled, s_cols["youtube_ru"].enabled, s_cols["flickr"].enabled) == (True, True, False)
+    assert s_cols["flickr"].audio_track == "ru"
+    assert s_cols["flickr"].max_size_mb == 980
+    opt_in_cols = {c.platform_id: c for c in default_platform_columns(publishing_mode="option_b", enable_flickr_on_option_b=True)}
+    assert opt_in_cols["flickr"].enabled is True
+
+    # 4. Warn if `(Режиссёрская версия)` / `Director's Cut` consumes mobile title chars without a separate short public cut
+    with pytest.warns(UserWarning, match="Mobile Title Budget Warning"):
+        YoutubeMetadataSpec.model_validate(
+            {
+                "project_name": "2026-12-10_Solo_Ride",
+                "video_file": "ride.mp4",
+                "title": "Indian Canyons Climb (Director's Cut) | Palm Springs",
+                "title_ru": "Индейские каньоны (Режиссёрская версия) | Палм-Спрингс",
+                "description": "Ride description.",
+            }
+        )
+    # Suppressed when a separate theatrical/short public cut exists
+    assert (
+        check_directors_cut_title_warnings(
+            {
+                "project_name": "2026-12-10_Indian_Canyon_Directors_Cut",
+                "title": "Indian Canyons (Director's Cut)",
+                "has_separate_short_cut": True,
+            },
+            emit_warning=False,
+        )
+        == []
+    )
+
+
+

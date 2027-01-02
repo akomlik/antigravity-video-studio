@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PLAIN_HUMAN_JARGON_RE: re.Pattern[str] = re.compile(
     r"(?i)("
@@ -173,17 +174,88 @@ def find_ru_toponym_violations(text: str, *, field_name: str = "ru_text") -> lis
     return violations
 
 
-def assert_clean_ru_toponyms(text: str, field_name: str = "ru_text") -> str:
-    """Raise `RuToponymStorytellingViolationError` if `text` violates the v3.4 Russian Toponym & Venue Meaning System."""
-    if not text:
-        return text
-    found = find_ru_toponym_violations(str(text), field_name=field_name)
-    if found:
-        first = found[0]
-        raise RuToponymStorytellingViolationError(
-            f"v3.4 Russian Toponym & Venue Meaning Violation in {first['message']}"
-        )
-    return text
+_DIRECTORS_CUT_TITLE_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?:"
+    r"\(\s*режисс[её]рская\s+версия\s*\)"
+    r"|\bрежисс[её]рская\s+версия\b"
+    r"|\(\s*director['’]?s\s+cut\s*\)"
+    r"|\bdirector['’]?s\s+cut\b"
+    r")"
+)
+
+
+def _has_separate_public_short_cut(
+    meta: dict[str, Any],
+    *,
+    project_dir: Path | None = None,
+    catalog_root: Path | None = None,
+) -> bool:
+    if bool(meta.get("has_separate_short_cut") or meta.get("theatrical_cut_video_id") or meta.get("short_cut_url")):
+        return True
+    proj_name = str(meta.get("project_name") or (project_dir.name if project_dir else "")).strip()
+    if not proj_name:
+        return False
+    base_slug = re.sub(r"(?i)_?director['’]?s?_?cut$", "", proj_name).rstrip("_")
+    cur_vid = str(meta.get("published_video_id") or "").strip()
+    cat_dir = catalog_root
+    if cat_dir is None and project_dir is not None and project_dir.parent.parent.name == "04_Project_Catalog":
+        cat_dir = project_dir.parent.parent
+    if cat_dir is not None and Path(cat_dir).exists():
+        m_dt = re.match(r"^(\d{4})-\d{2}-\d{2}", proj_name)
+        yr_glob = m_dt.group(1) if m_dt else "*"
+        for sib_meta_p in Path(cat_dir).glob(f"{yr_glob}/*/youtube_metadata.json"):
+            sib_dir = sib_meta_p.parent
+            if sib_dir.name == proj_name:
+                continue
+            sib_base = re.sub(r"(?i)_?director['’]?s?_?cut$", "", sib_dir.name).rstrip("_")
+            if sib_base and sib_base.lower() == base_slug.lower():
+                try:
+                    sm = json.loads(sib_meta_p.read_text(encoding="utf-8"))
+                    sib_vid = str(sm.get("published_video_id") or sm.get("published_youtube_url") or "").strip()
+                    sib_priv = str(sm.get("privacy_status") or "unlisted").strip().lower()
+                    if sib_vid and sib_vid != cur_vid and sib_priv == "public":
+                        return True
+                except Exception:
+                    continue
+    return False
+
+
+def check_directors_cut_title_warnings(
+    meta: dict[str, Any],
+    *,
+    project_dir: Path | None = None,
+    catalog_root: Path | None = None,
+    emit_warning: bool = True,
+) -> list[str]:
+    """
+    Warn if `Director's Cut` or `(Режиссёрская версия)` consumes mobile `<= 65`-char title characters
+    unless a separate theatrical/short public cut of the same project actually exists.
+    """
+    if _has_separate_public_short_cut(meta, project_dir=project_dir, catalog_root=catalog_root):
+        return []
+    locs = meta.get("localizations") or {}
+    candidates: list[tuple[str, str | None]] = [
+        ("title", meta.get("title")),
+        ("title_ru", meta.get("title_ru")),
+        ("localizations.ru.title", (locs.get("ru") or {}).get("title") if isinstance(locs.get("ru"), dict) else None),
+        ("localizations.en.title", (locs.get("en") or {}).get("title") if isinstance(locs.get("en"), dict) else None),
+    ]
+    found_warnings: list[str] = []
+    seen_fields: set[str] = set()
+    for field_lbl, val in candidates:
+        if not isinstance(val, str) or not val.strip():
+            continue
+        m = _DIRECTORS_CUT_TITLE_RE.search(val)
+        if m and field_lbl not in seen_fields:
+            seen_fields.add(field_lbl)
+            msg = (
+                f"Mobile Title Budget Warning ({field_lbl}): {m.group(0)!r} consumes {len(m.group(0))} chars of the "
+                f"<=65-char mobile title in {val!r}, yet no separate short/theatrical public cut of this project exists."
+            )
+            found_warnings.append(msg)
+            if emit_warning:
+                warnings.warn(msg, UserWarning, stacklevel=2)
+    return found_warnings
 
 
 def assert_plain_human_storytelling(text: str, field_name: str = "text") -> str:
@@ -204,6 +276,19 @@ def assert_plain_human_storytelling(text: str, field_name: str = "text") -> str:
             'such as "morning fatigue", "heavy legs", or "empty tank".'
         )
     return s
+
+
+def assert_clean_ru_toponyms(text: str, field_name: str = "ru_text") -> str:
+    """Raise `RuToponymStorytellingViolationError` if `text` violates the v3.4 Russian Toponym & Venue Meaning System."""
+    if not text:
+        return text
+    found = find_ru_toponym_violations(str(text), field_name=field_name)
+    if found:
+        first = found[0]
+        raise RuToponymStorytellingViolationError(
+            f"v3.4 Russian Toponym & Venue Meaning Violation in {first['message']}"
+        )
+    return text
 
 
 class YoutubeChapterSpec(BaseModel):
@@ -256,9 +341,18 @@ class YoutubeMetadataSpec(BaseModel):
     edition_urls: dict[str, str] = Field(default_factory=dict)
     caption_hashes: dict[str, str] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _warn_on_unpaired_directors_cut_title(self) -> "YoutubeMetadataSpec":
+        check_directors_cut_title_warnings(self.model_dump(), emit_warning=True)
+        return self
+
     @classmethod
     def from_file(cls, path: Path) -> "YoutubeMetadataSpec":
-        return cls.model_validate(json.loads(Path(path).read_text(encoding="utf-8")))
+        p = Path(path).expanduser().resolve()
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        # Validate with `project_dir` context so sibling public short-cut detection works accurately
+        check_directors_cut_title_warnings(raw, project_dir=p.parent, emit_warning=True)
+        return cls.model_validate({**raw, "has_separate_short_cut": True} if _has_separate_public_short_cut(raw, project_dir=p.parent) else raw)
 
 
 class FlickrReleaseSpec(BaseModel):

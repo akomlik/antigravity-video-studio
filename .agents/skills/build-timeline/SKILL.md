@@ -69,14 +69,14 @@ Use `/build-timeline <folder>` to turn an approved `Storyboard.md` into a finish
      - `Always ON — Show Telemetry HUD on all video clips`
      - `OFF — Hide Telemetry HUD completely (clean screen)`
 
-5. **Question 5: Publishing Mode & Secondary Language Tier (`Option A` Default vs. Special `Option B` — Mutually Exclusive Flickr vs. Dual-YouTube!)**
-   - **`Option A` (Everyday Default — Primary `4K` YouTube + Confirmed `< 1 GiB` Flickr `_RU`, 4K-Preferred Up to `~6m 30s`):** 1 clean 4K `EN` Master on YouTube + **when confirmed**, Flickr `_RU.mp4` preferring **`3840×2160` `4K UHD`** whenever duration fits `< 1 GiB` at `>= 20 Mbps` (`<= ~6m 30s` via native 4K or smart VideoToolbox rate-cap), and stepping down to `1080p` (`localized_flickr_1080p` / `PRESET_FLICKR_1080P_LANDSCAPE`) only on longer `> ~6m 30s` films.
-   - **`Option B` (Special Movies Only [e.g., *Director's Cuts*, *Epic Milestone Films*] — Dual YouTube, Flickr Dropped Entirely!):** Uploads Primary `EN` 4K + Secondary `RU` 4K (`thumbnail_ru.jpg`, staggered `18–24h` via `agvs-release-queue`) to **YouTube ONLY**—**Flickr is dropped entirely (`flickr_publishing: "skip"`)** so zero duplicate Flickr transcodes or uploads ever run!
+5. **Question 5: Audience-Matched Publishing Mode (`Option A` Workout Default vs. `Option B` Story/Couples Default)**
+   - **`Option A` (Default for Pure Athletic / Segment-PR Cycling Workouts — Primary `4K` YouTube + `< 980 MB` Flickr `_RU`):** 1 clean 4K `EN` Master on YouTube + Flickr `_RU.mp4` (`4K UHD` up to `~6m 30s` at `>= 20 Mbps`, stepping down to `1080p` on longer `> ~6m 30s` films).
+   - **`Option B` (Default for Couples, Cultural, Architecture, History, Circus/Zumba & Travelogue Stories — Dual 4K YouTube + Opt-In Flickr `_RU`):** Uploads Primary `EN` 4K + Secondary `RU` 4K (`thumbnail_ru.jpg`, staggered `18–24h` via `agvs-release-queue`) to YouTube, while exposing **Flickr `_RU` (`< 980 MB`) as an explicit opt-in toggle in Cockpit Part 2**!
    - **`en_only` / `lab_exercise`:** Renders **only `1` video (`EN` 4K Master)**—zero `_RU` render and zero Flickr upload (`lab_exercise` stays permanently `unlisted` in `"AGVS Filmmaking & Gear Lab"` without overwriting Strava ride titles).
    - Options:
-     - `(Recommended Default) Option A — 1 Clean 4K EN Master on YouTube + 1080p (<980MB) _RU on Flickr`
+     - `(Recommended for Workouts) Option A — 1 Clean 4K EN Master on YouTube + <980MB _RU on Flickr`
+     - `(Recommended for Couples / Culture / Travelogues) Option B — Dual 4K EN + RU on YouTube (+ opt-in Flickr _RU toggle)`
      - `English Only — 1 Clean 4K EN Master on YouTube (skip _RU render & skip Flickr)`
-     - `Special / Director's Cut (Option B) — Dual 4K EN + RU on YouTube (staggered 18–24h; drops Flickr entirely)`
      - `Lab / Gear / Course Drill (release_tier: lab_exercise) — Permanent Unlisted 4K EN Only in "AGVS Filmmaking & Gear Lab"`
 
 5b. **Question 5b: Flickr Viewing Privacy (`flickr_privacy`)** *(Ask whenever `Option A` / Flickr `_RU` is selected and `flickr_privacy` was not already chosen in `/storyboard` or designated restricted in chat)*

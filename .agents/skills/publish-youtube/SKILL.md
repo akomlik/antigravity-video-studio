@@ -17,7 +17,7 @@ Turns any finished 4K `.mp4` export and `.fcproj` project into a complete YouTub
      - **Pre-Publish Global Board Check:** Before uploading or flipping any video, run `./.venv/bin/agvs-release-queue status` so this chat sees what other isolated chat threads have already published or queued.
      - Blocks back-to-back `public` uploads or `unlisted -> public` flips (unless `--force-immediate-public` is explicitly passed) on ANY of 5 collisions:
        - **(a) Same-Language Collision (`< 84h` / `3.5 days`, `~2 videos/week`):** Another `main_feature` in the same audio language (`EN` vs `EN`, or `RU` vs `RU`) went `public` `< 84 hours` ago.
-       - **(b) Same-Project `Option B` Sibling Collision (`< 12h`):** Counterpart `EN` or `RU` edition of the same film went `public` `< 12 hours` ago.
+       - **(b) Global Cross-Movie Cooldown (`< 24h` Across ALL Language Lanes) vs. Same-Project `Option B` Sibling Stagger (`12–24h`, `+18h` Default):** Any two *unrelated* `main_feature` public flips across any language lanes (`EN` vs `RU`, `EN` vs `EN`, `RU` vs `RU`) require **`>= 24 hours`** spacing (with `public_release_ledger.json` hydrated under `fcntl.flock` from the live YouTube uploads playlist `maxResults=12`). Only same-project `Option B` `EN` + `RU` siblings (`same project_slug`) may use the `12–24h` (`+18h` default) stagger window.
        - **(c) Daily Cap Exceeded:** More than `1 EN` and `1 RU` (`2` total) public flips would occur in the same 24-hour window.
        - **(d) Lab Leak:** `release_tier == "lab_exercise"` is requested as `public`.
        - **(e) Cross-Chat FIFO Queue Ahead:** Another chat thread already queued an earlier equal-or-higher-priority `pending` video in the same language lane.
@@ -69,8 +69,8 @@ Run `generate_youtube_metadata.py`:
 ```
 *(Idempotent on partial resume; to update metadata/captions/thumbnail on an already-uploaded video without re-uploading the MP4, add `--update-video-id <VIDEO_ID>`).*
 
-### Mode 2: Special Movies Only — e.g. Director's Cuts & Milestone Films (`option_b` — Dual 4K YouTube, Flickr Dropped Entirely!)
-Uploads the 4K **🌐 Russian-Language Edition** (`_RU.mp4`, with `thumbnail_ru.jpg`) and 4K **🇺🇸 English Master** (`thumbnail.jpg`) directly to **YouTube** (initially `unlisted`, with clickable cross-links and pinned language-switcher comment), and **drops Flickr entirely (`flickr_publishing: "skip"`)** so zero redundant Flickr transcodes or uploads run:
+### Mode 2: Couples, Cultural, Architecture, History, Circus/Zumba & Travelogue Stories (`option_b` — Dual 4K YouTube + Opt-In Flickr `_RU`)
+Uploads the 4K **🌐 Russian-Language Edition** (`_RU.mp4`, with `thumbnail_ru.jpg`) and 4K **🇺🇸 English Master** (`thumbnail.jpg`) directly to **YouTube** (initially `unlisted`, with clickable cross-links and pinned language-switcher comment), while exposing **Flickr `_RU` (`< 980 MB`)** as an explicit opt-in toggle in Cockpit Part 2:
 ```bash
 ./.venv/bin/python ./.agents/skills/publish-youtube/scripts/upload_youtube_api.py \
   --metadata "./04_Project_Catalog/YEAR/<project_name>/youtube_metadata.json" \
